@@ -21,8 +21,8 @@ use super::EditorApp;
 
 /// Alto del título y los datos debajo de la miniatura de una tarjeta.
 const CARD_TEXT_H: f32 = 42.0;
-const GAP: f32 = 10.0;
-const ROW_GAP: f32 = 6.0;
+const GAP: f32 = 16.0;
+const ROW_GAP: f32 = 10.0;
 /// Radio del "+" de una tarjeta.
 const ADD_R: f32 = 13.0;
 /// Con el recuadro de selección a menos de esto del borde de arriba o de abajo, la lista se desplaza sola.
@@ -123,7 +123,7 @@ fn videos(n: usize) -> String {
 /// Lo que entra en el renglón de abajo de una tarjeta: tamaño y de dónde viene.
 fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool) {
     let Look { selected, used, dragged, copying } = look;
-    let resp = ui.interact(rect, ui.id().with(("asset", &a.path)), Sense::click_and_drag());
+    let (resp, pressed) = card_response(ui, rect, ui.id().with(("asset", &a.path)));
     let thumb = card_thumb(rect);
     let opacity = ui.opacity();
     if dragged {
@@ -177,7 +177,7 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     let sub = format!("{}{}", fmt_bytes(a.size as f64), if a.imported { tr!(" · importado", " · imported", " · importado") } else { "" });
     let sub = one_line(p, sub, FontId::proportional(11.5), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, MUTED));
-    paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+    paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
     // "+": sumarla a la línea de tiempo, con el mouse encima o elegida.
     let mut add = false;
     if hovered || selected {
@@ -204,10 +204,24 @@ fn card_thumb(rect: Rect) -> Rect {
     Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() - CARD_TEXT_H))
 }
 
+/// Una tarjeta responde a clics en toda su superficie, pero se arrastra solo desde la miniatura: arrastrar desde su
+/// nombre y sus datos (o desde un hueco) dibuja el recuadro de selección, como en los editores de video. También
+/// devuelve cuánto está apretada: si desde el nombre se empieza a arrastrar, el recuadro no la deja apretada.
+fn card_response(ui: &mut egui::Ui, rect: Rect, id: egui::Id) -> (egui::Response, f32) {
+    let thumb = card_thumb(rect);
+    let image = ui.interact(thumb, id, Sense::click_and_drag());
+    let text = ui.interact(Rect::from_min_max(Pos2::new(rect.left(), thumb.bottom()), rect.max), id.with("text"), Sense::click());
+    let boxing = text.is_pointer_button_down_on() && ui.input(|i| i.pointer.is_decidedly_dragging());
+    let resp = image.union(text);
+    // Las dos con el id de la miniatura: la misma animación.
+    let pressed = if boxing { press(ui, &image) } else { press(ui, &resp) };
+    (resp, pressed)
+}
+
 /// `drop`: lo que se arrastra caería en esta carpeta (se resalta, sin fundido).
 fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::Response {
-    // También toma el arrastre, así empezar a arrastrar sobre una carpeta no dibuja el recuadro de selección.
-    let resp = ui.interact(rect, ui.id().with(("folder", &f.path)), Sense::click_and_drag());
+    // Arrastrar desde su ícono no hace nada (ni dibuja el recuadro); desde su nombre, el recuadro.
+    let (resp, pressed) = card_response(ui, rect, ui.id().with(("folder", &f.path)));
     let thumb = card_thumb(rect);
     let p = ui.painter();
     let mut shapes = vec![Shape::rect_filled(thumb, 6.0, if drop { CONTROL_HOVER } else { CONTROL })];
@@ -221,7 +235,7 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, TEXT));
     let sub = one_line(p, videos(f.count), FontId::proportional(11.5), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, MUTED));
-    paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+    paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text({
         let name = &f.name;
         trf!("{name}\nClic para abrirla", "{name}\nClick to open it", "{name}\nClique para abri-la")
@@ -427,14 +441,16 @@ impl EditorApp {
         }
         let dragged = Dragged::get(ui.ctx());
         let copying: Vec<(PathBuf, f32)> = self.browser.copies.iter().map(|c| (c.from.clone(), f32::from_bits(c.progress.load(Ordering::Relaxed)))).collect();
+        // Fondo: arrastrar desde cualquier lugar sin tarjetas, también los márgenes del panel, elige con un recuadro; un
+        // clic ahí no elige nada. Va antes que la lista, así las tarjetas quedan encima.
+        let area = ui.available_rect_before_wrap();
+        let bg = ui.interact(Rect::from_x_y_ranges(ui.clip_rect().x_range(), area.y_range()), ui.id().with("lib_bg"), Sense::click_and_drag());
         let b = &mut self.browser;
         let out = sa.show_viewport(ui, |ui, view| {
             ui.set_height(n.div_ceil(2) as f32 * row_h);
             let origin = ui.max_rect().min;
             let at = |k: usize| Rect::from_min_size(Pos2::new((k % 2) as f32 * (w + GAP), (k / 2) as f32 * row_h), card);
             let screen = view.translate(origin.to_vec2());
-            // Fondo: arrastrar desde un lugar sin tarjetas elige con un recuadro; un clic ahí no elige nada.
-            let bg = ui.interact(screen, ui.id().with("lib_bg"), Sense::click_and_drag());
             // El mouse sobre la lista (no sobre lo que quedó tapado arriba o abajo).
             let pointer = ui.input(|i| i.pointer.interact_pos()).filter(|h| screen.contains(*h));
             let mut over_card = false;
@@ -686,6 +702,12 @@ impl EditorApp {
     /// Hay un diálogo de la biblioteca abierto (los atajos esperan).
     pub(super) fn library_dialog_open(&self) -> bool {
         self.browser.dialog.is_some()
+    }
+
+    /// Elegir todo con lo último tocado en la biblioteca: todos los videos de la carpeta que se ve.
+    pub(super) fn select_all_library(&mut self) {
+        self.browser.sel = self.assets.iter().map(|a| a.path.clone()).collect();
+        self.browser.anchor = None;
     }
 
     /// Supr con la biblioteca elegida: pedir confirmación para borrar lo elegido.

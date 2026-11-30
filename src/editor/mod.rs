@@ -369,8 +369,9 @@ impl EditorApp {
             if act == Act::Delete && self.delete_library_selection() {
                 continue;
             }
-            // Elegir todo es de la línea de tiempo: con lo último tocado en la biblioteca no hace nada.
+            // Elegir todo con lo último tocado en la biblioteca: todos sus videos.
             if act == Act::SelectAll && self.browser.focus {
+                self.select_all_library();
                 continue;
             }
             self.run_action(act);
@@ -512,12 +513,11 @@ impl EditorApp {
         let topics = [
             (
                 tr!("Biblioteca", "Library", "Biblioteca"),
-                tr!(
-                    "Un clic elige un video (con Ctrl se suman, con Shift se elige un tramo) y arrastrando desde un lugar vacío elegís varios con un recuadro. Arrastrá lo elegido a una carpeta para guardarlo ahí, a «Volver» para sacarlo, o a la línea de tiempo para ponerlo justo donde cae. Doble clic o el + lo suma al final; también podés arrastrar videos del Explorador a la ventana. Con el clic derecho los movés a una carpeta o los mandás a la Papelera de reciclaje.",
-                    "A click selects a video (Ctrl adds more, Shift selects a range) and dragging from an empty spot selects several with a box. Drag the selection onto a folder to put it there, onto “Back” to take it out, or onto the timeline to place it right where it lands. Double-click or the + adds it at the end; you can also drag videos from File Explorer into the window. Right-click to move them to a folder or send them to the Recycle Bin.",
-                    "Um clique escolhe um vídeo (com Ctrl você soma, com Shift escolhe um intervalo) e arrastando de um lugar vazio você escolhe vários com um retângulo. Arraste o que escolheu para uma pasta para guardá-lo lá, para “Voltar” para tirá-lo, ou para a linha do tempo para colocá-lo bem onde cair. Clique duplo ou o + o adiciona no fim; você também pode arrastar vídeos do Explorador para a janela. Com o botão direito você os move para uma pasta ou os manda para a Lixeira."
-                )
-                .to_string(),
+                trf!(
+                    "Un clic elige un video. Para elegir varios, arrastrá desde el nombre de un video o desde un hueco: se dibuja un recuadro y elige todo lo que toca. También con Ctrl + clic, Shift + clic para un tramo o {all} para todos. Arrastrá la miniatura de lo elegido a una carpeta para guardarlo ahí, a «Volver» para sacarlo, o a la línea de tiempo para ponerlo justo donde cae. Doble clic o el + lo suma al final; también podés arrastrar videos del Explorador a la ventana. Con el clic derecho los movés a una carpeta o los mandás a la Papelera de reciclaje.",
+                    "A click selects a video. To select several, drag from a video’s name or from a gap: a box is drawn and selects everything it touches. Ctrl + click, Shift + click for a range or {all} for all of them also work. Drag the thumbnail of the selection onto a folder to put it there, onto “Back” to take it out, or onto the timeline to place it right where it lands. Double-click or the + adds it at the end; you can also drag videos from File Explorer into the window. Right-click to move them to a folder or send them to the Recycle Bin.",
+                    "Um clique escolhe um vídeo. Para escolher vários, arraste a partir do nome de um vídeo ou de um espaço vazio: aparece um retângulo que escolhe tudo o que toca. Também com Ctrl + clique, Shift + clique para um intervalo ou {all} para todos. Arraste a miniatura do que escolheu para uma pasta para guardá-lo lá, para “Voltar” para tirá-lo, ou para a linha do tempo para colocá-lo bem onde cair. Clique duplo ou o + o adiciona no fim; você também pode arrastar vídeos do Explorador para a janela. Com o botão direito você os move para uma pasta ou os manda para a Lixeira."
+                ),
             ),
             (
                 tr!("Recortar y mover", "Trim and move", "Cortar e mover"),

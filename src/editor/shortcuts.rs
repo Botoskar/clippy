@@ -36,6 +36,7 @@ pub enum Act {
     Duplicate,
     Delete,
     Freeze,
+    CrossfadeNext,
     Marker,
     MuteClip,
     Link,
@@ -53,7 +54,7 @@ pub enum Act {
     Shortcuts,
 }
 
-pub const ALL: [Act; 26] = [
+pub const ALL: [Act; 27] = [
     Act::PlayPause,
     Act::PrevFrame,
     Act::NextFrame,
@@ -65,6 +66,7 @@ pub const ALL: [Act; 26] = [
     Act::Duplicate,
     Act::Delete,
     Act::Freeze,
+    Act::CrossfadeNext,
     Act::Marker,
     Act::MuteClip,
     Act::Link,
@@ -99,7 +101,7 @@ fn k(key: &str, ctrl: bool, shift: bool) -> Combo {
 impl Act {
     /// Cambia las piezas de la línea de tiempo (sus posiciones o su cantidad) o cuáles están elegidas.
     pub fn edits_timeline(self) -> bool {
-        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::SelectAll | Act::Undo | Act::Redo | Act::NewEdit)
+        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::CrossfadeNext | Act::MuteClip | Act::Link | Act::SelectAll | Act::Undo | Act::Redo | Act::NewEdit)
     }
 
     /// Lo que se puede hacer en pantalla completa: moverse por el video (y salir).
@@ -120,6 +122,7 @@ impl Act {
             Act::Duplicate => "duplicate",
             Act::Delete => "delete",
             Act::Freeze => "freeze",
+            Act::CrossfadeNext => "crossfade_next",
             Act::Marker => "marker",
             Act::MuteClip => "mute_clip",
             Act::Link => "link_audio",
@@ -151,6 +154,7 @@ impl Act {
             Act::Duplicate => tr!("Duplicar clip", "Duplicate clip", "Duplicar clipe"),
             Act::Delete => tr!("Eliminar clip", "Delete clip", "Excluir clipe"),
             Act::Freeze => tr!("Congelar el cuadro del cursor", "Freeze frame at playhead", "Congelar o quadro do cursor"),
+            Act::CrossfadeNext => tr!("Fundir el clip con el siguiente", "Crossfade the clip into the next", "Fundir o clipe com o próximo"),
             Act::Marker => tr!("Poner o sacar un marcador", "Add or remove a marker", "Pôr ou tirar um marcador"),
             Act::MuteClip => tr!("Silenciar o activar el sonido del clip", "Mute or unmute the clip", "Silenciar ou ativar o som do clipe"),
             Act::Link => tr!("Separar o unir el audio y el video", "Unlink or link audio and video", "Separar ou unir áudio e vídeo"),
@@ -172,7 +176,7 @@ impl Act {
     pub fn group(self) -> &'static str {
         groups()[match self {
             Act::PlayPause | Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ToStart | Act::ToEnd => 0,
-            Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::Marker | Act::MuteClip | Act::Link | Act::SelectAll | Act::Magnet | Act::Undo | Act::Redo => 1,
+            Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::CrossfadeNext | Act::Marker | Act::MuteClip | Act::Link | Act::SelectAll | Act::Magnet | Act::Undo | Act::Redo => 1,
             Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen => 2,
             Act::NewEdit | Act::Import | Act::Export | Act::Shortcuts => 3,
         }]
@@ -191,6 +195,7 @@ impl Act {
             Act::Duplicate => k("D", true, false),
             Act::Delete => k("Delete", false, false),
             Act::Freeze => k("F", false, false),
+            Act::CrossfadeNext => k("T", true, false),
             Act::Marker => k("M", false, false),
             Act::MuteClip => k("M", false, true),
             Act::Link => k("L", true, false),

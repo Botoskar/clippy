@@ -372,6 +372,7 @@ impl EditorApp {
             Act::Duplicate => self.duplicate_selected(),
             Act::Delete => self.delete_selected(),
             Act::Freeze => self.freeze(),
+            Act::CrossfadeNext => self.crossfade_next(),
             Act::Marker => self.toggle_marker(),
             Act::MuteClip => self.toggle_mute_selected(),
             Act::Link => self.toggle_link(),
@@ -486,7 +487,7 @@ impl EditorApp {
     /// "Cómo se usa": lo que no se descubre solo (arrastres, Alt, clic derecho), con los atajos de ahora.
     fn guide(&self, ui: &mut egui::Ui) {
         let k = |a: Act| shortcuts::short(&self.prefs.keys, a);
-        let (magnet, freeze, marker, new, all) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker), k(Act::NewEdit), k(Act::SelectAll));
+        let (magnet, freeze, marker, new, all, crossfade) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker), k(Act::NewEdit), k(Act::SelectAll), k(Act::CrossfadeNext));
         let topics = [
             (
                 tr!("Biblioteca", "Library", "Biblioteca"),
@@ -516,27 +517,26 @@ impl EditorApp {
             ),
             (
                 tr!("Fundidos", "Fades", "Transições"),
-                tr!(
-                    "Arrastrá una esquina de arriba de un clip para que aparezca desde negro o se vaya a negro. Si toca a otro clip, se funden uno en el otro. Con el clic derecho sobre el fundido elegís su curva.",
-                    "Drag a clip's top corner to fade it in from black or out to black. If it touches another clip, they crossfade. Right-click the fade to pick its curve.",
-                    "Arraste um canto de cima de um clipe para ele surgir do preto ou sumir no preto. Se encostar em outro clipe, um se funde no outro. Com o botão direito sobre a transição você escolhe a curva."
-                )
-                .to_string(),
+                trf!(
+                    "Arrastrá una esquina de arriba de un clip hacia adentro para que aparezca desde negro o se vaya a negro. Para fundir dos clips, arrastrá la esquina hacia el de al lado (si no sobra video, el de después se corre para pisar el final del otro) o usá «Fundir con el siguiente» en el clic derecho ({crossfade}). Con el clic derecho sobre el fundido elegís su curva.",
+                    "Drag a clip's top corner inward to fade it in from black or out to black. To crossfade two clips, drag the corner toward the one next to it (if there's no extra footage, the later one slides back over the end of the other) or use “Crossfade into next” in the right-click menu ({crossfade}). Right-click the fade to pick its curve.",
+                    "Arraste um canto de cima de um clipe para dentro para ele surgir do preto ou sumir no preto. Para fundir dois clipes, arraste o canto em direção ao do lado (se não sobrar vídeo, o de depois se desloca para cobrir o final do outro) ou use “Fundir com o próximo” no botão direito ({crossfade}). Com o botão direito sobre a transição você escolhe a curva."
+                ),
             ),
             (
                 tr!("Imán", "Magnet", "Ímã"),
                 trf!(
-                    "Prendido ({magnet}), los clips de cada pista quedan pegados uno detrás del otro. Apagado, quedan donde los soltás y, si se superponen, se funden.",
-                    "On ({magnet}), the clips on each track stay stuck one after another. Off, they stay where you drop them and, if they overlap, they crossfade.",
-                    "Ligado ({magnet}), os clipes de cada faixa ficam grudados um atrás do outro. Desligado, ficam onde você os solta e, se se sobrepõem, se fundem."
+                    "Prendido ({magnet}), los clips de cada pista quedan pegados uno detrás del otro y soltar uno encima de otro los cambia de orden. Apagado, quedan donde los soltás y, si se superponen, se funden.",
+                    "On ({magnet}), the clips on each track stay stuck one after another and dropping one on another reorders them. Off, they stay where you drop them and, if they overlap, they crossfade.",
+                    "Ligado ({magnet}), os clipes de cada faixa ficam grudados um atrás do outro e soltar um em cima de outro muda a ordem. Desligado, ficam onde você os solta e, se se sobrepõem, se fundem."
                 ),
             ),
             (
                 tr!("Clic derecho en un clip", "Right-click a clip", "Botão direito em um clipe"),
                 tr!(
-                    "Dividir, duplicar, congelar el cuadro, cambiar la velocidad, girar, espejar o recortar la imagen, silenciar, separar el audio y eliminar.",
-                    "Split, duplicate, freeze the frame, change the speed, rotate, mirror or crop the picture, mute, unlink the audio and delete.",
-                    "Dividir, duplicar, congelar o quadro, mudar a velocidade, girar, espelhar ou recortar a imagem, silenciar, separar o áudio e excluir."
+                    "Dividir, duplicar, fundir con el siguiente, congelar el cuadro, cambiar la velocidad, girar, espejar o recortar la imagen, silenciar, separar el audio y eliminar.",
+                    "Split, duplicate, crossfade into the next, freeze the frame, change the speed, rotate, mirror or crop the picture, mute, unlink the audio and delete.",
+                    "Dividir, duplicar, fundir com o próximo, congelar o quadro, mudar a velocidade, girar, espelhar ou recortar a imagem, silenciar, separar o áudio e excluir."
                 )
                 .to_string(),
             ),

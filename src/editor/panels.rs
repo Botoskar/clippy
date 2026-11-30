@@ -36,8 +36,13 @@ const SCROLLBAR_H: f32 = 12.0;
 const GRIP: f32 = 8.0;
 /// Margen extra hacia afuera, donde el borde no toca otro clip.
 const GRIP_OUT: f32 = 7.0;
-/// Esquina de arriba de un clip para los fundidos: alto de la franja y ancho de la agarradera.
-const FADE_GRIP: f32 = 12.0;
+/// Cuadradito de cada esquina de arriba de un clip (los fundidos): su lado y a cuánto del borde está su centro.
+const CORNER: f32 = 7.0;
+pub(super) const CORNER_IN: f32 = 4.0;
+/// Lado de la zona que agarra una esquina, centrada en su cuadradito.
+const FADE_GRIP: f32 = 16.0;
+/// Una esquina toca a la vecina si está a menos de esto en pantalla (un hueco que no se ve).
+const NEAR: f32 = 4.0;
 /// Con el imán, un borde o una esquina que se arrastra se engancha a otro a menos de esto.
 const SNAP: f32 = 8.0;
 /// Arrastrando a menos de esto de un costado de la vista, la línea se desplaza sola (hasta AUTO_SCROLL px/s).
@@ -170,10 +175,22 @@ fn draw_grips(painter: &egui::Painter, r: Rect) {
     }
 }
 
+/// El cuadradito de cada esquina de arriba de una pieza (x de cada fundido), dentro de `r`. Si no entran los dos,
+/// quedan uno al lado del otro sin salirse de la pieza (en una muy angosta, más chicos).
+fn corner_squares((cin, cout): (f32, f32), r: Rect) -> [Rect; 2] {
+    let (mut a, mut b) = (cin.max(r.left()) + CORNER_IN, cout.min(r.right()) - CORNER_IN);
+    let mut side = CORNER;
+    if b - a < CORNER + 1.0 {
+        side = CORNER.min((r.width() - 1.0) / 2.0).max(1.0);
+        let m = ((a + b) / 2.0).max(r.left() + side + 0.5).min(r.right() - side - 0.5);
+        (a, b) = (m - (side + 1.0) / 2.0, m + (side + 1.0) / 2.0);
+    }
+    [a, b].map(|x| Rect::from_center_size(Pos2::new(x, r.top() + CORNER_IN), Vec2::splat(side)))
+}
+
 /// Agarraderas de las esquinas de arriba de una pieza (x de cada una), dentro de `r`.
-fn draw_corners(painter: &egui::Painter, (cin, cout): (f32, f32), r: Rect) {
-    for c in [Pos2::new(cin.max(r.left()) + 4.0, r.top() + 4.0), Pos2::new(cout.min(r.right()) - 4.0, r.top() + 4.0)] {
-        let h = Rect::from_center_size(c, egui::vec2(7.0, 7.0));
+fn draw_corners(painter: &egui::Painter, corners: (f32, f32), r: Rect) {
+    for h in corner_squares(corners, r) {
         painter.rect_filled(h, 2.0, WHITE);
         painter.rect_stroke(h, 2.0, Stroke::new(1.0_f32, BLACK));
     }
@@ -507,6 +524,9 @@ impl EditorApp {
         let away = tr!("Llevá el cursor sobre el clip", "Move the playhead over the clip", "Leve o cursor até o clipe");
         item(ui, Act::Split, tr!("Dividir", "Split", "Dividir"), at_cursor, away);
         item(ui, Act::Duplicate, tr!("Duplicar", "Duplicate", "Duplicar"), true, "");
+        if self.next_of_selected().is_some() {
+            item(ui, Act::CrossfadeNext, tr!("Fundir con el siguiente", "Crossfade into next", "Fundir com o próximo"), true, "");
+        }
         if freezable {
             item(ui, Act::Freeze, tr!("Congelar cuadro", "Freeze frame", "Congelar quadro"), freeze_here, away);
         }
@@ -771,6 +791,20 @@ impl EditorApp {
         xs
     }
 
+    /// Dónde está cada esquina de arriba de cada pieza (ver `fade_handles`), en x, por pista.
+    fn corner_xs(&self, tx: impl Fn(i64) -> f32) -> Vec<Vec<(f32, f32)>> {
+        (0..self.tracks.len())
+            .map(|ti| {
+                (0..self.tracks[ti].clips.len())
+                    .map(|i| {
+                        let (a, b) = self.fade_handles(ti, i);
+                        (tx(a), tx(b))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn draw_tracks(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, pps: f32) {
         let x0 = rect.left() + PAD;
         let tx = |t: i64| x0 + t as f32 / 1e7 * pps;
@@ -805,33 +839,36 @@ impl EditorApp {
 
         // --- Interacción ---
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        // Esquinas de arriba de cada pieza, en x.
-        let corners: Vec<Vec<(f32, f32)>> = (0..self.tracks.len())
-            .map(|ti| {
-                (0..self.tracks[ti].clips.len())
-                    .map(|i| {
-                        let (a, b) = self.fade_handles(ti, i);
-                        (tx(a), tx(b))
-                    })
-                    .collect()
-            })
-            .collect();
+        let corners = self.corner_xs(tx);
+        // Dónde se dibuja el cuadradito de cada esquina (`draw_corners`): ahí se agarra.
+        let corner_at = |ti: usize, i: usize, yr: Rangef| corner_squares(corners[ti][i], Rect::from_x_y_ranges(Rangef::new(xs[ti][i].0 + 1.0, xs[ti][i].1 - 1.0), yr));
         // Qué hay en (x, y): pista, pieza y -1 = borde izquierdo, 0 = medio, 1 = borde derecho, 2 y 3 = esquinas
         // de arriba (fundidos). Donde dos se superponen manda la de arriba (la que empieza después).
         let hit = |x: f32, y: f32| -> Option<(usize, usize, i32)> {
-            let &(ti, yr) = rows.iter().find(|(_, yr)| yr.contains(y))?;
-            let row = &xs[ti];
-            if y <= yr.min + FADE_GRIP {
-                for i in (0..row.len()).rev() {
-                    let (cin, cout) = corners[ti][i];
-                    if (x - cout).abs() <= FADE_GRIP / 2.0 && x <= row[i].1 + 2.0 {
-                        return Some((ti, i, 3));
-                    }
-                    if (x - cin).abs() <= FADE_GRIP / 2.0 && x >= row[i].0 - 2.0 {
-                        return Some((ti, i, 2));
+            // Una esquina se agarra en su cuadradito y un margen alrededor, antes que el borde o el medio. Pegada a
+            // otra pieza, el borde reparte; fundida con ella, gana la esquina más cercana; en una pieza angosta,
+            // cada esquina agarra su mitad.
+            let mut corner: Option<((usize, usize, i32), f32)> = None;
+            for &(ti, yr) in &rows {
+                let row = &xs[ti];
+                for (i, &(a, b)) in row.iter().enumerate() {
+                    let lo = if i > 0 && row[i - 1].1 >= a - 1.0 { a } else { f32::MIN };
+                    let hi = if i + 1 < row.len() && row[i + 1].0 <= b + 1.0 { b } else { f32::MAX };
+                    let [cin, cout] = corner_at(ti, i, yr).map(|r| r.center());
+                    let mid = (cin.x + cout.x) / 2.0;
+                    for (c, kind, side) in [(cin, 2, x < mid), (cout, 3, x >= mid)] {
+                        let d = (x - c.x).abs();
+                        if side && (lo..=hi).contains(&x) && d <= FADE_GRIP / 2.0 && (y - c.y).abs() <= FADE_GRIP / 2.0 && corner.is_none_or(|b| d <= b.1) {
+                            corner = Some(((ti, i, kind), d));
+                        }
                     }
                 }
             }
+            if let Some((c, _)) = corner {
+                return Some(c);
+            }
+            let &(ti, _) = rows.iter().find(|(_, yr)| yr.contains(y))?;
+            let row = &xs[ti];
             (0..row.len()).rev().find_map(|i| {
                 let (a, b) = row[i];
                 // Entre dos clips pegados, cada lado del corte es del clip que está de ese lado.
@@ -896,7 +933,7 @@ impl EditorApp {
                     let corners = self.fade_handles(ti, i);
                     match kind {
                         2 | 3 => Drag::Fade {
-                            parts: at.iter().map(|&a| self.start_fade(a, kind == 3)).collect(),
+                            parts: at.iter().map(|&a| self.start_fade(a, kind == 3, (NEAR / pps * 1e7) as i64)).collect(),
                             out: kind == 3,
                             press_x,
                             pps,
@@ -1047,6 +1084,7 @@ impl EditorApp {
             Drag::Scrub | Drag::None => resp.hover_pos().and_then(|h| match hit(h.x, h.y) {
                 _ if marker_at(h).is_some() => Some(CursorIcon::Grab),
                 Some((_, _, 0)) => Some(CursorIcon::Grab),
+                // Un borde o una esquina (en todo su cuadradito): se arrastra de costado.
                 Some(_) => Some(CursorIcon::ResizeHorizontal),
                 None => ruler.contains(h).then_some(CursorIcon::PointingHand),
             }),
@@ -1119,8 +1157,9 @@ impl EditorApp {
         }
 
         // --- Dibujo ---
-        // Soltar pudo cambiar la línea (orden, largos, pistas): se dibuja como quedó.
+        // Soltar o arrastrar pudo cambiar la línea (orden, largos, pistas, fundidos): se dibuja como quedó.
         let xs = self.piece_xs(ui, tx);
+        let corners = self.corner_xs(tx);
         let painter = ui.painter_at(rect);
         // Regla
         let step = [0.5f32, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0]

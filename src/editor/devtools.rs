@@ -8,6 +8,7 @@ use eframe::egui::{self, Pos2, Rangef, Rect};
 
 use super::library;
 use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
+use super::panels::CORNER_IN;
 use crate::mf::Mf;
 use super::player::Player;
 use super::timeline::{Piece, Track, TrackKind};
@@ -157,17 +158,24 @@ impl Sim {
         });
     }
 
-    /// Dónde está `<t>` (segundos, o `fin`: el costado derecho de la vista) en la pista `v1`, `a2`... o en la regla.
+    /// Dónde está `<t>` (segundos, o `fin`: el costado derecho de la vista; con `+3px` o `-5px`, corrido esos píxeles)
+    /// en la pista `v1`, `a2`... (a media altura; con `^`, a la de las esquinas de arriba) o en la regla.
     fn point(&self, t: &str, lane: &str) -> Pos2 {
         let l: TestLayout = self.ctx.data(|d| d.get_temp(egui::Id::new("test_layout"))).expect("sin línea de tiempo");
-        let x = if t == "fin" { l.view.right() - 4.0 } else { l.x0 + secs(t) as f32 / 1e7 * l.pps };
+        let (t, dx) = match t.strip_suffix("px").and_then(|s| s.rfind(['+', '-']).filter(|&i| i > 0).map(|i| s.split_at(i))) {
+            Some((t, d)) => (t, d.parse().expect("píxeles")),
+            None => (t, 0.0),
+        };
+        let x = dx + if t == "fin" { l.view.right() - 4.0 } else { l.x0 + secs(t) as f32 / 1e7 * l.pps };
         if lane == "regla" {
             return Pos2::new(x, l.ruler.center().y);
         }
+        let (lane, top) = lane.strip_suffix('^').map_or((lane, false), |l| (l, true));
         let kind = if lane.starts_with('v') { TrackKind::Video } else { TrackKind::Audio };
         let n: usize = lane[1..].parse().unwrap_or(1);
         let ti = (0..self.app.tracks.len()).filter(|&i| self.app.tracks[i].kind == kind).nth(n - 1).expect("no hay esa pista");
-        Pos2::new(x, l.rows.iter().find(|r| r.0 == ti).expect("pista sin lugar").1.center())
+        let row = l.rows.iter().find(|r| r.0 == ti).expect("pista sin lugar").1;
+        Pos2::new(x, if top { row.min + CORNER_IN } else { row.center() })
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -250,7 +258,10 @@ impl Sim {
                 .map(|p| {
                     let name = p.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let marks = [(a.is_selected(p), "*"), (p.link != 0, "~"), (p.muted, " mudo"), (p.still(), " quieto")];
-                    let marks: String = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
+                    let mut marks: String = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
+                    if p.fade_in > 0 || p.fade_out > 0 {
+                        marks += &format!(" negro {:.1}/{:.1}", p.fade_in as f64 / 1e7, p.fade_out as f64 / 1e7);
+                    }
                     format!("[{name} {:.1}-{:.1}{marks}]", p.start as f64 / 1e7, p.end() as f64 / 1e7)
                 })
                 .collect();
@@ -260,8 +271,9 @@ impl Sim {
 }
 
 /// `--test-ui <paso> [<paso>...]`: la línea de tiempo de `CLIPPY_TEST_TIMELINE`, sin ventana, con el mouse y el teclado
-/// de mentira; imprime cómo queda después de cada paso. `<t>` va en segundos de la línea (o `fin`: el costado derecho
-/// de la vista) y `<pista>` es v1, a1... o `regla`. Pasos: `clic:<t>:<pista>`, `derecho:<t>:<pista>` (clic derecho), `arrastrar:<t>:<pista>:<t>:<pista>[:<cuadros
+/// de mentira; imprime cómo queda después de cada paso (con los fundidos a negro de entrada/salida). `<t>` va en
+/// segundos de la línea (o `fin`: el costado derecho de la vista), con `+3px` o `-5px` para correrlo, y `<pista>` es v1,
+/// a1... (`v1^`: a la altura de las esquinas de arriba, los fundidos) o `regla`. Pasos: `clic:<t>:<pista>`, `derecho:<t>:<pista>` (clic derecho), `arrastrar:<t>:<pista>:<t>:<pista>[:<cuadros
 /// quieto antes de soltar>]` (los dos también con `ctrl+` o `shift+` adelante), `tecla:<combinación>` (`ctrl+a`,
 /// `delete`, `ctrl+z`...), `cursor:<t>`, `iman:si|no` y `zoom:<veces>`.
 fn test_ui(steps: &[String]) -> i32 {

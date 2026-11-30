@@ -8,7 +8,9 @@
 //!
 //! Con el imán prendido, las piezas de cada pista quedan una detrás de la otra desde el inicio
 //! (si dos ya se fundían, siguen igual). Apagado, cada pieza queda donde se la suelta; si se
-//! superpone con otra de su pista, lo que se superponen es un fundido cruzado.
+//! superpone con otra de su pista, lo que se superponen es un fundido cruzado. Con o sin imán, dos
+//! vecinas se superponen arrastrando la esquina de arriba de una hacia la otra (`fade`) o con
+//! «Fundir con el siguiente» (`crossfade_next`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -17,12 +19,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{tr, trf};
 use super::media::{self, Clip, Curve, Edit, Frame, Ratio};
-use super::playback::UNKNOWN_FRAME;
 use super::EditorApp;
 
 pub(super) const MIN_LEN: i64 = 2_000_000; // 0,2 s
 /// Cuánto dura un cuadro congelado recién creado.
 const FREEZE_LEN: i64 = 30_000_000;
+/// Cuánto dura el fundido cruzado de «Fundir con el siguiente».
+const XFADE_LEN: i64 = 5_000_000;
 /// Pasos de deshacer que se guardan.
 const UNDO_MAX: usize = 100;
 /// Pistas de cada tipo como máximo: más no entran en la línea de tiempo.
@@ -237,10 +240,9 @@ pub(super) struct Faded {
     pub(super) at: (usize, usize),
     orig: Piece,
     ov: Vec<i64>,
-    /// Largo de la vecina de ese lado, si la toca: la esquina cambia cuánto se funden (alargando la pieza por
-    /// debajo de la otra con el material que sobra del archivo) y, pasando el borde, cuánto tarda en ir a
-    /// negro. Sin vecina, solo lo segundo.
-    neighbor: Option<i64>,
+    /// Inicio y largo de la vecina de ese lado, si la toca: la esquina cambia cuánto se funden y, pasando el
+    /// borde, cuánto tarda en ir a negro. Sin vecina, solo lo segundo.
+    neighbor: Option<(i64, i64)>,
     max: i64,
 }
 
@@ -1098,19 +1100,22 @@ impl EditorApp {
         }
     }
 
-    /// Empieza a arrastrar la esquina de arriba (`out`: la derecha) de la pieza `(ti, i)`. Cada pieza tiene sus
-    /// fundidos: la imagen y el sonido unidos se arrastran juntos, pero con Alt se ajusta uno solo (siguen a la
-    /// par: alargar el fundido cruzado no cambia dónde cae cada momento del archivo).
-    pub(super) fn start_fade(&self, (ti, i): (usize, usize), out: bool) -> Faded {
+    /// Empieza a arrastrar la esquina de arriba (`out`: la derecha) de la pieza `(ti, i)`. Toca a la vecina de ese
+    /// lado si la pisa o queda a menos de `near` (unos píxeles en pantalla: un hueco que no se ve). Cada pieza
+    /// tiene sus fundidos: la imagen y el sonido unidos se arrastran juntos, pero con Alt se ajusta uno solo (siguen
+    /// a la par: alargar el fundido cruzado no cambia dónde cae cada momento del archivo).
+    pub(super) fn start_fade(&self, (ti, i): (usize, usize), out: bool, near: i64) -> Faded {
         let t = &self.tracks[ti];
         let p = &t.clips[i];
-        // Toca a la vecina si la pisa o queda a menos de un cuadro.
-        let near = if out { t.clips.get(i + 1).filter(|n| n.start <= p.end() + UNKNOWN_FRAME / 2) } else { i.checked_sub(1).map(|k| &t.clips[k]).filter(|n| n.end() >= p.start - UNKNOWN_FRAME / 2) };
+        let n = if out { t.clips.get(i + 1).filter(|n| n.start <= p.end().saturating_add(near)) } else { i.checked_sub(1).map(|k| &t.clips[k]).filter(|n| n.end() >= p.start.saturating_sub(near)) };
         let max = self.loader.probe(&p.path).map(|q| q.duration).unwrap_or(p.src_out());
-        Faded { at: (ti, i), orig: p.clone(), ov: t.joins(), neighbor: near.map(|n| n.len), max }
+        Faded { at: (ti, i), orig: p.clone(), ov: t.joins(), neighbor: n.map(|n| (n.start, n.len)), max }
     }
 
-    /// Mueve la esquina de arriba (`out`: la derecha) de la pieza `dt` desde donde estaba.
+    /// Mueve la esquina de arriba (`out`: la derecha) de la pieza `dt` desde donde estaba. Hacia la vecina, se
+    /// funden: primero la pieza crece por debajo de la otra con lo que sobra del archivo y, cuando se acaba, la de
+    /// después se corre hacia atrás para pisar el final de la de antes (con el imán, lo que sigue se corre con
+    /// ella). Un fundido cruzado no pasa de la mitad de la pieza más corta.
     pub(super) fn fade(&mut self, f: &Faded, out: bool, dt: i64) {
         let magnet = self.prefs.magnet;
         let o = &f.orig;
@@ -1120,7 +1125,7 @@ impl EditorApp {
         let fade_max = (o.len - other).max(0);
         let track = &mut self.tracks[f.at.0];
         let p = &mut track.clips[f.at.1];
-        let Some(nb_len) = f.neighbor else {
+        let Some((nb_start, nb_len)) = f.neighbor else {
             let v = (fade0 - d).clamp(0, fade_max);
             if out {
                 p.fade_out = v;
@@ -1134,9 +1139,16 @@ impl EditorApp {
         let ov0 = f.ov.get(k).copied().unwrap_or(0);
         // Cuánto puede crecer la pieza hacia ese lado con lo que sobra del archivo.
         let room = o.line_len(if out { f.max - o.src_out() } else { o.src_in });
-        // Positivo: cuánto se funde con la vecina; negativo: cuánto tarda en ir a negro.
-        let s = (ov0 - fade0 + d).clamp(-fade_max, ov0.saturating_add(room).min(nb_len / 2).max(ov0));
-        let grow = s.max(0) - ov0;
+        // Hueco entre las dos (sin el imán): al fundirse lo cierra la de después, corriéndose.
+        let gap = if out { nb_start - o.end() } else { o.start - (nb_start + nb_len) }.max(0);
+        // Positivo: cuánto se funde con la vecina; negativo: cuánto tarda en ir a negro. Mientras sobra archivo,
+        // hasta la mitad de la vecina; después, tampoco más que la mitad de la pieza.
+        let hi = ov0.saturating_add(room).max(o.len.saturating_add(room) / 2).min(nb_len / 2).max(ov0);
+        let s = (ov0 - fade0 + d).clamp(-fade_max, hi);
+        // Cuánto más (o menos) que al empezar: la pieza crece con lo que sobra y lo que falta lo pone la de después.
+        let more = s.max(0) - ov0;
+        let grow = more.min(room);
+        let shift = if more > 0 { more - grow + gap } else { 0 };
         p.len = o.len + grow;
         if out {
             p.fade_out = (-s).max(0);
@@ -1144,7 +1156,7 @@ impl EditorApp {
             p.src_in = o.src_at(o.start - grow);
             p.fade_in = (-s).max(0);
             if !magnet {
-                p.start = o.start - grow;
+                p.start = o.start - grow - shift;
             }
         }
         if magnet {
@@ -1153,7 +1165,33 @@ impl EditorApp {
                 *x = s.max(0);
             }
             track.relayout(&ov);
+        } else if out {
+            track.clips[k].start = nb_start - shift;
         }
+    }
+
+    /// La pieza que sigue a la elegida en su pista: con la que la funde «Fundir con el siguiente».
+    pub(super) fn next_of_selected(&self) -> Option<&Piece> {
+        let (ti, i) = self.single()?;
+        self.tracks[ti].clips.get(i + 1)
+    }
+
+    /// Funde la pieza elegida con la siguiente de su pista (y su pareja con la pareja de esa) en un fundido
+    /// cruzado de XFADE_LEN, como si se arrastrara su esquina derecha (ver `fade`). Un hueco entre las dos se
+    /// cierra corriendo la siguiente.
+    pub(super) fn crossfade_next(&mut self) {
+        let Some((ti, i)) = self.single() else { return };
+        let Some((next, link)) = self.next_of_selected().map(|n| (n.id, n.link)) else { return };
+        let before = self.tracks.clone();
+        for (tj, j) in self.group(self.tracks[ti].clips[i].id) {
+            if self.tracks[tj].clips.get(j + 1).is_some_and(|n| n.id == next || (link != 0 && n.link == link)) {
+                let f = self.start_fade((tj, j), true, i64::MAX);
+                let d = XFADE_LEN - f.ov[j + 1] + f.orig.fade_out;
+                self.fade(&f, true, d);
+            }
+        }
+        let pos = self.pos();
+        self.commit(Some(before), pos);
     }
 
     /// Tras cualquier cambio: guardarlo en un rato, pausar, soltar reproductores que ya no se usan y ubicar el cursor.

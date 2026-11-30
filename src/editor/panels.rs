@@ -1387,7 +1387,7 @@ impl EditorApp {
                 return;
             }
             let others: Vec<usize> = (0..self.tracks[dest].clips.len()).filter(|&k| !skip.contains(&(dest, k))).collect();
-            let k = others.iter().filter(|&&k| self.tracks[dest].clips[k].start + self.tracks[dest].clips[k].len / 2 < center).count();
+            let k = self.tracks[dest].slot(center, |k| skip.contains(&(dest, k)));
             let bar_x = match others.get(k) {
                 Some(&k) => xs[dest][k].0,
                 None => others.last().map_or(x0, |&k| xs[dest][k].1),

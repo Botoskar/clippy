@@ -204,6 +204,12 @@ impl Track {
         }
     }
 
+    /// Con el imán, el lugar (entre las piezas que no cumplen `skip`) que le toca a una pieza cuyo centro cae en
+    /// `center`: detrás de las que tienen el centro antes. Lo usan la barra que se ve al arrastrar y el soltar.
+    pub(super) fn slot(&self, center: i64, skip: impl Fn(usize) -> bool) -> usize {
+        self.clips.iter().enumerate().filter(|&(k, c)| !skip(k) && c.start + c.len / 2 < center).count()
+    }
+
     /// Pone las piezas `run` (ordenadas por inicio): con el imán, una detrás de la otra en el lugar que le toca al
     /// centro de la primera y pegadas a sus vecinas; sin él, cada una donde dice su inicio.
     fn put(&mut self, run: Vec<Piece>, magnet: bool) {
@@ -213,8 +219,12 @@ impl Track {
             return;
         }
         let Some(first) = run.first() else { return };
-        let center = first.start + first.len / 2;
-        let k = self.clips.iter().filter(|c| c.start + c.len / 2 < center).count();
+        let k = self.slot(first.start + first.len / 2, |_| false);
+        self.put_at(k, run);
+    }
+
+    /// Con el imán: mete `run` en el lugar `k`, una detrás de la otra y pegadas a sus vecinas.
+    fn put_at(&mut self, k: usize, run: Vec<Piece>) {
         let n = run.len();
         self.reflow(|c, ov| {
             c.splice(k..k, run);
@@ -1067,6 +1077,16 @@ impl EditorApp {
         let shift = start.max(0) - self.tracks[ti].clips[i].start;
         // Que ninguna quede antes del inicio de la línea.
         let shift = parts.iter().map(|&((tj, j), _)| -self.tracks[tj].clips[j].start).fold(shift, i64::max);
+        // Con el imán, el lugar de cada pista se decide antes de sacar nada, contra lo que se ve (como la barra): si
+        // no, las de la derecha se correrían a ocupar el hueco y un clip movido apenas pasaría detrás del siguiente.
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        for &((tj, j), dest) in &parts {
+            if magnet && !slots.iter().any(|s| s.0 == dest) {
+                let p = &self.tracks[tj].clips[j];
+                let skip = |k: usize| parts.iter().any(|&(at, _)| at == (dest, k));
+                slots.push((dest, self.tracks[dest].slot(p.start + shift + p.len / 2, skip)));
+            }
+        }
         let before = self.tracks.clone();
         let mut moved: Vec<(usize, Piece)> = Vec::new();
         // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
@@ -1082,7 +1102,10 @@ impl EditorApp {
             while let Some((_, q)) = moved.next_if(|m| m.0 == t) {
                 run.push(q);
             }
-            self.tracks[t].put(run, magnet);
+            match slots.iter().find(|s| s.0 == t) {
+                Some(&(_, k)) => self.tracks[t].put_at(k, run),
+                None => self.tracks[t].put(run, false),
+            }
         }
         self.tracks != before
     }

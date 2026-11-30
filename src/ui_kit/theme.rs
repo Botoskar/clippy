@@ -43,6 +43,9 @@ pub const TRACK_AUDIO: Color32 = Color32::from_rgb(22, 22, 22);
 /// Fondo de una pista de la línea de tiempo (donde no hay clips).
 pub const TRACK_LANE: Color32 = Color32::from_rgb(13, 13, 13);
 pub const WAVE: Color32 = Color32::from_gray(200);
+/// Borde fino de cada pieza de la línea de tiempo (blanco al 25 %): se lee sobre miniaturas oscuras, y sobre las
+/// claras marca el corte el hueco oscuro entre una pieza y la siguiente.
+pub const TRACK_EDGE: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
 
 // --- Movimiento -------------------------------------------------------------------------
 // Todo lo que se mueve usa estas duraciones (segundos) y curvas, así no se separan con el tiempo.

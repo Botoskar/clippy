@@ -89,37 +89,99 @@ pub(super) enum Menu {
 /// Medio ancho de un marcador en la regla (también lo que se puede errar al tocarlo).
 const MARKER_W: f32 = 6.0;
 
+/// Radio de las esquinas de una pieza: el fondo, las miniaturas, la forma de onda y el borde.
+const PIECE_R: f32 = 6.0;
+/// Cada pieza se dibuja esto más adentro de cada lado, así entre dos seguidas se ve el fondo de la pista. Es solo
+/// dibujo: los tiempos, los recortes, los enganches y el cabezal siguen en los bordes de verdad.
+const CUT: f32 = 2.0;
+
+/// Lo que ocupa en x una pieza que va de `a` a `b`: `CUT` más adentro de cada lado y alineado a los píxeles, así el
+/// video y el sonido de un clip muestran el corte en el mismo lugar. Una de pocos píxeles se achica menos para
+/// seguir viéndose (queda de 2 px, o de lo que mida) entre los huecos de sus vecinas.
+fn body(ctx: &egui::Context, (a, b): (f32, f32)) -> Rangef {
+    let ppp = ctx.pixels_per_point();
+    let snap = |x: f32| (x * ppp).round() / ppp;
+    let cut = ((b - a - 2.0) / 2.0).clamp(0.0, CUT);
+    let left = snap(a + cut);
+    Rangef::new(left, snap(b - cut).max(left + 1.0 / ppp))
+}
+
+/// Radio de las esquinas de la pieza `r` (en una muy angosta o muy baja, como lo achica egui).
+fn piece_radius(r: Rect) -> f32 {
+    PIECE_R.min(r.width() / 2.0).min(r.height() / 2.0)
+}
+
+/// Alto de la pieza `r` en `x`, sin lo que queda afuera de sus esquinas redondeadas.
+fn rounded_span(r: Rect, x: f32) -> Rangef {
+    let rad = piece_radius(r);
+    let d = rad - (x - r.left()).min(r.right() - x).clamp(0.0, rad);
+    let k = rad - (rad * rad - d * d).max(0.0).sqrt();
+    Rangef::new(r.top() + k, r.bottom() - k)
+}
+
+/// La miniatura `tex` en `tile`, recortada a la pieza `r` y con sus esquinas redondeadas: una malla en franjas
+/// verticales, con los mismos puntos de las esquinas que usa egui para el fondo y el borde.
+fn rounded_image(painter: &egui::Painter, tex: egui::TextureId, tile: Rect, r: Rect, tint: Color32) {
+    let (x0, x1) = (tile.left().max(r.left()), tile.right().min(r.right()));
+    if x1 <= x0 {
+        return;
+    }
+    let rad = piece_radius(r);
+    let mut xs: Vec<f32> = (0..=8)
+        .flat_map(|k| {
+            let d = rad * (1.0 - (k as f32 / 8.0 * std::f32::consts::FRAC_PI_2).sin());
+            [r.left() + d, r.right() - d]
+        })
+        .filter(|&x| x > x0 && x < x1)
+        .chain([x0, x1])
+        .collect();
+    xs.sort_by(f32::total_cmp);
+    let uv = |p: Pos2| Pos2::new((p.x - tile.left()) / tile.width(), (p.y - tile.top()) / tile.height());
+    let mut mesh = egui::Mesh::with_texture(tex);
+    for (k, &x) in xs.iter().enumerate() {
+        let s = rounded_span(r, x);
+        for y in [s.min, s.max] {
+            let pos = Pos2::new(x, y);
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv(pos), color: tint });
+        }
+        if k > 0 {
+            let i = 2 * k as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i, i + 1);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Una pieza en la línea de tiempo: de `a` a `b` en x, dentro de la franja `row` de su pista. En una pista de
 /// video se ven las miniaturas; en una de audio, la forma de onda. Devuelve las miniaturas de los cuadros
 /// visibles que todavía no llegaron (esos cuadros quedan vacíos hasta que llegan), para pedirlas primero.
 #[allow(clippy::too_many_arguments)]
 fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, (a, b): (f32, f32), row: Rect, video: bool, pps: f32, selected: bool, alpha: f32, xfade: (i64, i64)) -> Vec<usize> {
-    let r = Rect::from_min_max(Pos2::new(a + 1.0, row.top()), Pos2::new(b - 1.0, row.bottom()));
-    painter.rect_filled(r, 6.0, (if video { TRACK_VIDEO } else { TRACK_AUDIO }).gamma_multiply(alpha));
+    let r = Rect::from_x_y_ranges(body(painter.ctx(), (a, b)), row.y_range());
+    painter.rect_filled(r, PIECE_R, (if video { TRACK_VIDEO } else { TRACK_AUDIO }).gamma_multiply(alpha));
     let mut missing = Vec::new();
     if video {
-        // Miniaturas: cada cuadro muestra siempre la misma (`thumb_for`), o nada hasta que llega.
-        let clip = painter.with_clip_rect(r.shrink(1.0).intersect(painter.clip_rect()));
+        // Miniaturas: cada cuadro muestra siempre la misma (`thumb_for`), o nada hasta que llega. El cuadro de cada
+        // una se cuenta desde el borde de verdad (`a`), así no se corren con el hueco.
         let thumbs = info.map_or(&[][..], |i| &i.thumbs);
         let tile_w = (r.height() * 16.0 / 9.0).floor().max(8.0);
         let mut x = r.left();
         while x < r.right() {
             let tile = Rect::from_min_size(Pos2::new(x, r.top()), egui::vec2(tile_w, r.height()));
             x += tile_w;
-            if !tile.intersects(clip.clip_rect()) {
+            if !tile.intersects(painter.clip_rect()) {
                 continue;
             }
-            let at = |x: f32| p.src_at(p.start + ((x - r.left()) / pps * 1e7) as i64);
+            let at = |x: f32| p.src_at(p.start + ((x - a) / pps * 1e7) as i64);
             let Some(i) = library::thumb_for(thumbs, at(tile.left()), at(tile.right())) else { continue };
             match &thumbs[i].tex {
-                Some(tex) => {
-                    clip.image(tex.id(), tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
-                }
+                Some(tex) => rounded_image(painter, tex.id(), tile, r, Color32::WHITE.gamma_multiply(alpha)),
                 None => missing.push(i),
             }
         }
     } else {
-        draw_wave(painter, p, info, r, pps, alpha);
+        draw_wave(painter, p, info, r, a, pps, alpha);
     }
     // Fundidos a negro (o a silencio): lo que todavía no se ve o no se oye, oscuro sobre la curva.
     for (out, fade, crossed) in [(false, p.fade_in, xfade.0 > 0), (true, p.fade_out, xfade.1 > 0)] {
@@ -159,9 +221,9 @@ fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, 
 
     // Borde: blanco en lo elegido.
     if selected {
-        painter.rect_stroke(r, 6.0, Stroke::new(2.0_f32, WHITE));
+        painter.rect_stroke(r, PIECE_R, Stroke::new(2.0_f32, WHITE));
     } else {
-        painter.rect_stroke(r, 6.0, Stroke::new(1.0_f32, LINE));
+        painter.rect_stroke(r, PIECE_R, Stroke::new(1.0_f32, TRACK_EDGE));
     }
     missing
 }
@@ -196,8 +258,8 @@ fn draw_corners(painter: &egui::Painter, corners: (f32, f32), r: Rect) {
     }
 }
 
-/// Forma de onda del audio de la pieza en `ar`.
-fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, ar: Rect, pps: f32, alpha: f32) {
+/// Forma de onda del audio de la pieza en `ar`; `a` es donde empieza la pieza de verdad (`ar` va más adentro).
+fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, ar: Rect, a: f32, pps: f32, alpha: f32) {
     let clip = painter.with_clip_rect(ar.shrink(1.0).intersect(painter.clip_rect()));
     let mid = ar.center().y;
     let half = (ar.height() / 2.0 - 4.0).max(1.0);
@@ -218,7 +280,7 @@ fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, a
             let px = 1.0 / painter.ctx().pixels_per_point();
             let left = ar.left().max(clip.clip_rect().left());
             let right = ar.right().min(clip.clip_rect().right());
-            let t_at = |x: f32| p.src_at(p.start + ((x - ar.left()) / pps * 1e7) as i64);
+            let t_at = |x: f32| p.src_at(p.start + ((x - a) / pps * 1e7) as i64);
             let size = |v: f32| {
                 let v = v * gain;
                 let db = if v > 0.0 { 20.0 * v.log10() } else { -100.0 };
@@ -228,7 +290,9 @@ fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, a
             let mut x = (left / px).floor() * px;
             while x < right {
                 let (peak, rms) = w.range(t_at(x), t_at(x + px));
-                let (hp, hr) = (size(peak), size(rms));
+                // En las puntas, la barra no pasa de las esquinas redondeadas.
+                let room = mid - rounded_span(ar, x + px / 2.0).min;
+                let (hp, hr) = (size(peak).min(room), size(rms).min(room));
                 mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x, mid - hp), Pos2::new(x + px, mid + hp)), peak_col);
                 mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x, mid - hr), Pos2::new(x + px, mid + hr)), rms_col);
                 x += px;
@@ -841,7 +905,8 @@ impl EditorApp {
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
         let corners = self.corner_xs(tx);
         // Dónde se dibuja el cuadradito de cada esquina (`draw_corners`): ahí se agarra.
-        let corner_at = |ti: usize, i: usize, yr: Rangef| corner_squares(corners[ti][i], Rect::from_x_y_ranges(Rangef::new(xs[ti][i].0 + 1.0, xs[ti][i].1 - 1.0), yr));
+        let ctx = ui.ctx().clone();
+        let corner_at = |ti: usize, i: usize, yr: Rangef| corner_squares(corners[ti][i], Rect::from_x_y_ranges(body(&ctx, xs[ti][i]), yr));
         // Qué hay en (x, y): pista, pieza y -1 = borde izquierdo, 0 = medio, 1 = borde derecho, 2 y 3 = esquinas
         // de arriba (fundidos). Donde dos se superponen manda la de arriba (la que empieza después).
         let hit = |x: f32, y: f32| -> Option<(usize, usize, i32)> {
@@ -1246,7 +1311,7 @@ impl EditorApp {
                 if moving.contains(&(ti, i)) {
                     continue;
                 }
-                let r = Rect::from_x_y_ranges(Rangef::new(xs[ti][i].0 + 1.0, xs[ti][i].1 - 1.0), yr);
+                let r = Rect::from_x_y_ranges(body(ui.ctx(), xs[ti][i]), yr);
                 let (chosen, under) = (self.is_selected(p), hovered == Some(p.id));
                 if chosen && (single || under) {
                     draw_grips(&painter, r);

@@ -1,10 +1,14 @@
 //! Panel de la biblioteca: los videos de la carpeta de clips (y de sus carpetas) y los importados.
-//! Un clic elige (con Ctrl se suma, con Shift se elige un tramo) y arrastrar desde cualquier lado elige con un
-//! recuadro; doble clic o el "+" de una tarjeta la suma a la línea de tiempo. Lo elegido se mueve a una carpeta
-//! o se manda a la Papelera de reciclaje (los importados solo salen de la lista: el archivo no se toca).
+//! Un clic elige (con Ctrl se suma, con Shift se elige un tramo) y arrastrar desde un lugar sin tarjetas elige con
+//! un recuadro; doble clic o el "+" de una tarjeta la suma a la línea de tiempo. Lo elegido se arrastra a una
+//! carpeta, a «Volver» (vuelve a la de los clips) o a la línea de tiempo, se mueve a una carpeta con el clic
+//! derecho o se manda a la Papelera de reciclaje (los importados solo salen de la lista: el archivo no se toca;
+//! llevados a una carpeta, se copian ahí).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
 
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
@@ -24,6 +28,55 @@ const ADD_R: f32 = 13.0;
 /// Con el recuadro de selección a menos de esto del borde de arriba o de abajo, la lista se desplaza sola.
 const EDGE: f32 = 40.0;
 const AUTO_SCROLL: f32 = 700.0;
+/// Ancho de la miniatura que sigue al mouse y dónde va: abajo a la derecha del mouse (como en el Explorador), así no
+/// tapa el lugar donde se suelta.
+const GHOST_W: f32 = 96.0;
+const GHOST_AT: Vec2 = Vec2::new(14.0, 18.0);
+
+/// Videos que se arrastran desde la biblioteca (viajan con el arrastre de egui hasta donde se sueltan).
+pub(super) struct Dragged {
+    /// En el orden de la lista.
+    pub(super) paths: Vec<PathBuf>,
+    /// La carpeta donde están (None = la de los clips).
+    from: Option<PathBuf>,
+    /// La miniatura que sigue al mouse: la portada de la tarjeta que se agarró y su tamaño.
+    cover: Option<egui::TextureHandle>,
+    size: Vec2,
+}
+
+impl Dragged {
+    /// Lo que se está arrastrando desde la biblioteca, si hay (Esc lo cancela).
+    pub(super) fn get(ctx: &egui::Context) -> Option<Arc<Dragged>> {
+        egui::DragAndDrop::payload::<Dragged>(ctx)
+    }
+}
+
+/// Dónde caería lo arrastrado: lo anota, mientras se dibuja, el lugar que está bajo el mouse y lo recibe.
+#[derive(Clone, PartialEq)]
+pub(super) enum Target {
+    /// Una carpeta (None = la de los clips).
+    Dir(Option<PathBuf>),
+    NewFolder,
+    Timeline,
+}
+
+/// Un importado que se está copiando a una carpeta: cuánto va (0 a 1, en los bits de un f32) y cómo terminó.
+struct Copying {
+    from: PathBuf,
+    progress: Arc<AtomicU32>,
+    done: mpsc::Receiver<std::io::Result<PathBuf>>,
+}
+
+/// Cómo se ve una tarjeta de video.
+struct Look {
+    selected: bool,
+    /// Está en la línea de tiempo.
+    used: bool,
+    /// Se está arrastrando: queda atenuada.
+    dragged: bool,
+    /// Se está copiando a una carpeta: cuánto va.
+    copying: Option<f32>,
+}
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -42,6 +95,11 @@ pub(super) struct Browser {
     /// Lo último que se tocó es la biblioteca: Supr borra lo elegido acá y no en la línea de tiempo.
     pub(super) focus: bool,
     dialog: Option<Dialog>,
+    /// Dónde caería lo que se arrastra, en este cuadro.
+    pub(super) target: Option<Target>,
+    /// Desde cuándo está lo arrastrado sobre «Volver» (pasado T_DWELL se abre la biblioteca).
+    dwell: Option<f64>,
+    copies: Vec<Copying>,
 }
 
 enum Dialog {
@@ -63,13 +121,20 @@ fn videos(n: usize) -> String {
 }
 
 /// Lo que entra en el renglón de abajo de una tarjeta: tamaño y de dónde viene.
-fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, selected: bool, used: bool) -> (egui::Response, bool) {
-    let resp = ui.interact(rect, ui.id().with(("asset", &a.path)), Sense::click());
-    let thumb = Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() - CARD_TEXT_H));
+fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool) {
+    let Look { selected, used, dragged, copying } = look;
+    let resp = ui.interact(rect, ui.id().with(("asset", &a.path)), Sense::click_and_drag());
+    let thumb = card_thumb(rect);
+    let opacity = ui.opacity();
+    if dragged {
+        ui.multiply_opacity(0.4);
+    }
     let p = ui.painter();
     let mut shapes = vec![Shape::rect_filled(thumb, 6.0, CONTROL)];
     match info.and_then(|i| i.cover.as_ref()) {
         Some(t) => shapes.push(Shape::image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
+        // Copiándose, encima va cuánto falta.
+        None if copying.is_some() => {}
         None => {
             let msg = if info.and_then(|i| i.error.as_ref()).is_some() {
                 tr!("No se puede leer", "Can't be read", "Não dá para ler")
@@ -90,12 +155,22 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         shapes.push(Shape::circle_filled(c, 9.0, WHITE));
         shapes.push(Shape::line(vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5), c + egui::vec2(4.5, -3.5)], Stroke::new(2.0_f32, BLACK)));
     }
-    let hovered = ui.rect_contains_pointer(rect);
+    // Mientras se arrastra algo, el mouse no está "encima" de las tarjetas: no se marcan.
+    let hovered = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
     if selected {
         shapes.push(Shape::rect_filled(thumb, 6.0, HOVER_DIM));
         shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, WHITE)));
     } else if hovered {
         shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, BORDER)));
+    }
+    // Copiándose a una carpeta: cuánto va, encima de la miniatura.
+    if let Some(f) = copying {
+        shapes.push(Shape::rect_filled(thumb, 6.0, SCRIM));
+        let pct = (f * 100.0).floor();
+        shapes.push(ui.fonts(|fo| Shape::text(fo, thumb.center() - egui::vec2(0.0, 8.0), Align2::CENTER_CENTER, trf!("Copiando… {pct}%", "Copying… {pct}%", "Copiando… {pct}%"), FontId::proportional(12.5), WHITE)));
+        let bar = Rect::from_center_size(thumb.center() + egui::vec2(0.0, 12.0), egui::vec2(thumb.width() * 0.6, 4.0));
+        shapes.push(Shape::rect_filled(bar, 2.0, CONTROL_HOVER));
+        shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min, egui::vec2(bar.width() * f.clamp(0.0, 1.0), bar.height())), 2.0, WHITE));
     }
     let title = one_line(p, a.title.clone(), FontId::proportional(13.0), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, TEXT));
@@ -114,21 +189,31 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         paint_pressed(ui, c, press(ui, &r), PRESS_DEPTH_ICON, plus);
         add = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(add_label()).clicked();
     }
+    ui.set_opacity(opacity);
     let title = &a.title;
     let resp = resp.on_hover_text(trf!(
-        "{title}\nDoble clic para agregarlo a la línea de tiempo",
-        "{title}\nDouble-click to add it to the timeline",
-        "{title}\nClique duplo para adicioná-lo à linha do tempo"
+        "{title}\nArrastralo a una carpeta o a la línea de tiempo; con doble clic va al final de la línea",
+        "{title}\nDrag it to a folder or to the timeline; double-click to add it at the end of the timeline",
+        "{title}\nArraste-o para uma pasta ou para a linha do tempo; com clique duplo vai para o fim da linha"
     ));
     (resp, add)
 }
 
-fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder) -> egui::Response {
-    let resp = ui.interact(rect, ui.id().with(("folder", &f.path)), Sense::click());
-    let thumb = Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() - CARD_TEXT_H));
+/// La miniatura de una tarjeta (arriba de su nombre y sus datos).
+fn card_thumb(rect: Rect) -> Rect {
+    Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() - CARD_TEXT_H))
+}
+
+/// `drop`: lo que se arrastra caería en esta carpeta (se resalta, sin fundido).
+fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::Response {
+    // También toma el arrastre, así empezar a arrastrar sobre una carpeta no dibuja el recuadro de selección.
+    let resp = ui.interact(rect, ui.id().with(("folder", &f.path)), Sense::click_and_drag());
+    let thumb = card_thumb(rect);
     let p = ui.painter();
-    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, CONTROL)];
-    if ui.rect_contains_pointer(rect) {
+    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, if drop { CONTROL_HOVER } else { CONTROL })];
+    if drop {
+        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, WHITE)));
+    } else if ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none() {
         shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, BORDER)));
     }
     shapes.extend(glyph(Glyph::Folder, thumb.center(), (thumb.height() * 0.32).clamp(18.0, 40.0), ICON));
@@ -191,17 +276,39 @@ impl EditorApp {
             self.browser.focus = ui.rect_contains_pointer(panel);
         }
         let mut todo: Vec<Do> = Vec::new();
+        let dragged = Dragged::get(ui.ctx());
         ui.horizontal(|ui| {
             ui.set_height(32.0);
             match self.browser.dir.clone() {
                 Some(dir) => {
-                    if icon_only_button(ui, Glyph::Back, Kind::Ghost, tr!("Volver a la biblioteca", "Back to the library", "Voltar à biblioteca")).clicked() {
+                    let back = icon_only_button(ui, Glyph::Back, Kind::Ghost, tr!("Volver a la biblioteca", "Back to the library", "Voltar à biblioteca"));
+                    if back.clicked() {
                         todo.push(Do::Open(None));
                     }
                     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(name).family(bold()).size(17.0).color(TEXT)).truncate());
+                    let name = ui.add(egui::Label::new(RichText::new(name).family(bold()).size(17.0).color(TEXT)).truncate());
+                    // «Volver» y el nombre reciben lo que se arrastra: vuelve a la carpeta de clips. Si se queda un
+                    // momento, se abre la biblioteca para soltarlo en otra carpeta.
+                    let zone = back.rect.union(name.rect).expand(4.0);
+                    let r = ui.interact(zone, ui.id().with("lib_back_drop"), Sense::hover());
+                    if dragged.is_some() && r.contains_pointer() {
+                        ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, WHITE));
+                        self.browser.target = Some(Target::Dir(None));
+                        let now = ui.input(|i| i.time);
+                        let left = T_DWELL as f64 - (now - *self.browser.dwell.get_or_insert(now));
+                        if let Some(d) = r.dnd_release_payload::<Dragged>() {
+                            todo.push(Do::Move(d.paths.clone(), self.cfg.output_dir.clone()));
+                        } else if left <= 0.0 {
+                            todo.push(Do::Open(None));
+                        } else {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+                        }
+                    } else {
+                        self.browser.dwell = None;
+                    }
                 }
                 None => {
+                    self.browser.dwell = None;
                     ui.label(RichText::new(tr!("Biblioteca", "Library", "Biblioteca")).family(bold()).size(17.0).color(TEXT));
                 }
             }
@@ -211,8 +318,19 @@ impl EditorApp {
                 if icon_button(ui, Glyph::Plus, tr!("Importar", "Import", "Importar"), Kind::Secondary, Vec2::ZERO).on_hover_text(tip).clicked() {
                     self.import_dialog();
                 }
-                if self.browser.dir.is_none() && icon_only_button(ui, Glyph::NewFolder, Kind::Ghost, new_folder()).clicked() {
-                    todo.push(Do::Dialog(Dialog::Name { name: "Carpeta nueva".into(), files: Vec::new(), rename: None, error: None }));
+                if self.browser.dir.is_none() {
+                    let r = icon_only_button(ui, Glyph::NewFolder, Kind::Ghost, new_folder());
+                    if r.clicked() {
+                        todo.push(Do::Dialog(Dialog::Name { name: new_folder().into(), files: Vec::new(), rename: None, error: None }));
+                    }
+                    // Soltar ahí crea una carpeta con lo arrastrado (pide el nombre, como «Mover a» → «Carpeta nueva…»).
+                    if dragged.is_some() && r.contains_pointer() {
+                        ui.painter().rect_stroke(r.rect.expand(2.0), 8.0, Stroke::new(2.0_f32, WHITE));
+                        self.browser.target = Some(Target::NewFolder);
+                        if let Some(d) = r.dnd_release_payload::<Dragged>() {
+                            todo.push(Do::Dialog(Dialog::Name { name: new_folder().into(), files: d.paths.clone(), rename: None, error: None }));
+                        }
+                    }
                 }
             });
         });
@@ -250,9 +368,9 @@ impl EditorApp {
             if self.browser.dir.is_some() {
                 ui.label(RichText::new(tr!("Esta carpeta está vacía.", "This folder is empty.", "Esta pasta está vazia.")).color(TEXT));
                 let hint = tr!(
-                    "Para traer clips, elegilos en la biblioteca y usá «Mover a» con el clic derecho.",
-                    "To bring clips here, select them in the library and use “Move to” with a right-click.",
-                    "Para trazer clipes, escolha-os na biblioteca e use “Mover para” com o botão direito."
+                    "Para traer clips, arrastralos desde la biblioteca hasta esta carpeta o usá «Mover a» con el clic derecho.",
+                    "To bring clips here, drag them from the library onto this folder or use “Move to” with a right-click.",
+                    "Para trazer clipes, arraste-os da biblioteca até esta pasta ou use “Mover para” com o botão direito."
                 );
                 ui.label(RichText::new(hint).color(MUTED));
             } else {
@@ -295,13 +413,19 @@ impl EditorApp {
         if let Some(y) = self.browser.set_scroll.take() {
             sa = sa.vertical_scroll_offset(y);
         }
+        let dragged = Dragged::get(ui.ctx());
+        let copying: Vec<(PathBuf, f32)> = self.browser.copies.iter().map(|c| (c.from.clone(), f32::from_bits(c.progress.load(Ordering::Relaxed)))).collect();
         let b = &mut self.browser;
         let out = sa.show_viewport(ui, |ui, view| {
             ui.set_height(n.div_ceil(2) as f32 * row_h);
             let origin = ui.max_rect().min;
             let at = |k: usize| Rect::from_min_size(Pos2::new((k % 2) as f32 * (w + GAP), (k / 2) as f32 * row_h), card);
-            // Fondo: arrastrar elige con un recuadro (también empezando sobre una tarjeta); un clic ahí no elige nada.
-            let bg = ui.interact(view.translate(origin.to_vec2()), ui.id().with("lib_bg"), Sense::click_and_drag());
+            let screen = view.translate(origin.to_vec2());
+            // Fondo: arrastrar desde un lugar sin tarjetas elige con un recuadro; un clic ahí no elige nada.
+            let bg = ui.interact(screen, ui.id().with("lib_bg"), Sense::click_and_drag());
+            // El mouse sobre la lista (no sobre lo que quedó tapado arriba o abajo).
+            let pointer = ui.input(|i| i.pointer.interact_pos()).filter(|h| screen.contains(*h));
+            let mut over_card = false;
             let first = (view.top() / row_h).floor().max(0.0) as usize * 2;
             let last = ((view.bottom() / row_h).ceil() as usize * 2).min(n);
             for k in first.max(nf)..last {
@@ -311,9 +435,18 @@ impl EditorApp {
             let info = self.loader.info.lock().unwrap();
             for k in first..last {
                 let rect = at(k).translate(origin.to_vec2());
+                over_card |= pointer.is_some_and(|h| rect.contains(h));
                 if k < nf {
                     let f = &b.folders[k];
-                    let r = folder_card(ui, rect, f);
+                    // Lo arrastrado cae en la carpeta (si no viene de ella).
+                    let drop = dragged.as_ref().is_some_and(|d| d.from.as_ref() != Some(&f.path)) && pointer.is_some_and(|h| rect.contains(h));
+                    let r = folder_card(ui, rect, f, drop);
+                    if drop {
+                        b.target = Some(Target::Dir(Some(f.path.clone())));
+                        if let Some(d) = r.dnd_release_payload::<Dragged>() {
+                            todo.push(Do::Move(d.paths.clone(), f.path.clone()));
+                        }
+                    }
                     if r.clicked() {
                         todo.push(Do::Open(Some(f.path.clone())));
                     }
@@ -340,7 +473,27 @@ impl EditorApp {
                 }
                 let ai = k - nf;
                 let a = &self.assets[ai];
-                let (r, add) = asset_card(ui, rect, a, info.get(&a.path), b.sel.contains(&a.path), used.contains(a.path.as_path()));
+                let look = Look {
+                    selected: b.sel.contains(&a.path),
+                    used: used.contains(a.path.as_path()),
+                    dragged: dragged.as_ref().is_some_and(|d| d.paths.contains(&a.path)),
+                    copying: copying.iter().find(|c| c.0 == a.path).map(|c| c.1),
+                };
+                let (r, add) = asset_card(ui, rect, a, info.get(&a.path), look);
+                // Arrastrar una tarjeta lleva lo elegido; si no estaba elegida, pasa a ser lo único elegido.
+                if r.drag_started() {
+                    if !b.sel.contains(&a.path) {
+                        b.sel = HashSet::from([a.path.clone()]);
+                        b.anchor = Some(ai);
+                    }
+                    let thumb = card_thumb(rect).size();
+                    r.dnd_set_drag_payload(Dragged {
+                        paths: self.assets.iter().filter(|x| b.sel.contains(&x.path)).map(|x| x.path.clone()).collect(),
+                        from: b.dir.clone(),
+                        cover: info.get(&a.path).and_then(|i| i.cover.clone()),
+                        size: thumb * (GHOST_W / thumb.x),
+                    });
+                }
                 if add {
                     todo.push(Do::Add(if b.sel.contains(&a.path) { self.assets.iter().filter(|x| b.sel.contains(&x.path)).map(|x| x.path.clone()).collect() } else { vec![a.path.clone()] }));
                 } else if r.double_clicked() {
@@ -422,26 +575,38 @@ impl EditorApp {
             }
             drop(info);
 
+            // Cerca del borde de arriba o de abajo, la lista se desplaza sola: más rápido cuanto más cerca.
+            let edge = |y: f32| ((y - (screen.bottom() - EDGE)).max(0.0) - (screen.top() + EDGE - y).max(0.0)) / EDGE;
+            let mut push = 0.0;
+            // Videos de una carpeta llevados a la biblioteca (que se abrió al dejarlos sobre «Volver»): soltarlos entre
+            // las tarjetas también los trae acá.
+            if let (Some(d), Some(h)) = (&dragged, pointer) {
+                push = edge(h.y);
+                if !over_card && d.from != b.dir {
+                    b.target = Some(Target::Dir(b.dir.clone()));
+                    if let Some(d) = bg.dnd_release_payload::<Dragged>() {
+                        todo.push(Do::Move(d.paths.clone(), b.dir.clone().unwrap_or_else(|| self.cfg.output_dir.clone())));
+                    }
+                }
+            }
             // Recuadro de selección.
-            let pointer = ui.input(|i| i.pointer.interact_pos());
             if bg.drag_started() {
                 let start = ui.input(|i| i.pointer.press_origin()).unwrap_or_default() - origin.to_vec2();
                 let keep = if ui.input(|i| i.modifiers.command) { b.sel.clone() } else { HashSet::new() };
                 b.marquee = Some((start, keep));
             }
-            if let (Some((start, keep)), Some(h), true) = (&b.marquee, pointer, bg.dragged()) {
+            if let (Some((start, keep)), Some(h), true) = (&b.marquee, ui.input(|i| i.pointer.interact_pos()), bg.dragged()) {
                 let r = Rect::from_two_pos(*start, h - origin.to_vec2());
                 b.sel = keep.clone();
                 b.sel.extend((nf..n).filter(|&k| at(k).intersects(r)).map(|k| self.assets[k - nf].path.clone()));
                 marquee(ui.painter(), r.translate(origin.to_vec2()));
-                // Cerca del borde (o afuera), la lista se desplaza sola.
-                let screen = view.translate(origin.to_vec2());
-                let push = ((h.y - (screen.bottom() - EDGE)).max(0.0) - (screen.top() + EDGE - h.y).max(0.0)) / EDGE;
-                if push != 0.0 {
-                    let dt = ui.input(|i| i.stable_dt).min(0.05);
-                    b.set_scroll = Some((b.scroll + push.clamp(-1.0, 1.0) * AUTO_SCROLL * dt).max(0.0));
-                    ui.ctx().request_repaint();
-                }
+                // Con el recuadro, también con el mouse afuera.
+                push = edge(h.y);
+            }
+            if push != 0.0 {
+                let dt = ui.input(|i| i.stable_dt).min(0.05);
+                b.set_scroll = Some((b.scroll + push.clamp(-1.0, 1.0) * AUTO_SCROLL * dt).max(0.0));
+                ui.ctx().request_repaint();
             }
             if bg.drag_stopped() {
                 b.marquee = None;
@@ -452,6 +617,58 @@ impl EditorApp {
             }
         });
         self.browser.scroll = out.state.offset.y;
+    }
+
+    /// Después de dibujar todo: la miniatura de lo que se arrastra desde la biblioteca sigue al mouse 1 a 1 (sobre la
+    /// línea de tiempo la reemplazan las piezas, que dibuja ella), con la cantidad si son varios y adónde iría. Donde
+    /// no se puede soltar, el cursor lo dice.
+    pub(super) fn library_drag(&mut self, ctx: &egui::Context) {
+        let target = self.browser.target.take();
+        let (Some(d), Some(h)) = (Dragged::get(ctx), ctx.input(|i| i.pointer.interact_pos())) else { return };
+        ctx.data_mut(|m| m.insert_temp(egui::Id::new(DRAG_CURSOR), if target.is_some() { CursorIcon::Grabbing } else { CursorIcon::NoDrop }));
+        if target == Some(Target::Timeline) {
+            return;
+        }
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("lib_drag")));
+        let r = Rect::from_min_size(h + GHOST_AT, d.size);
+        let n = d.paths.len();
+        // Varios: otras tarjetas asoman detrás.
+        for k in (1..n.min(3)).rev() {
+            let behind = r.translate(egui::vec2(4.0, -4.0) * k as f32);
+            p.rect_filled(behind, 6.0, CONTROL_HOVER);
+            p.rect_stroke(behind, 6.0, Stroke::new(1.0_f32, BORDER));
+        }
+        p.rect_filled(r, 6.0, CONTROL);
+        if let Some(t) = &d.cover {
+            p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(0.85));
+        }
+        p.rect_stroke(r, 6.0, Stroke::new(1.0_f32, WHITE.gamma_multiply(0.6)));
+        if n > 1 {
+            let g = p.layout_no_wrap(fmt_count(n), FontId::new(12.0, bold()), BLACK);
+            let c = r.right_top() + egui::vec2(-2.0, 2.0);
+            p.circle_filled(c, (g.size().x / 2.0 + 6.0).max(11.0), WHITE);
+            p.galley(c - g.size() / 2.0, g, BLACK);
+        }
+        // Adónde va: «Mover a «Clips»»; los importados se copian.
+        let copy = d.paths.iter().all(|x| self.imported.contains(x));
+        let label = match &target {
+            Some(Target::Dir(Some(dir))) => {
+                let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                if copy {
+                    trf!("Copiar a «{name}»", "Copy to “{name}”", "Copiar para “{name}”")
+                } else {
+                    trf!("Mover a «{name}»", "Move to “{name}”", "Mover para “{name}”")
+                }
+            }
+            Some(Target::Dir(None)) => tr!("Mover a la biblioteca", "Move to the library", "Mover para a biblioteca").into(),
+            Some(Target::NewFolder) if copy => tr!("Copiar a una carpeta nueva", "Copy to a new folder", "Copiar para uma pasta nova").into(),
+            Some(Target::NewFolder) => tr!("Mover a una carpeta nueva", "Move to a new folder", "Mover para uma pasta nova").into(),
+            _ => return,
+        };
+        let g = one_line(&p, label, FontId::proportional(12.5), 260.0);
+        let badge = Rect::from_min_size(Pos2::new(r.left(), r.bottom() + 6.0), g.size() + egui::vec2(12.0, 6.0));
+        p.rect_filled(badge, 4.0, BADGE);
+        p.galley(badge.min + egui::vec2(6.0, 3.0), g, WHITE);
     }
 
     /// Hay un diálogo de la biblioteca abierto (los atajos esperan).
@@ -482,13 +699,18 @@ impl EditorApp {
         busy
     }
 
+    /// Mueve los videos a la carpeta `dir`. Los importados se copian (en segundo plano): el original no se toca.
     fn move_assets(&mut self, paths: Vec<PathBuf>, dir: &Path) {
-        if self.busy_with(&paths) {
+        let (imported, own): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| self.imported.contains(p));
+        if self.busy_with(&own) {
             return;
         }
-        self.release_files(&paths);
+        for p in imported {
+            self.copy_imported(p, dir);
+        }
+        self.release_files(&own);
         let mut failed = Vec::new();
-        for p in &paths {
+        for p in &own {
             match library::move_into(p, dir) {
                 Ok(to) => self.moved_file(p, &to),
                 Err(e) => {
@@ -499,10 +721,58 @@ impl EditorApp {
         }
         self.browser.sel.clear();
         self.scan();
-        if !failed.is_empty() {
-            let files = failed.join(", ");
-            self.message = Some((false, trf!("No se pudo mover: {files}", "Couldn't move: {files}", "Não foi possível mover: {files}"), None));
+        not_moved(&mut self.message, &failed);
+    }
+
+    /// Copia un importado a la carpeta `dir` en un hilo; su tarjeta muestra cuánto va. Al terminar sale de la lista de
+    /// importados (`poll_copies`).
+    fn copy_imported(&mut self, p: PathBuf, dir: &Path) {
+        if self.browser.copies.iter().any(|c| c.from == p) {
+            return;
         }
+        let (tx, done) = mpsc::channel();
+        let progress = Arc::new(AtomicU32::new(0));
+        let (from, dir, pr, ctx) = (p.clone(), dir.to_path_buf(), progress.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut shown = 0.0;
+            let r = library::copy_into(&from, &dir, |f| {
+                pr.store(f.to_bits(), Ordering::Relaxed);
+                // Se redibuja cuando el número que se ve cambia, no con cada bloque copiado.
+                if f - shown >= 0.01 {
+                    shown = f;
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.browser.copies.push(Copying { from: p, progress, done });
+    }
+
+    /// Las copias de importados que terminaron: salen de la lista de importados (o se avisa que no se pudo).
+    pub(super) fn poll_copies(&mut self) {
+        let mut copied = Vec::new();
+        let mut failed = Vec::new();
+        self.browser.copies.retain(|c| match c.done.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => true,
+            Ok(Ok(_)) => {
+                copied.push(c.from.clone());
+                false
+            }
+            Ok(Err(e)) => {
+                crate::log::log(&format!("biblioteca: no se pudo copiar {}: {e}", c.from.display()));
+                failed.push(library::pretty_name(&c.from));
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
+        if copied.is_empty() && failed.is_empty() {
+            return;
+        }
+        self.imported.retain(|p| !copied.contains(p));
+        library::save_imported(&self.imported);
+        self.scan();
+        not_moved(&mut self.message, &failed);
     }
 
     fn delete_assets(&mut self, paths: Vec<PathBuf>) {
@@ -745,12 +1015,37 @@ impl EditorApp {
     }
 }
 
+/// Dónde `library_drag` deja el cursor de este cuadro.
+const DRAG_CURSOR: &str = "lib_drag_cursor";
+
+/// egui muestra la mano cerrada mientras se arrastra algo, al final de cada cuadro y encima de lo que se haya
+/// pedido: esto va después y pone el cursor de `library_drag` (el de "no se puede soltar" donde no sirve).
+pub(super) fn drag_cursor_hook(ctx: &egui::Context) {
+    ctx.on_end_pass(
+        DRAG_CURSOR,
+        Arc::new(|ctx| {
+            let id = egui::Id::new(DRAG_CURSOR);
+            if let Some(c) = ctx.data_mut(|m| m.remove_temp::<CursorIcon>(id)) {
+                ctx.set_cursor_icon(c);
+            }
+        }),
+    );
+}
+
 fn add_label() -> &'static str {
     tr!("Agregar a la línea de tiempo", "Add to the timeline", "Adicionar à linha do tempo")
 }
 
 fn new_folder() -> &'static str {
     tr!("Carpeta nueva", "New folder", "Nova pasta")
+}
+
+/// "No se pudo mover: …" con los videos que fallaron, si alguno falló.
+fn not_moved(message: &mut Option<(bool, String, Option<PathBuf>)>, failed: &[String]) {
+    if !failed.is_empty() {
+        let files = failed.join(", ");
+        *message = Some((false, trf!("No se pudo mover: {files}", "Couldn't move: {files}", "Não foi possível mover: {files}"), None));
+    }
 }
 
 /// "Está en la línea de tiempo…" para `used` videos que se van a quitar de ahí (`these`: de los elegidos;

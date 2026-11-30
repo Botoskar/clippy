@@ -16,6 +16,7 @@ use super::library;
 use super::inspector::{fmt_speed, SPEEDS};
 use super::media::Curve;
 use super::timeline::{Faded, Piece, TrackKind, Trimmed, MAX_TRACKS};
+use super::browser::{Dragged, Target};
 use super::{EditorApp, HelpTab};
 
 const PAD: f32 = 16.0;
@@ -752,7 +753,14 @@ impl EditorApp {
     fn tracks(&mut self, ui: &mut egui::Ui, tracks_h: f32) {
         let view_w = ui.available_width();
         let left = ui.cursor().min.x;
-        let total = self.total();
+        let hovered = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, egui::vec2(view_w, tracks_h + SCROLLBAR_H)));
+        // Videos de la biblioteca arrastrados encima.
+        let dropping = Dragged::get(ui.ctx()).filter(|_| hovered);
+        let mut total = self.total();
+        if let Some(d) = dropping.as_ref().filter(|_| total == 0) {
+            // Vacía: la escala con la que van a quedar al soltarlos.
+            total = d.paths.iter().filter_map(|p| self.loader.probe(p)).map(|p| p.duration).sum();
+        }
         let total_s = (total as f32 / 1e7).max(1.0);
         let fit = ((view_w - 2.0 * PAD) / total_s).max(1.0);
         let frozen = match self.drag {
@@ -761,7 +769,6 @@ impl EditorApp {
         };
 
         // Zoom con Ctrl + rueda (alrededor del puntero), desplazamiento con la rueda.
-        let hovered = ui.rect_contains_pointer(Rect::from_min_size(ui.cursor().min, egui::vec2(view_w, tracks_h + SCROLLBAR_H)));
         if hovered {
             let (zoom_delta, scroll_y, at) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y, i.pointer.hover_pos().map(|p| p.x)));
             if zoom_delta != 1.0 {
@@ -795,7 +802,7 @@ impl EditorApp {
             self.set_scroll = Some((ph_x - 80.0).max(0.0));
         }
         // Arrastrando cerca de un costado, la línea se desplaza sola: más rápido cuanto más cerca (o más afuera).
-        if !matches!(self.drag, Drag::None) && ui.input(|i| i.pointer.is_decidedly_dragging()) {
+        if (!matches!(self.drag, Drag::None) || dropping.is_some()) && ui.input(|i| i.pointer.is_decidedly_dragging()) {
             if let Some(x) = ui.input(|i| i.pointer.interact_pos()).map(|p| p.x) {
                 let push = ((x - (left + view_w - EDGE)).max(0.0) - (left + EDGE - x).max(0.0)) / EDGE;
                 let from = self.set_scroll.unwrap_or(self.scroll_x);
@@ -869,6 +876,37 @@ impl EditorApp {
             .collect()
     }
 
+    /// Dónde empieza cada pieza en pantalla (`xs`, de `piece_xs`).
+    fn seen(&self, xs: &[Vec<(f32, f32)>]) -> Vec<(u64, f32)> {
+        self.tracks.iter().zip(xs).flat_map(|(t, row)| t.clips.iter().zip(row).map(|(p, x)| (p.id, x.0))).collect()
+    }
+
+    /// Recién soltado algo: cada pieza se desliza desde donde se veía (`was`: x de su inicio) hasta su lugar.
+    fn settle_from(&mut self, ui: &egui::Ui, was: &[(u64, f32)], tx: impl Fn(i64) -> f32) {
+        if reduced_motion() {
+            return;
+        }
+        let mut from = Vec::new();
+        for t in &self.tracks {
+            from.extend(t.clips.iter().filter_map(|p| was.iter().find(|w| w.0 == p.id).map(|w| (p.id, w.1 - tx(p.start)))));
+        }
+        self.settle = Some((ui.input(|i| i.time), from));
+    }
+
+    /// Adónde va cada parte de un video de la biblioteca soltado a la altura `y`: la de su tipo, a la pista bajo el
+    /// mouse, y la otra a la primera de su tipo (como con «+»); fuera de las pistas, cada una a la más cercana de su
+    /// tipo. Devuelve la pista de la imagen y la del sonido (None: no hay pistas de audio).
+    fn drop_tracks(&self, rows: &[(usize, Rangef)], y: f32) -> (usize, Option<usize>) {
+        let over = rows.iter().find(|r| r.1.contains(y)).map(|r| r.0);
+        let away = |r: &Rangef| (r.min - y).max(y - r.max).max(0.0);
+        let pick = |kind: TrackKind| match over {
+            Some(ti) if self.tracks[ti].kind == kind => Some(ti),
+            Some(_) => self.tracks.iter().position(|t| t.kind == kind),
+            None => rows.iter().filter(|r| self.tracks[r.0].kind == kind).min_by(|a, b| away(&a.1).total_cmp(&away(&b.1))).map(|r| r.0),
+        };
+        (pick(TrackKind::Video).unwrap_or(0), pick(TrackKind::Audio))
+    }
+
     fn draw_tracks(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, pps: f32) {
         let x0 = rect.left() + PAD;
         let tx = |t: i64| x0 + t as f32 / 1e7 * pps;
@@ -900,6 +938,28 @@ impl EditorApp {
         let xs = self.piece_xs(ui, tx);
         #[cfg(feature = "devtools")]
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test_layout"), super::devtools::TestLayout { x0, pps, rows: rows.clone(), ruler, view: ui.clip_rect() }));
+
+        // Videos arrastrados desde la biblioteca: en qué pistas y desde qué momento caerían (el del mouse). Al
+        // soltarlos caen ahí, con la misma regla que una pieza que se mueve, y se deslizan desde donde se veían.
+        let mut incoming = resp.dnd_hover_payload::<Dragged>().zip(ui.input(|i| i.pointer.interact_pos())).map(|(d, h)| {
+            let (vt, at) = self.drop_tracks(&rows, h.y);
+            (d, xt(h.x).max(0), vt, at)
+        });
+        if let Some((d, start, vt, at)) = &incoming {
+            self.browser.target = Some(Target::Timeline);
+            for p in &d.paths {
+                self.loader.want_strip(p);
+            }
+            if resp.dnd_release_payload::<Dragged>().is_some() {
+                let mut was = self.seen(&xs);
+                let new = self.drop_videos(&d.paths, *start, *vt, *at);
+                was.extend(new.into_iter().map(|(id, t)| (id, tx(t))));
+                self.settle_from(ui, &was, tx);
+                incoming = None;
+            }
+        }
+        // Las piezas que se ven llegar (se arman antes de dibujar: leer un archivo toma la misma traba que las miniaturas).
+        let arriving = incoming.as_ref().map_or_else(Vec::new, |(d, start, vt, at)| self.arrivals(&d.paths, *start, *vt, *at));
 
         // --- Interacción ---
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
@@ -1117,13 +1177,7 @@ impl EditorApp {
                             let s = self.find(id).map_or(0, |(ti, i)| self.tracks[ti].clips[i].start);
                             self.commit(before, s);
                         }
-                        if !reduced_motion() {
-                            let mut from = Vec::new();
-                            for t in &self.tracks {
-                                from.extend(t.clips.iter().filter_map(|p| was.iter().find(|w| w.0 == p.id).map(|w| (p.id, w.1 - tx(p.start)))));
-                            }
-                            self.settle = Some((ui.input(|i| i.time), from));
-                        }
+                        self.settle_from(ui, &was, tx);
                     }
                 }
                 Drag::Marker { before, .. } => {
@@ -1246,10 +1300,15 @@ impl EditorApp {
             painter.rect_filled(Rect::from_x_y_ranges(rect.x_range(), *yr), 4.0, TRACK_LANE);
         }
 
-        if self.is_empty() {
+        if self.is_empty() && incoming.is_none() {
             let r = Rect::from_min_max(Pos2::new(x0, ruler.bottom() + LANE_GAP), Pos2::new(rect.right() - PAD, lanes_bottom));
             painter.rect_stroke(r, 8.0, Stroke::new(1.0_f32, CONTROL_HOVER));
-            painter.text(r.center(), Align2::CENTER_CENTER, tr!("Hacé clic en un video de la biblioteca o arrastralo acá", "Click a video in the library or drag it here", "Clique em um vídeo da biblioteca ou arraste-o para cá"), FontId::proportional(14.0), MUTED);
+            let hint = tr!(
+                "Arrastrá acá un video de la biblioteca o hacé doble clic en él",
+                "Drag a video from the library here or double-click it",
+                "Arraste para cá um vídeo da biblioteca ou clique duas vezes nele"
+            );
+            painter.text(r.center(), Align2::CENTER_CENTER, hint, FontId::proportional(14.0), MUTED);
             return;
         }
 
@@ -1321,6 +1380,34 @@ impl EditorApp {
                 }
             }
         }
+        // Con el imán, una barra marca dónde queda una pieza cuyo centro cae en `center` de la pista `dest` (sin contar las
+        // piezas `skip`, que se están moviendo).
+        let magnet_bar = |dest: usize, center: i64, skip: &[(usize, usize)], row: Rect| {
+            if !self.prefs.magnet {
+                return;
+            }
+            let others: Vec<usize> = (0..self.tracks[dest].clips.len()).filter(|&k| !skip.contains(&(dest, k))).collect();
+            let k = others.iter().filter(|&&k| self.tracks[dest].clips[k].start + self.tracks[dest].clips[k].len / 2 < center).count();
+            let bar_x = match others.get(k) {
+                Some(&k) => xs[dest][k].0,
+                None => others.last().map_or(x0, |&k| xs[dest][k].1),
+            };
+            painter.rect_filled(Rect::from_center_size(Pos2::new(bar_x - 1.0, row.center().y), egui::vec2(3.0, row.height() + 6.0)), 1.5, WHITE);
+        };
+        // Videos que llegan de la biblioteca: siguen al mouse como van a quedar, con su largo real, en sus pistas y con
+        // su sonido. Con el imán, la barra marca adónde va el primero de cada pista (los demás, detrás).
+        let mut barred = Vec::new();
+        for (ti, p) in arriving {
+            let Some(yr) = row_of(ti) else { continue };
+            let row = Rect::from_x_y_ranges(rect.x_range(), yr);
+            if !barred.contains(&ti) {
+                barred.push(ti);
+                magnet_bar(ti, p.start + p.len / 2, &[], row);
+            }
+            let video = self.tracks[ti].kind == TrackKind::Video;
+            let m = draw_piece(&painter, &p, info.get(&p.path), (tx(p.start), tx(p.end())), row.translate(egui::vec2(0.0, -4.0)), video, pps, true, 0.75, (0, 0));
+            missing.entry(p.path.clone()).or_default().extend(m);
+        }
         // Lo que se está moviendo sigue al mouse, en la pista donde caería. Con el imán, una barra marca dónde va a
         // quedar en cada pista lo primero que cae ahí (lo demás va detrás).
         if let Some((parts, dx)) = &moved {
@@ -1329,16 +1416,9 @@ impl EditorApp {
                 let p = &self.tracks[tj].clips[j];
                 let (a, b) = (xs[tj][j].0 + dx, xs[tj][j].1 + dx);
                 let row = Rect::from_x_y_ranges(rect.x_range(), row_of(dest).unwrap_or(rows[0].1));
-                if self.prefs.magnet && !barred.contains(&dest) {
+                if !barred.contains(&dest) {
                     barred.push(dest);
-                    let center = xt((a + b) / 2.0);
-                    let others: Vec<usize> = (0..self.tracks[dest].clips.len()).filter(|&k| !moving.contains(&(dest, k))).collect();
-                    let k = others.iter().filter(|&&k| self.tracks[dest].clips[k].start + self.tracks[dest].clips[k].len / 2 < center).count();
-                    let bar_x = match others.get(k) {
-                        Some(&k) => xs[dest][k].0,
-                        None => others.last().map_or(x0, |&k| xs[dest][k].1),
-                    };
-                    painter.rect_filled(Rect::from_center_size(Pos2::new(bar_x - 1.0, row.center().y), egui::vec2(3.0, row.height() + 6.0)), 1.5, WHITE);
+                    magnet_bar(dest, xt((a + b) / 2.0), &moving, row);
                 }
                 let video = self.tracks[dest].kind == TrackKind::Video;
                 let m = draw_piece(&painter, p, info.get(&p.path), (a, b), row.translate(egui::vec2(0.0, -4.0)), video, pps, true, 0.75, self.tracks[tj].overlaps()[j]);

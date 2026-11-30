@@ -483,21 +483,68 @@ pub fn recycle(p: &Path) -> std::io::Result<()> {
     })
 }
 
+/// Los nombres libres para el video `p` en la carpeta `dir`: el suyo y, si ya hay uno que se llama igual,
+/// con " (2)", " (3)"...
+fn free_names(p: &Path, dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = dir.to_path_buf();
+    (1..).map(move |n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") })).filter(|to| !to.exists())
+}
+
 /// Mueve un video a la carpeta `dir` (si ahí hay uno que se llama igual, le agrega un número). Su caché se va con
 /// él. Devuelve dónde quedó.
 pub fn move_into(p: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut to = dir.join(format!("{stem}.{ext}"));
-    let mut n = 2;
-    while to.exists() {
-        to = dir.join(format!("{stem} ({n}).{ext}"));
-        n += 1;
-    }
+    let to = free_names(p, dir).next().unwrap_or_default();
     let cache = crate::clipcache::cache_file(p);
     retry(|| std::fs::rename(p, &to))?;
     let _ = std::fs::rename(cache, crate::clipcache::cache_file(&to));
     Ok(to)
+}
+
+/// Copia un video a la carpeta `dir` (como `move_into`, el original no se toca) y avisa a `progress` (de 0 a 1)
+/// mientras tanto: un clip largo pesa varios GB. Es la copia de `std::fs::copy` (`CopyFileExW`, que mantiene la
+/// fecha del archivo, así su caché sigue valiendo) con su aviso de progreso. Se copia con un nombre que la
+/// biblioteca no muestra y recién al final toma el suyo, sin pisar uno que haya aparecido mientras tanto.
+pub fn copy_into(p: &Path, dir: &Path, mut progress: impl FnMut(f32)) -> std::io::Result<PathBuf> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HANDLE};
+    use windows::Win32::Storage::FileSystem::*;
+    // De Win32_System_WindowsProgramming (no hace falta sumar todo ese módulo por dos números).
+    const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
+    const PROGRESS_CONTINUE: u32 = 0;
+
+    unsafe extern "system" fn report(total: i64, done: i64, _: i64, _: i64, _: u32, _: LPPROGRESS_ROUTINE_CALLBACK_REASON, _: HANDLE, _: HANDLE, data: *const std::ffi::c_void) -> u32 {
+        let progress = &mut *(data as *mut &mut dyn FnMut(f32));
+        progress(if total > 0 { done as f32 / total as f32 } else { 0.0 });
+        PROGRESS_CONTINUE
+    }
+
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!("{stem}.{}-{n}.clippy-tmp", std::process::id()));
+    let mut cb: &mut dyn FnMut(f32) = &mut progress;
+    let data = &mut cb as *mut &mut dyn FnMut(f32) as *const std::ffi::c_void;
+    if let Err(e) = unsafe { CopyFileExW(&HSTRING::from(p.as_os_str()), &HSTRING::from(tmp.as_os_str()), Some(report), Some(data), None, COPY_FILE_FAIL_IF_EXISTS) } {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    for to in free_names(p, dir) {
+        // Sin MOVEFILE_REPLACE_EXISTING: si otro tomó ese nombre recién, se prueba el siguiente.
+        match unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(to.as_os_str()), MOVE_FILE_FLAGS(0)) } {
+            Ok(()) => {
+                let _ = std::fs::copy(crate::clipcache::cache_file(p), crate::clipcache::cache_file(&to));
+                return Ok(to);
+            }
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() || e.code() == ERROR_FILE_EXISTS.to_hresult() => continue,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
+    }
+    unreachable!("free_names no termina")
 }
 
 /// Le cambia el nombre a una carpeta (`from` -> `to`); las cachés de sus videos se van con ellos. Devuelve dónde

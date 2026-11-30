@@ -61,6 +61,9 @@ pub const T_MODAL: f32 = 0.2;
 pub const T_FADE: f32 = 0.15;
 /// Piezas que se acomodan en su lugar después de soltarlas.
 pub const T_SETTLE: f32 = 0.2;
+/// Cuánto se queda lo que se arrastra sobre «Volver» antes de abrir la biblioteca (como las carpetas del
+/// Explorador y del Finder): no es una animación, es una espera.
+pub const T_DWELL: f32 = 0.7;
 /// Cuánto se achica un botón apretado a fondo (0.97) y uno chico de solo ícono (0.95).
 pub const PRESS_DEPTH: f32 = 0.03;
 pub const PRESS_DEPTH_ICON: f32 = 0.05;

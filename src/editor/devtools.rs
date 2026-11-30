@@ -18,6 +18,9 @@ use super::EditorApp;
 /// `--test-export <salida.mp4> <pista> <archivo> <ini_s> <fin_s> [<pista> <archivo> <ini_s> <fin_s> ...]` (ver `parts`)
 /// `--test-frame <archivo> <t_s> <salida.ppm>`
 /// `--test-session <archivo>` (ver `test_session`)
+/// `--test-copy <archivo> <carpeta>` (como un importado soltado en una carpeta)
+/// `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...` (videos soltados en la línea de tiempo)
+/// Con ventana: `--editor` con `CLIPPY_TEST_POINTER` (ver `test_pointer`) mueve el mouse y aprieta solo.
 fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
 }
@@ -293,6 +296,181 @@ fn test_ui(steps: &[String]) -> i32 {
     0
 }
 
+/// Un paso de `CLIPPY_TEST_POINTER`.
+#[derive(Clone)]
+enum Step {
+    /// Esperar tantos cuadros.
+    Wait(u32),
+    /// Esperar tantos segundos (desde que empieza la espera, o hasta ese momento si ya empezó).
+    Pause(f64, Option<f64>),
+    /// Llevar el mouse ahí (en puntos de la ventana) en tantos cuadros, en línea recta.
+    Glide(egui::Pos2, u32),
+    Down,
+    Up,
+    /// Apretar y soltar una tecla (con Ctrl o Shift si están apretados).
+    Key(egui::Key),
+    /// Ctrl y Shift apretados (o sueltos) desde acá.
+    Mods(egui::Modifiers),
+    /// Captura de la ventana (BMP) en esa ruta.
+    Shot(PathBuf),
+    /// Anota en clippy.log la línea de tiempo y la biblioteca.
+    Dump,
+    Quit,
+}
+
+/// El guion del mouse: lo que falta y dónde está.
+struct Script {
+    steps: std::collections::VecDeque<Step>,
+    at: egui::Pos2,
+    mods: egui::Modifiers,
+    shot: Option<PathBuf>,
+}
+
+static SCRIPT: std::sync::Mutex<Option<Script>> = std::sync::Mutex::new(None);
+
+/// Lee `CLIPPY_TEST_POINTER`: pasos separados por `;` (`move x y [cuadros]`, `down`, `up`, `key Escape`, `wait cuadros`,
+/// `pause ms`,
+/// `ctrl`, `shift`, `nomods`, `shot ruta.bmp`, `dump`, `quit`). Las coordenadas son puntos de la ventana (con `CLIPPY_TEST_WINDOW` el tamaño
+/// queda fijo).
+fn parse_script(spec: &str) -> Script {
+    let mut steps = std::collections::VecDeque::new();
+    for s in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let w: Vec<&str> = s.split_whitespace().collect();
+        let num = |i: usize| w.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
+        steps.push_back(match w[0] {
+            "move" => Step::Glide(egui::pos2(num(1), num(2)), num(3).max(1.0) as u32),
+            "down" => Step::Down,
+            "up" => Step::Up,
+            "key" => Step::Key(w.get(1).and_then(|k| egui::Key::from_name(k)).unwrap_or(egui::Key::Escape)),
+            "ctrl" => Step::Mods(egui::Modifiers::COMMAND),
+            "shift" => Step::Mods(egui::Modifiers::SHIFT),
+            "nomods" => Step::Mods(egui::Modifiers::NONE),
+            "wait" => Step::Wait(num(1) as u32),
+            "pause" => Step::Pause(num(1) as f64 / 1000.0, None),
+            "shot" => Step::Shot(PathBuf::from(s[4..].trim())),
+            "dump" => Step::Dump,
+            "quit" => Step::Quit,
+            other => {
+                crate::log::log(&format!("CLIPPY_TEST_POINTER: no entiendo «{other}»"));
+                Step::Wait(0)
+            }
+        });
+    }
+    Script { steps, at: egui::Pos2::ZERO, mods: egui::Modifiers::NONE, shot: None }
+}
+
+/// BMP de 24 bits de una captura (sin sumar dependencias para escribir PNG).
+fn save_bmp(path: &std::path::Path, img: &egui::ColorImage) {
+    let [w, h] = img.size;
+    let row = (w * 3).div_ceil(4) * 4;
+    let mut b = Vec::with_capacity(54 + row * h);
+    let size = (54 + row * h) as u32;
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(h as i32).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(&[0; 24]);
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let c = img.pixels[y * w + x];
+            b.extend_from_slice(&[c.b(), c.g(), c.r()]);
+        }
+        b.resize(b.len() + row - w * 3, 0);
+    }
+    let _ = std::fs::write(path, b);
+}
+
+impl EditorApp {
+    /// Con `CLIPPY_TEST_POINTER`, el mouse de verdad no cuenta y el editor hace lo que dice el guion, un paso por
+    /// cuadro: para probar arrastres y sacar capturas en el momento justo sin tocar el mouse.
+    pub(super) fn test_pointer(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let mut guard = SCRIPT.lock().unwrap();
+        if guard.is_none() {
+            let Ok(spec) = std::env::var("CLIPPY_TEST_POINTER") else { return };
+            *guard = Some(parse_script(&spec));
+        }
+        let Some(s) = guard.as_mut() else { return };
+        for e in &raw.events {
+            if let egui::Event::Screenshot { image, .. } = e {
+                if let Some(path) = s.shot.take() {
+                    save_bmp(&path, image);
+                    crate::log::log(&format!("prueba: captura {} ({:?}, {} px por punto)", path.display(), image.size, ctx.pixels_per_point()));
+                }
+            }
+        }
+        raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::PointerGone | egui::Event::MouseWheel { .. }));
+        raw.modifiers = s.mods;
+        if s.shot.is_some() {
+            ctx.request_repaint();
+            return;
+        }
+        let Some(step) = s.steps.pop_front() else { return };
+        let mods = s.mods;
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
+        match step {
+            Step::Wait(n) if n > 1 => s.steps.push_front(Step::Wait(n - 1)),
+            Step::Wait(_) => {}
+            Step::Pause(secs, until) => {
+                let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+                let until = until.unwrap_or(now + secs);
+                if now < until {
+                    s.steps.push_front(Step::Pause(secs, Some(until)));
+                }
+            }
+            Step::Glide(to, n) => {
+                let p = s.at + (to - s.at) / n as f32;
+                s.at = p;
+                raw.events.push(egui::Event::PointerMoved(p));
+                if n > 1 {
+                    s.steps.push_front(Step::Glide(to, n - 1));
+                }
+            }
+            Step::Down => raw.events.push(button(s.at, true)),
+            Step::Up => raw.events.push(button(s.at, false)),
+            Step::Key(k) => raw.events.extend([key(k, true), key(k, false)]),
+            Step::Mods(m) => {
+                s.mods = m;
+                raw.modifiers = m;
+            }
+            // Con la ventana minimizada no hay imagen (egui_glow entra en pánico si se la pide).
+            Step::Shot(path) if ctx.input(|i| i.viewport().minimized == Some(true) || i.screen_rect.width() < 1.0) => {
+                crate::log::log(&format!("prueba: sin captura {} (ventana minimizada)", path.display()));
+            }
+            Step::Shot(path) => {
+                s.shot = Some(path);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            }
+            Step::Dump => {
+                let mut out = String::from("prueba: línea de tiempo\n");
+                for t in &self.tracks {
+                    let kind = if t.kind == TrackKind::Video { "video" } else { "audio" };
+                    out += &format!("  pista {kind}:");
+                    for p in &t.clips {
+                        let name = p.path.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<PathBuf>().display().to_string();
+                        out += &format!(" [{name} {:.2}-{:.2} unión {}]", p.start as f64 / 1e7, p.end() as f64 / 1e7, p.link);
+                    }
+                    out += "\n";
+                }
+                out += &format!("  elegida {:?}, deshacer {}, imán {}\n", self.selected, self.undo.len(), self.prefs.magnet);
+                out += &format!("  biblioteca {:?}: {:?}\n", self.browser.dir, self.assets.iter().map(|a| a.title.clone()).collect::<Vec<_>>());
+                out += &format!("  importados {:?}\n  aviso {:?}", self.imported, self.message.as_ref().map(|m| &m.1));
+                crate::log::log(&out);
+            }
+            Step::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
 pub fn test_cli(args: &[String]) -> i32 {
     let _mf = Mf::init();
     match args.first().map(|s| s.as_str()) {
@@ -330,6 +508,59 @@ pub fn test_cli(args: &[String]) -> i32 {
                     1
                 }
             }
+        }
+        Some("--test-copy") => {
+            // Copia un video a una carpeta como un importado soltado ahí: cuánto va, dónde quedó y su caché.
+            let (from, dir) = (PathBuf::from(&args[1]), PathBuf::from(&args[2]));
+            let mut seen = Vec::new();
+            let t = Instant::now();
+            match library::copy_into(&from, &dir, |f| {
+                if seen.last().is_none_or(|&l: &f32| f - l >= 0.1) {
+                    seen.push(f);
+                }
+            }) {
+                Ok(to) => {
+                    let cache = crate::clipcache::cache_file(&to).exists();
+                    println!("OK {} en {:.2} s, progreso {seen:?}, caché {cache}, original {}", to.display(), t.elapsed().as_secs_f64(), from.exists());
+                    0
+                }
+                Err(e) => {
+                    println!("ERROR {e}");
+                    1
+                }
+            }
+        }
+        Some("--test-drop") => {
+            // Suelta videos de la biblioteca en una línea de tiempo (la de CLIPPY_TEST_TIMELINE) como al arrastrarlos:
+            // `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...`, con la pista en el orden en que se ven (0 = la
+            // de arriba). Anota cómo queda, y cómo queda después de un solo deshacer.
+            let mut app = EditorApp::new(egui::Context::default(), None);
+            app.prefs.magnet = args[1] == "1";
+            let rows = app.display_order();
+            let over = rows.get(args[2].parse::<usize>().unwrap_or(0)).copied().unwrap_or(0);
+            let paths: Vec<PathBuf> = args[4..].iter().map(PathBuf::from).collect();
+            // Como la línea de tiempo: la parte de ese tipo a la pista elegida y la otra a la primera de su tipo.
+            let first = |k: TrackKind| app.tracks.iter().position(|t| t.kind == k);
+            let (vt, at) = match app.tracks[over].kind {
+                TrackKind::Video => (over, first(TrackKind::Audio)),
+                TrackKind::Audio => (first(TrackKind::Video).unwrap_or(0), Some(over)),
+            };
+            let show = |app: &EditorApp| {
+                for t in &app.tracks {
+                    let kind = if t.kind == TrackKind::Video { "video" } else { "audio" };
+                    let pieces: Vec<String> = t.clips.iter().map(|p| format!("{} {:.2}-{:.2} u{}", p.path.file_stem().unwrap_or_default().to_string_lossy(), p.start as f64 / 1e7, p.end() as f64 / 1e7, p.link)).collect();
+                    println!("  {kind}: {}", pieces.join(" | "));
+                }
+            };
+            println!("antes:");
+            show(&app);
+            let new = app.drop_videos(&paths, secs(&args[3]), vt, at);
+            println!("soltados {} (elegidas {:?}):", new.len(), app.selected.iter().map(|s| new.iter().position(|n| n.0 == *s)).collect::<Vec<_>>());
+            show(&app);
+            app.undo();
+            println!("con un deshacer:");
+            show(&app);
+            0
         }
         Some("--test-strip") => {
             let path = PathBuf::from(&args[1]);

@@ -145,6 +145,11 @@ struct EditorApp {
 }
 
 impl eframe::App for EditorApp {
+    #[cfg(feature = "devtools")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.test_pointer(ctx, raw);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         maximize_once(ctx, &mut self.maximized, &Window::Editor.title());
         if self.watcher.take_changed() {
@@ -152,6 +157,7 @@ impl eframe::App for EditorApp {
             self.scan();
         }
         self.poll_export();
+        self.poll_copies();
         self.shortcuts(ctx);
         self.autosave();
         self.tick();
@@ -213,6 +219,7 @@ impl eframe::App for EditorApp {
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::same(18.0)))
             .show(ctx, |ui| self.preview(ui));
 
+        self.library_drag(ctx);
         self.help_window(ctx);
         self.export_dialog(ctx);
         self.library_dialogs(ctx);
@@ -230,6 +237,7 @@ impl EditorApp {
         let cfg = config::load();
         let imported = library::load_imported();
         let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), false);
+        browser::drag_cursor_hook(&ctx);
         let mut app = Self {
             loader: Loader::new(ctx.clone()),
             ctx,
@@ -493,9 +501,9 @@ impl EditorApp {
             (
                 tr!("Biblioteca", "Library", "Biblioteca"),
                 tr!(
-                    "Un clic elige un video (con Ctrl se suman, con Shift se elige un tramo) y arrastrando elegís varios con un recuadro. Doble clic o el + lo suma a la línea de tiempo; también podés arrastrar videos del Explorador a la ventana. Con el clic derecho los movés a una carpeta o los mandás a la Papelera de reciclaje.",
-                    "A click selects a video (Ctrl adds more, Shift selects a range) and dragging selects several with a box. Double-click or the + adds it to the timeline; you can also drag videos from File Explorer into the window. Right-click to move them to a folder or send them to the Recycle Bin.",
-                    "Um clique escolhe um vídeo (com Ctrl você soma, com Shift escolhe um intervalo) e arrastando você escolhe vários com um retângulo. Clique duplo ou o + o adiciona à linha do tempo; você também pode arrastar vídeos do Explorador para a janela. Com o botão direito você os move para uma pasta ou os manda para a Lixeira."
+                    "Un clic elige un video (con Ctrl se suman, con Shift se elige un tramo) y arrastrando desde un lugar vacío elegís varios con un recuadro. Arrastrá lo elegido a una carpeta para guardarlo ahí, a «Volver» para sacarlo, o a la línea de tiempo para ponerlo justo donde cae. Doble clic o el + lo suma al final; también podés arrastrar videos del Explorador a la ventana. Con el clic derecho los movés a una carpeta o los mandás a la Papelera de reciclaje.",
+                    "A click selects a video (Ctrl adds more, Shift selects a range) and dragging from an empty spot selects several with a box. Drag the selection onto a folder to put it there, onto “Back” to take it out, or onto the timeline to place it right where it lands. Double-click or the + adds it at the end; you can also drag videos from File Explorer into the window. Right-click to move them to a folder or send them to the Recycle Bin.",
+                    "Um clique escolhe um vídeo (com Ctrl você soma, com Shift escolhe um intervalo) e arrastando de um lugar vazio você escolhe vários com um retângulo. Arraste o que escolheu para uma pasta para guardá-lo lá, para “Voltar” para tirá-lo, ou para a linha do tempo para colocá-lo bem onde cair. Clique duplo ou o + o adiciona no fim; você também pode arrastar vídeos do Explorador para a janela. Com o botão direito você os move para uma pasta ou os manda para a Lixeira."
                 )
                 .to_string(),
             ),

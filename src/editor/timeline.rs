@@ -505,18 +505,12 @@ impl EditorApp {
         self.after_edit(pos);
     }
 
-    /// Agrega el clip al final de la primera pista de video, con su sonido unido en la primera de audio.
-    pub(super) fn add_to_timeline(&mut self, path: &Path) {
-        let Some(pr) = self.loader.probe(path) else { return };
-        if pr.duration <= MIN_LEN {
-            return;
-        }
-        self.push_undo();
-        let vt = self.first_track(TrackKind::Video);
-        let start = self.tracks[vt].end();
-        let id = self.new_id();
-        let mut p = Piece {
-            id,
+    /// Cómo entra un clip entero en `start`: su imagen y, si tiene, su sonido (sin número ni unión todavía).
+    /// None si no se puede leer o es demasiado corto.
+    fn clip_pieces(&self, path: &Path, start: i64) -> Option<(Piece, Option<Piece>)> {
+        let pr = self.loader.probe(path).filter(|pr| pr.duration > MIN_LEN)?;
+        let p = Piece {
+            id: 0,
             path: path.to_path_buf(),
             start,
             len: pr.duration,
@@ -530,19 +524,108 @@ impl EditorApp {
             curves: (Curve::Linear, Curve::Linear),
             frame: Frame::default(),
         };
-        if pr.audio.is_some() {
+        let a = pr.audio.is_some().then(|| Piece { curves: (Curve::Even, Curve::Even), ..p.clone() });
+        Some((p, a))
+    }
+
+    /// Agrega el clip al final de la primera pista de video, con su sonido unido en la primera de audio.
+    pub(super) fn add_to_timeline(&mut self, path: &Path) {
+        let Some((mut p, a)) = self.clip_pieces(path, 0) else { return };
+        self.push_undo();
+        let vt = self.first_track(TrackKind::Video);
+        let start = self.tracks[vt].end();
+        p.id = self.new_id();
+        p.start = start;
+        if let Some(a) = a {
             p.link = self.new_id();
-            let mut a = p.clone();
-            a.id = self.new_id();
-            a.curves = (Curve::Even, Curve::Even);
+            let a = Piece { id: self.new_id(), start, link: p.link, ..a };
             let at = self.first_track(TrackKind::Audio);
             self.tracks[at].put(vec![a], false);
         }
+        self.select_only(p.id);
         self.tracks[vt].clips.push(p);
-        self.select_only(id);
         self.loader.want_strip(path);
         self.after_edit(start);
         self.message = None;
+    }
+
+    /// Las piezas de los videos `paths` (de la biblioteca) soltados en `start`, uno detrás del otro: la imagen va a la
+    /// pista `vt` y el sonido a `at` (None: todavía no hay pista de audio). Es lo que se ve mientras se arrastran sobre
+    /// la línea de tiempo y lo que suelta `drop_videos`. Cada una con su pista; la imagen y el sonido de un mismo
+    /// video, seguidos.
+    pub(super) fn arrivals(&self, paths: &[PathBuf], start: i64, vt: usize, at: Option<usize>) -> Vec<(usize, Piece)> {
+        let mut t = start.max(0);
+        let mut v = Vec::new();
+        for (k, path) in paths.iter().enumerate() {
+            let Some((p, a)) = self.clip_pieces(path, t) else { continue };
+            t = p.end();
+            // Para dibujar: la imagen y el sonido de un video comparten la unión (así el sonido no repite la etiqueta).
+            let link = k as u64 + 1;
+            v.push((vt, Piece { link: if a.is_some() { link } else { 0 }, ..p }));
+            if let (Some(a), Some(at)) = (a, at) {
+                v.push((at, Piece { link, ..a }));
+            }
+        }
+        v
+    }
+
+    /// Suelta los videos `paths` de la biblioteca en `start` (ver `arrivals`), con la misma regla que al mover una
+    /// pieza (`drop_piece`): con el imán, la primera de cada pista en el lugar que le toca a su centro y cada una de
+    /// las demás detrás de la anterior; sin él, donde se ven. Se deshacen de una vez. Queda elegida la primera
+    /// imagen. Devuelve cada pieza nueva y dónde se veía en la línea antes de soltarla.
+    pub(super) fn drop_videos(&mut self, paths: &[PathBuf], start: i64, vt: usize, at: Option<usize>) -> Vec<(u64, i64)> {
+        if self.arrivals(paths, start, vt, at).is_empty() {
+            return Vec::new();
+        }
+        self.push_undo();
+        // Sin pista de audio, el sonido va a una nueva (como con «+»).
+        let at = at.or_else(|| paths.iter().any(|p| self.has_audio(p)).then(|| self.first_track(TrackKind::Audio)));
+        let arrivals = self.arrivals(paths, start, vt, at);
+        let magnet = self.prefs.magnet;
+        let mut ids = Vec::new();
+        // La última pieza que llegó a cada pista, y la unión de cada video.
+        let mut last: Vec<(usize, u64)> = Vec::new();
+        let mut links: Vec<(u64, u64)> = Vec::new();
+        for (ti, mut p) in arrivals {
+            p.id = self.new_id();
+            ids.push((p.id, p.start));
+            let want = match last.iter().find(|l| l.0 == ti).and_then(|l| self.find(l.1)) {
+                // Su centro justo pasando el de la anterior: con el imán queda pegada detrás de ella.
+                Some((tj, j)) if magnet => {
+                    let q = &self.tracks[tj].clips[j];
+                    q.start + q.len / 2 + 1 - p.len / 2
+                }
+                _ => p.start,
+            };
+            if p.link != 0 {
+                let id = match links.iter().find(|l| l.0 == p.link) {
+                    Some(l) => l.1,
+                    None => {
+                        let id = self.new_id();
+                        links.push((p.link, id));
+                        id
+                    }
+                };
+                p.link = id;
+            }
+            // Entra al final de su pista, suelta (sacarla de ahí no corre nada) y `drop_piece` la ubica.
+            let (id, link) = (p.id, p.link);
+            p.start = self.tracks[ti].end();
+            p.link = 0;
+            self.tracks[ti].clips.push(p);
+            self.drop_piece(id, ti, want);
+            if let Some((tj, j)) = self.find(id) {
+                self.tracks[tj].clips[j].link = link;
+            }
+            last.retain(|l| l.0 != ti);
+            last.push((ti, id));
+        }
+        let first = ids.first().map_or(0, |n| n.0);
+        self.select_only(first);
+        let pos = self.find(first).map_or(0, |(ti, i)| self.tracks[ti].clips[i].start);
+        self.after_edit(pos);
+        self.message = None;
+        ids
     }
 
     /// Las piezas (una por clip, cada una con su pareja) que se editan con el cursor: las elegidas que están en el

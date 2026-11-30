@@ -47,6 +47,7 @@ Solo con `--features devtools`:
 | `--test` o `--editor` con `CLIPPY_TEST_CRASH=<grabadora\|audio\|editor>[:memoria]` | El proceso se cierra en ese lugar (el hilo que graba, un hilo de audio o el editor al abrirse) por un pánico o, con `:memoria`, por quedarse sin memoria: para ver qué queda en `clippy.log`. |
 | `--editor` con `CLIPPY_TEST_POINTER="move 80 400 5; down; move 90 160 20; up; shot a.bmp; dump; quit"` | El editor mueve el mouse, aprieta, saca capturas y anota la línea de tiempo en `clippy.log` solo (el mouse de verdad no cuenta): para probar arrastres sin tocarlo. |
 | `--settings` o `--editor` con `CLIPPY_TEST_WINDOW=<ancho>x<alto>` | La ventana se abre de ese tamaño y sin maximizar, para ver cómo queda angosta (`760x560` es la de ajustes más chica). |
+| `--settings` con `CLIPPY_TEST_PAGE=<atajos\|general>`, `--editor` con `CLIPPY_TEST_TIMELINE` y `CLIPPY_TEST_DIALOG=<exportar\|ayuda\|recortar>` | Abre en esa página, con ese diálogo o recortando la imagen, para sacar capturas sin tocar el mouse. |
 
 ## Mapa del código
 

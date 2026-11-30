@@ -598,7 +598,7 @@ impl SettingsApp {
             row(ui, tr!("Idioma", "Language", "Idioma"), LABEL_W, |ui| {
                 let mut opts = vec![(Language::Auto, tr!("Automático", "Automatic", "Automático"))];
                 opts.extend(Lang::ALL.map(|l| (Language::from(l), l.name())));
-                seg(ui, &mut self.cfg.language, &opts);
+                dropdown(ui, &mut self.cfg.language, &opts);
             });
             let system = Language::Auto.resolve().name();
             hint(

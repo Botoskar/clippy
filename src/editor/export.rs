@@ -251,7 +251,7 @@ impl EditorApp {
                         seg(ui, &mut d.fps, &opts);
                     });
                     row(ui, tr!("Calidad", "Quality", "Qualidade"), 170.0, |ui| {
-                        seg(
+                        dropdown(
                             ui,
                             &mut d.quality,
                             &[

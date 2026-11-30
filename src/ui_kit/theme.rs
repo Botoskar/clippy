@@ -186,7 +186,7 @@ pub enum Kind {
     Primary,
     /// Acción secundaria: gris oscuro.
     Secondary,
-    /// Opción elegida en un grupo.
+    /// Resaltado como el principal, sin serlo: el atajo que espera una tecla nueva.
     Selected,
     /// Sin fondo hasta pasar el mouse.
     Ghost,
@@ -495,50 +495,156 @@ pub fn wide_button(ui: &mut egui::Ui, text: &str, kind: Kind, h: f32) -> egui::R
     button_sized(ui, text, kind, egui::vec2(w, h))
 }
 
-/// Grupo de opciones (una sola elegida) que llena el ancho: del mismo ancho cada una si así entran los textos; si no,
-/// cada una mide su texto y lo que sobra se reparte. Si ni así entran en una línea, siguen en otra (cada línea llena el
-/// ancho) en vez de cortar el texto.
+// --- Selector de opciones (`seg`) -------------------------------------------------------
+/// Alto, aire entre la pista y la pastilla, y redondeo de la pista (el de la pastilla le resta el aire: curvas paralelas).
+const SEG_H: f32 = 32.0;
+const SEG_INSET: f32 = 3.0;
+const SEG_ROUND: f32 = 8.0;
+/// Aire mínimo a los costados del texto de cada opción (sumando los dos lados).
+const SEG_PAD: f32 = 16.0;
+/// Pastilla de la opción elegida (blanca con el texto negro, como siempre se marcó lo elegido), fondo de una opción
+/// mientras se aprieta y raya entre dos que no están elegidas.
+const SEG_THUMB: Color32 = WHITE;
+const SEG_THUMB_TEXT: Color32 = BLACK;
+const SEG_PRESSED: Color32 = Color32::from_rgb(44, 44, 44);
+const SEG_DIVIDER: Color32 = Color32::from_rgb(56, 56, 56);
+/// Alto de la raya entre opciones.
+const SEG_DIVIDER_H: f32 = 14.0;
+
+/// Pocas opciones cortas (una sola elegida) como un control segmentado: una pista con la elegida resaltada encima, que
+/// se desliza hasta la que se toca con el mouse. Llena el ancho: del mismo ancho cada opción si así entran los textos;
+/// si no, cada una mide su texto y lo que sobra se reparte. Si ni así entran en una línea es un desplegable, así no
+/// corta los textos ni sigue en otra línea.
 pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
-    const GAP: f32 = 4.0;
-    // Aire mínimo a los costados del texto (sumando los dos lados).
-    const PAD: f32 = 20.0;
     let width = ui.available_width();
-    let need: Vec<f32> = opts.iter().map(|(_, l)| text_width(ui, l) + PAD).collect();
-    // Cuántas opciones van en cada línea: las que entran, de izquierda a derecha.
-    let mut lines = vec![0usize];
-    let mut used = 0.0;
-    for &w in &need {
-        let n = lines.last_mut().unwrap();
-        if *n > 0 && used + GAP + w > width {
-            lines.push(0);
-            used = 0.0;
-        }
-        used += if used > 0.0 { GAP } else { 0.0 } + w;
-        *lines.last_mut().unwrap() += 1;
+    let need: Vec<f32> = opts.iter().map(|(_, l)| text_width(ui, l) + SEG_PAD).collect();
+    if need.iter().sum::<f32>() + 2.0 * SEG_INSET > width {
+        return dropdown(ui, v, opts);
     }
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, SEG_H), Sense::hover());
+    let inner = rect.shrink(SEG_INSET);
+    let n = opts.len() as f32;
+    let equal = inner.width() / n;
+    let spare = ((inner.width() - need.iter().sum::<f32>()) / n).max(0.0);
+    let fits = need.iter().all(|&w| w <= equal);
+    // Bordes de cada opción, en píxeles enteros para que la pastilla y las rayas queden nítidas.
+    let mut edges = vec![inner.left()];
+    for w in &need {
+        let x = edges.last().unwrap() + if fits { equal } else { w + spare };
+        edges.push(ui.painter().round_to_pixel(x));
+    }
+    *edges.last_mut().unwrap() = inner.right();
+    let cells: Vec<Rect> = edges.windows(2).map(|e| Rect::from_x_y_ranges(e[0]..=e[1], inner.y_range())).collect();
+
     let mut changed = false;
-    let mut first = 0;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-        for n in lines {
-            let line = first..first + n;
-            first += n;
-            ui.horizontal(|ui| {
-                let free = width - GAP * (n as f32 - 1.0);
-                let equal = free / n as f32;
-                let spare = ((free - need[line.clone()].iter().sum::<f32>()) / n as f32).max(0.0);
-                let fits = need[line.clone()].iter().all(|&w| w <= equal);
-                for ((val, label), need) in opts[line.clone()].iter().zip(&need[line]) {
-                    let w = if fits { equal } else { need + spare }.floor();
-                    let kind = if *v == *val { Kind::Selected } else { Kind::Secondary };
-                    if button_sized(ui, label, kind, egui::vec2(w, 32.0)).clicked() && *v != *val {
-                        *v = *val;
-                        changed = true;
-                    }
-                }
-            });
+    let mut by_mouse = false;
+    let resps: Vec<egui::Response> = cells
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let r = ui.interact(c.expand(SEG_INSET), resp.id.with(i), Sense::click());
+            if r.clicked() && *v != opts[i].0 {
+                *v = opts[i].0;
+                changed = true;
+                by_mouse = r.clicked_by(egui::PointerButton::Primary);
+            }
+            if ui.is_enabled() {
+                r.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                r
+            }
+        })
+        .collect();
+    let sel = opts.iter().position(|(o, _)| o == v);
+    let thumb = seg_thumb(ui, resp.id, rect, sel.map(|i| cells[i]), changed && by_mouse);
+    if !ui.is_rect_visible(rect) {
+        return changed;
+    }
+
+    let p = ui.painter();
+    p.rect_filled(rect, SEG_ROUND, CONTROL);
+    // Rayas entre dos opciones que no están elegidas: debajo y al lado de la pastilla no van.
+    for &x in &edges[1..edges.len() - 1] {
+        if thumb.is_some_and(|t| x > t.left() - 1.0 && x < t.right() + 1.0) {
+            continue;
         }
-    });
+        let y = egui::Rangef::new(rect.center().y - SEG_DIVIDER_H / 2.0, rect.center().y + SEG_DIVIDER_H / 2.0);
+        p.vline(x - 0.5, y, Stroke::new(1.0_f32, SEG_DIVIDER));
+    }
+    let pressed: Vec<f32> = resps.iter().map(|r| press(ui, r)).collect();
+    let thumb_round = SEG_ROUND - SEG_INSET;
+    if let Some(t) = thumb {
+        let depth = sel.map_or(0.0, |i| pressed[i]);
+        paint_pressed(ui, t.center(), depth, PRESS_DEPTH, vec![Shape::rect_filled(t, thumb_round, SEG_THUMB)]);
+    }
+    for (i, ((_, label), cell)) in opts.iter().zip(&cells).enumerate() {
+        let galley = ui.painter().layout_no_wrap(label.to_string(), button_font(), Color32::PLACEHOLDER);
+        let pos = ui.painter().round_pos_to_pixels(cell.center() - galley.size() / 2.0);
+        let s = scale_about(cell.center(), 1.0 - PRESS_DEPTH * pressed[i]);
+        let mut shapes = Vec::new();
+        if pressed[i] > 0.0 && sel != Some(i) {
+            shapes.push(Shape::rect_filled(*cell, thumb_round, SEG_PRESSED));
+        }
+        let rest = if resps[i].hovered() && ui.is_enabled() { TEXT } else { MUTED };
+        shapes.push(Shape::galley(pos, galley.clone(), rest));
+        for sh in &mut shapes {
+            sh.transform(s);
+        }
+        p.extend(shapes);
+        // El texto cambia de color donde está la pastilla (también mientras se desliza), no de golpe.
+        if let Some(t) = thumb {
+            let mut lit = Shape::galley(pos, galley, SEG_THUMB_TEXT);
+            lit.transform(s);
+            p.with_clip_rect(t).add(lit);
+        }
+    }
+    changed
+}
+
+/// Dónde va la pastilla de `seg` (`to` es la opción elegida). Se desliza desde donde se ve hasta ahí solo si se eligió
+/// con el mouse (`slide`); si cambió de otra forma (teclado, otro clip, la ventana más ancha) salta. Repinta solo
+/// mientras se mueve. Guarda las posiciones respecto de la pista, por si esta se desplaza.
+fn seg_thumb(ui: &egui::Ui, id: egui::Id, track: Rect, to: Option<Rect>, slide: bool) -> Option<Rect> {
+    let key = id.with("thumb");
+    let Some(to) = to else {
+        ui.data_mut(|d| d.remove::<([f32; 2], [f32; 2], f64)>(key));
+        return None;
+    };
+    let now = ui.input(|i| i.time);
+    let target = [to.left() - track.left(), to.right() - track.left()];
+    let progress = |t0: f64| ease_out((((now - t0) as f32) / T_TOGGLE).clamp(0.0, 1.0));
+    let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [egui::lerp(a[0]..=b[0], t), egui::lerp(a[1]..=b[1], t)];
+    let (mut from, mut dest, mut t0) = ui.data(|d| d.get_temp::<([f32; 2], [f32; 2], f64)>(key)).unwrap_or((target, target, 0.0));
+    if dest != target {
+        from = if slide && !reduced_motion() { lerp(from, dest, progress(t0)) } else { target };
+        dest = target;
+        t0 = now;
+    }
+    ui.data_mut(|d| d.insert_temp(key, (from, dest, t0)));
+    let t = progress(t0);
+    if t < 1.0 && from != dest {
+        ui.ctx().request_repaint();
+    }
+    let [l, r] = lerp(from, dest, t);
+    Some(Rect::from_x_y_ranges((track.left() + l)..=(track.left() + r), to.y_range()))
+}
+
+/// Desplegable que llena el ancho, como el del micrófono: para listas largas, que cambian según la PC o que se eligen
+/// una vez. Si el texto elegido no entra se corta con "…" y se ve entero al pasar el mouse.
+pub fn dropdown<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
+    let current = opts.iter().find(|(o, _)| o == v).map_or("", |(_, l)| *l);
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(ui.next_auto_id())
+        .width(ui.available_width())
+        .truncate()
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for (o, l) in opts {
+                changed |= ui.selectable_value(v, *o, *l).changed();
+            }
+        })
+        .response
+        .on_hover_text(current);
     changed
 }
 

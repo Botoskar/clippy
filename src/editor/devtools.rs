@@ -12,7 +12,7 @@ use super::panels::CORNER_IN;
 use crate::mf::Mf;
 use super::player::Player;
 use super::timeline::{Piece, Track, TrackKind};
-use super::EditorApp;
+use super::{EditorApp, HelpTab};
 
 /// Pruebas sin ventana:
 /// `--test-export <salida.mp4> <pista> <archivo> <ini_s> <fin_s> [<pista> <archivo> <ini_s> <fin_s> ...]` (ver `parts`)
@@ -119,6 +119,13 @@ impl EditorApp {
         };
         self.ratio = test_ratio();
         self.next_id += 1000;
+        // Con CLIPPY_TEST_DIALOG=exportar, ayuda o recortar, arranca con ese diálogo abierto (o recortando la imagen).
+        match std::env::var("CLIPPY_TEST_DIALOG").as_deref() {
+            Ok("exportar") => self.export(),
+            Ok("ayuda") => self.open_help(HelpTab::Keys),
+            Ok("recortar") => self.start_crop(),
+            _ => {}
+        }
     }
 }
 

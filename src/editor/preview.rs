@@ -437,15 +437,14 @@ impl EditorApp {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
         ui.spacing_mut().item_spacing.x = 4.0;
         let shapes = crop_shapes(self.canvas_shape());
-        for (k, (label, aspect)) in shapes.iter().enumerate() {
-            let kind = if c.shape == k { Kind::Selected } else { Kind::Secondary };
-            if button(&mut ui, label, kind).clicked() && c.shape != k {
-                c.shape = k;
-                if let Some(a) = aspect {
-                    c.rect = biggest(*a, size);
+        let opts: Vec<(usize, &str)> = shapes.iter().enumerate().map(|(k, (label, _))| (k, *label)).collect();
+        ui.allocate_ui(egui::vec2(340.0, 32.0), |ui| {
+            if seg(ui, &mut c.shape, &opts) {
+                if let Some(a) = shapes[c.shape].1 {
+                    c.rect = biggest(a, size);
                 }
             }
-        }
+        });
         let (mut done, mut cancel) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;

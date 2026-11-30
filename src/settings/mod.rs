@@ -130,6 +130,13 @@ impl SettingsApp {
             confirm_quit: false,
             custom_quality: false,
         };
+        // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse.
+        #[cfg(feature = "devtools")]
+        match std::env::var("CLIPPY_TEST_PAGE").as_deref() {
+            Ok("atajos") => s.page = Page::Keys,
+            Ok("general") => s.page = Page::General,
+            _ => {}
+        }
         s.poll_outside();
         s
     }

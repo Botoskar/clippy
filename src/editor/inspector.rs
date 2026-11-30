@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
 use super::library;
 use super::media::{self, Frame, Sizing, SPEED_MAX, SPEED_MIN};
@@ -30,7 +30,20 @@ fn starts_edit(ui: &egui::Ui, r: &egui::Response) -> bool {
 
 impl EditorApp {
     pub(super) fn props_panel(&mut self, ui: &mut egui::Ui) {
-        let Some((ti, i)) = self.selection() else {
+        let n = self.selected_groups().len();
+        if n > 1 {
+            let n = fmt_count(n);
+            ui.label(RichText::new(trf!("{n} clips elegidos", "{n} clips selected", "{n} clipes escolhidos")).family(bold()).size(17.0).color(TEXT));
+            ui.add_space(6.0);
+            let hint = tr!(
+                "Lo que hagas desde la barra de la línea de tiempo, el teclado o el clic derecho vale para todos. Para ajustar la imagen, la velocidad o el sonido, elegí uno solo.",
+                "Whatever you do from the timeline bar, the keyboard or the right-click menu applies to all of them. To adjust the picture, speed or sound, select just one.",
+                "O que você fizer pela barra da linha do tempo, pelo teclado ou pelo botão direito vale para todos. Para ajustar a imagem, a velocidade ou o som, escolha só um."
+            );
+            ui.label(RichText::new(hint).color(MUTED));
+            return;
+        }
+        let Some((ti, i)) = self.single() else {
             ui.label(RichText::new(tr!("Clip", "Clip", "Clipe")).family(bold()).size(17.0).color(TEXT));
             ui.add_space(6.0);
             let hint = tr!(

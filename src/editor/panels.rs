@@ -1,6 +1,6 @@
 //! Barra de arriba y línea de tiempo: herramientas, pistas, marcadores y el clic derecho sobre un clip.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -52,6 +52,10 @@ pub(super) const SEEK_EVERY: Duration = Duration::from_millis(40);
 pub(super) enum Drag {
     None,
     Scrub,
+    /// Un recuadro desde un lugar vacío de las pistas: elige toda pieza que toque. `from`: dónde empezó (x medida
+    /// desde el inicio de la línea, como `press_x`, así sigue en su lugar si la línea se desplaza; y en pantalla).
+    /// `keep`: lo elegido antes, que queda (con Ctrl o Shift se suma a eso; si no, está vacío).
+    Select { from: Pos2, keep: BTreeSet<u64> },
     /// Un borde (`left`: el izquierdo) de una pieza y su pareja. `press_x` se mide desde el inicio de la línea (no
     /// de la pantalla) y `pps` queda fijo mientras dura: así el borde sigue al mouse aunque la línea se desplace o
     /// cambie de largo.
@@ -148,18 +152,22 @@ fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, 
         painter.galley(badge.min + egui::vec2(5.0, 2.0), g, WHITE.gamma_multiply(alpha.max(0.6)));
     }
 
-    // Borde y agarraderas
+    // Borde: blanco en lo elegido.
     if selected {
         painter.rect_stroke(r, 6.0, Stroke::new(2.0_f32, WHITE));
-        for x in [r.left() + 3.0, r.right() - 3.0] {
-            let h = Rect::from_center_size(Pos2::new(x, r.center().y), egui::vec2(6.0, r.height()));
-            painter.rect_filled(h, 3.0, WHITE);
-            painter.line_segment([Pos2::new(x, r.center().y - 8.0), Pos2::new(x, r.center().y + 8.0)], Stroke::new(1.0_f32, BLACK));
-        }
     } else {
         painter.rect_stroke(r, 6.0, Stroke::new(1.0_f32, LINE));
     }
     missing
+}
+
+/// Agarraderas de los bordes de una pieza elegida, dentro de `r`.
+fn draw_grips(painter: &egui::Painter, r: Rect) {
+    for x in [r.left() + 3.0, r.right() - 3.0] {
+        let h = Rect::from_center_size(Pos2::new(x, r.center().y), egui::vec2(6.0, r.height()));
+        painter.rect_filled(h, 3.0, WHITE);
+        painter.line_segment([Pos2::new(x, r.center().y - 8.0), Pos2::new(x, r.center().y + 8.0)], Stroke::new(1.0_f32, BLACK));
+    }
 }
 
 /// Agarraderas de las esquinas de arriba de una pieza (x de cada una), dentro de `r`.
@@ -338,7 +346,7 @@ impl EditorApp {
         // Barra de herramientas
         let pos = self.pos();
         let total = self.total();
-        let has_sel = self.selection().is_some();
+        let chosen = self.selected_groups().len();
         let empty = self.is_empty();
         ui.horizontal(|ui| {
             ui.set_height(40.0);
@@ -349,8 +357,14 @@ impl EditorApp {
                         self.split();
                     }
                 });
-                ui.add_enabled_ui(has_sel, |ui| {
-                    if icon_button(ui, Glyph::Trash, tr!("Eliminar", "Delete", "Excluir"), Kind::Secondary, Vec2::ZERO).on_hover_text(format!("{} ({})", tr!("Eliminar el clip elegido", "Delete the selected clip", "Excluir o clipe escolhido"), shortcuts::short(&self.prefs.keys, Act::Delete))).clicked() {
+                ui.add_enabled_ui(chosen > 0, |ui| {
+                    let what = if chosen > 1 {
+                        let n = fmt_count(chosen);
+                        trf!("Eliminar los {n} clips elegidos", "Delete the {n} selected clips", "Excluir os {n} clipes escolhidos")
+                    } else {
+                        tr!("Eliminar el clip elegido", "Delete the selected clip", "Excluir o clipe escolhido").to_string()
+                    };
+                    if icon_button(ui, Glyph::Trash, tr!("Eliminar", "Delete", "Excluir"), Kind::Secondary, Vec2::ZERO).on_hover_text(format!("{what} ({})", shortcuts::short(&self.prefs.keys, Act::Delete))).clicked() {
                         self.delete_selected();
                     }
                 });
@@ -445,12 +459,19 @@ impl EditorApp {
             .collect()
     }
 
-    /// Clic derecho sobre un clip (ya elegido): lo que se le puede hacer, con sus atajos. `fades`: los fundidos
-    /// que había donde se tocó.
+    /// Clic derecho sobre un clip (ya elegido): lo que se le puede hacer, con sus atajos; con varios clips elegidos,
+    /// lo que vale para todos. `fades`: los fundidos que había donde se tocó.
     fn clip_menu(&mut self, ui: &mut egui::Ui, fades: &[(u64, bool)]) {
-        let Some((ti, i)) = self.selection() else { return };
-        let p = self.tracks[ti].clips[i].clone();
-        let at_cursor = self.group(p.id).iter().any(|&(tj, j)| self.tracks[tj].clips[j].covers(self.pos()));
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
+        let single = self.single().map(|(ti, i)| self.tracks[ti].clips[i].clone());
+        let t = self.pos();
+        let at_cursor = sel.iter().any(|&(tj, j)| self.tracks[tj].clips[j].covers(t));
+        let videos: Vec<&Piece> = sel.iter().filter(|&&(tj, _)| self.tracks[tj].kind == TrackKind::Video).map(|&(tj, j)| &self.tracks[tj].clips[j]).filter(|p| !p.still()).collect();
+        let (freezable, freeze_here) = (!videos.is_empty(), videos.iter().any(|p| p.covers(t)));
+        let audio: Vec<bool> = self.selected_audios().into_iter().map(|(ta, ia)| &self.tracks[ta].clips[ia]).filter(|p| !p.still()).map(|p| p.muted).collect();
         let keys = self.prefs.keys.clone();
         let mut run = None;
         let mut item = |ui: &mut egui::Ui, act: Act, label: &str, enabled: bool, why: &str| {
@@ -486,11 +507,11 @@ impl EditorApp {
         let away = tr!("Llevá el cursor sobre el clip", "Move the playhead over the clip", "Leve o cursor até o clipe");
         item(ui, Act::Split, tr!("Dividir", "Split", "Dividir"), at_cursor, away);
         item(ui, Act::Duplicate, tr!("Duplicar", "Duplicate", "Duplicar"), true, "");
-        let video = self.selected_video().is_some();
-        if video && !p.still() {
-            item(ui, Act::Freeze, tr!("Congelar cuadro", "Freeze frame", "Congelar quadro"), at_cursor, away);
+        if freezable {
+            item(ui, Act::Freeze, tr!("Congelar cuadro", "Freeze frame", "Congelar quadro"), freeze_here, away);
         }
-        if !p.still() {
+        // La velocidad y la imagen se cambian de a un clip.
+        if let Some(p) = single.as_ref().filter(|p| !p.still()) {
             ui.menu_button(tr!("Velocidad", "Speed", "Velocidade"), |ui| {
                 for s in SPEEDS {
                     if ui.add(egui::Button::new(fmt_speed(s)).selected(p.speed == s)).clicked() {
@@ -501,7 +522,7 @@ impl EditorApp {
                 }
             });
         }
-        if video {
+        if self.selected_video().is_some() {
             ui.menu_button(tr!("Imagen", "Picture", "Imagem"), |ui| {
                 if ui.button(tr!("Girar a la derecha", "Rotate right", "Girar para a direita")).clicked() {
                     self.edit_frame(|f| f.turns = (f.turns + 1) % 4);
@@ -517,8 +538,8 @@ impl EditorApp {
                 }
             });
         }
-        if let Some((ta, ia)) = self.selected_audio().filter(|_| !p.still()) {
-            let muted = self.tracks[ta].clips[ia].muted;
+        if !audio.is_empty() {
+            let muted = audio.iter().all(|&m| m);
             let label = if muted { tr!("Activar el sonido", "Unmute", "Ativar o som") } else { tr!("Silenciar", "Mute", "Silenciar") };
             item(ui, Act::MuteClip, label, true, "");
         }
@@ -779,6 +800,8 @@ impl EditorApp {
         let lanes_bottom = rows.last().map_or(ruler.bottom(), |r| r.1.max);
         let row_of = |ti: usize| rows.iter().find(|r| r.0 == ti).map(|r| r.1);
         let xs = self.piece_xs(ui, tx);
+        #[cfg(feature = "devtools")]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test_layout"), super::devtools::TestLayout { x0, pps, rows: rows.clone(), ruler, view: ui.clip_rect() }));
 
         // --- Interacción ---
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
@@ -826,20 +849,44 @@ impl EditorApp {
         let marker_at = |h: Pos2| -> Option<usize> {
             ruler.contains(h).then(|| markers.iter().enumerate().filter(|(_, &m)| (tx(m) - h.x).abs() <= MARKER_W).min_by_key(|(_, &m)| (tx(m) - h.x).abs() as i64).map(|(k, _)| k)).flatten()
         };
-        // Apretar en la regla o fuera de los clips lleva el cursor ahí en el acto, y desde ahí se arrastra.
+        // Apretar en la regla o fuera de los clips lleva el cursor ahí en el acto. Desde la regla, arrastrando se
+        // lleva el cursor; desde un lugar vacío de las pistas, se elige con un recuadro.
         let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
-        if pressed && pointer.is_some_and(|h| hit(h.x, h.y).is_none() && marker_at(h).is_none()) {
-            self.drag = Drag::Scrub;
+        // Ctrl o Shift: suma a lo elegido (o saca, con un clic sobre algo elegido).
+        let adds = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+        if let Some(h) = pointer.filter(|&h| pressed && hit(h.x, h.y).is_none() && marker_at(h).is_none()) {
+            if ruler.contains(h) {
+                self.drag = Drag::Scrub;
+            } else {
+                let t = xt(h.x).clamp(0, self.total());
+                if t != self.clock.pos() {
+                    self.seek(t);
+                }
+                self.drag = Drag::Select { from: Pos2::new(h.x - rect.left(), h.y), keep: if adds { self.selected.clone() } else { BTreeSet::new() } };
+            }
         }
         // Un clic lleva el cursor y sigue reproduciendo; recién al arrastrar se pausa (como antes).
         if resp.drag_started() && matches!(self.drag, Drag::Scrub) {
             self.pause();
         }
-        if resp.drag_started() && matches!(self.drag, Drag::None) {
-            let press = ui.input(|i| i.pointer.press_origin()).or(pointer).unwrap_or_default();
+        let press = ui.input(|i| i.pointer.press_origin()).or(pointer).unwrap_or_default();
+        if resp.drag_started() && matches!(self.drag, Drag::None) && (hit(press.x, press.y).is_some() || marker_at(press).is_some()) {
             let press_x = press.x - rect.left();
             self.drag_before = Some(self.tracks.clone());
             self.pause();
+            // Arrastrar algo que no estaba elegido lo elige (solo a eso, o sumado con Ctrl o Shift). Lo elegido se
+            // mueve junto; un borde o una esquina cambia solo esa pieza.
+            if let Some((ti, i, _)) = hit(press.x, press.y) {
+                let p = &self.tracks[ti].clips[i];
+                if !self.is_selected(p) {
+                    let id = p.id;
+                    if adds {
+                        self.selected.insert(id);
+                    } else {
+                        self.select_only(id);
+                    }
+                }
+            }
             self.drag = match hit(press.x, press.y) {
                 _ if marker_at(press).is_some() => Drag::Marker { k: marker_at(press).unwrap_or(0), before: self.markers.clone() },
                 Some((ti, i, kind)) if kind != 0 => {
@@ -860,11 +907,8 @@ impl EditorApp {
                     }
                 }
                 Some((ti, i, _)) => Drag::Move { id: self.tracks[ti].clips[i].id, grab_dx: press.x - xs[ti][i].0 },
-                None => Drag::Scrub,
+                None => Drag::None,
             };
-            if let Some((ti, i, _)) = hit(press.x, press.y) {
-                self.selected = Some(self.tracks[ti].clips[i].id);
-            }
         }
         if resp.is_pointer_button_down_on() {
             if let Some(h) = pointer {
@@ -883,6 +927,20 @@ impl EditorApp {
                                 self.last_seek = Instant::now();
                             } else {
                                 ui.ctx().request_repaint_after(SEEK_EVERY);
+                            }
+                        }
+                    }
+                    Drag::Select { from, keep } => {
+                        // Recién arrastrando: un clic suelto deja de elegir (o, con Ctrl o Shift, no cambia nada).
+                        if resp.dragged() {
+                            let r = Rect::from_two_pos(Pos2::new(rect.left() + from.x, from.y), h);
+                            self.selected = keep;
+                            for &(ti, yr) in &rows {
+                                for (i, &(a, b)) in xs[ti].iter().enumerate() {
+                                    if Rect::from_x_y_ranges(Rangef::new(a, b), yr).intersects(r) {
+                                        self.selected.insert(self.tracks[ti].clips[i].id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -941,18 +999,17 @@ impl EditorApp {
                     self.commit(before, if out { b - self.frame_at_cursor() } else { a });
                 }
                 Drag::Move { id, grab_dx } => {
-                    if let (Some(h), Some((ti, _))) = (pointer, self.find(id)) {
+                    if let (Some(h), Some((ti, i))) = (pointer, self.find(id)) {
                         let a = h.x - grab_dx;
                         // Va a la pista del mismo tipo que esté bajo el mouse (si no, se queda en la suya).
                         let kind = self.tracks[ti].kind;
                         let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind).map_or(ti, |r| r.0);
-                        // Dónde se ve cada pieza al soltar (la arrastrada, bajo el mouse).
+                        // Dónde se ve cada pieza al soltar (lo que se movía, corrido como la arrastrada bajo el mouse).
+                        let dx = a - xs[ti][i].0;
+                        let moving: Vec<(usize, usize)> = self.moved_with(id, to).into_iter().map(|p| p.0).collect();
                         let mut was: Vec<(u64, f32)> = Vec::new();
-                        for (t, row) in self.tracks.iter().zip(&xs) {
-                            was.extend(t.clips.iter().zip(row).map(|(p, x)| (p.id, x.0)));
-                        }
-                        if let Some(w) = was.iter_mut().find(|w| w.0 == id) {
-                            w.1 = a;
+                        for (tj, (t, row)) in self.tracks.iter().zip(&xs).enumerate() {
+                            was.extend(t.clips.iter().zip(row).enumerate().map(|(j, (p, x))| (p.id, if moving.contains(&(tj, j)) { x.0 + dx } else { x.0 })));
                         }
                         if self.drop_piece(id, to, xt(a)) {
                             let s = self.find(id).map_or(0, |(ti, i)| self.tracks[ti].clips[i].start);
@@ -971,6 +1028,8 @@ impl EditorApp {
                     self.markers.sort_unstable();
                     self.record_markers(before);
                 }
+                // El cursor quedó donde se apretó.
+                Drag::Select { .. } => {}
                 Drag::Scrub | Drag::None => {
                     let t = pointer.map_or(self.pos(), |h| xt(h.x)).clamp(0, self.total());
                     self.scrub_t = None;
@@ -984,6 +1043,7 @@ impl EditorApp {
             _ if on_split => Some(CursorIcon::ResizeVertical),
             Drag::Move { .. } | Drag::Marker { .. } => Some(CursorIcon::Grabbing),
             Drag::Trim { .. } | Drag::Fade { .. } => Some(CursorIcon::ResizeHorizontal),
+            Drag::Select { .. } => None,
             Drag::Scrub | Drag::None => resp.hover_pos().and_then(|h| match hit(h.x, h.y) {
                 _ if marker_at(h).is_some() => Some(CursorIcon::Grab),
                 Some((_, _, 0)) => Some(CursorIcon::Grab),
@@ -1001,7 +1061,11 @@ impl EditorApp {
                 Some(h) if ruler.contains(h) => Menu::Ruler(xt(h.x).clamp(0, self.total())),
                 Some(h) => match hit(h.x, h.y) {
                     Some((ti, i, _)) => {
-                        self.selected = Some(self.tracks[ti].clips[i].id);
+                        // Sobre algo elegido, el menú vale para todo lo elegido.
+                        let p = &self.tracks[ti].clips[i];
+                        if !self.is_selected(p) {
+                            self.select_only(p.id);
+                        }
                         Menu::Clip { fades: self.fade_at(&rows, &xs, h.x, h.y, xt(h.x)) }
                     }
                     None => Menu::None,
@@ -1041,8 +1105,9 @@ impl EditorApp {
         if resp.clicked() {
             if let Some(h) = pointer {
                 match hit(h.x, h.y) {
-                    Some((ti, i, _)) => self.selected = Some(self.tracks[ti].clips[i].id),
-                    None if !ruler.contains(h) => self.selected = None,
+                    Some((ti, i, _)) if adds => self.toggle_selected(self.tracks[ti].clips[i].id),
+                    Some((ti, i, _)) => self.select_only(self.tracks[ti].clips[i].id),
+                    None if !ruler.contains(h) && !adds => self.selected.clear(),
                     None => {}
                 }
                 // Tocar un marcador lleva el cursor justo ahí.
@@ -1089,7 +1154,18 @@ impl EditorApp {
         let mut info = info.lock().unwrap();
         // Miniaturas de la tira que se ven y todavía no llegaron, por archivo.
         let mut missing: HashMap<PathBuf, Vec<usize>> = HashMap::new();
-        let moving = if let Drag::Move { id, .. } = self.drag { self.group(id) } else { Vec::new() };
+        // Lo que se está moviendo, cada pieza con la pista donde caería: se dibuja aparte, siguiendo al mouse.
+        let moved = match (&self.drag, pointer) {
+            (&Drag::Move { id, grab_dx }, Some(h)) => self.find(id).map(|(ti, i)| {
+                let kind = self.tracks[ti].kind;
+                let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind).map_or(ti, |r| r.0);
+                (self.moved_with(id, to), h.x - grab_dx - xs[ti][i].0)
+            }),
+            _ => None,
+        };
+        let moving: Vec<(usize, usize)> = moved.iter().flat_map(|m| m.0.iter().map(|p| p.0)).collect();
+        // Con un solo clip elegido, sus agarraderas se ven siempre; con varios, solo en el que está bajo el mouse.
+        let single = self.selected_groups().len() == 1;
         for (ti, t) in self.tracks.iter().enumerate() {
             let Some(yr) = row_of(ti) else { continue };
             let row = Rect::from_x_y_ranges(rect.x_range(), yr);
@@ -1126,26 +1202,31 @@ impl EditorApp {
                 painter.add(Shape::line(line(cin, true), st));
                 painter.add(Shape::line(line(cout, false), st));
             }
-            // Agarraderas de los fundidos, encima de todo: en lo elegido y bajo el mouse.
+            // Agarraderas, encima de todo: las de los bordes en lo elegido y las de los fundidos también bajo el mouse.
             for (i, p) in t.clips.iter().enumerate() {
-                if !moving.contains(&(ti, i)) && (self.is_selected(p) || hovered == Some(p.id)) {
-                    draw_corners(&painter, corners[ti][i], Rect::from_x_y_ranges(Rangef::new(xs[ti][i].0 + 1.0, xs[ti][i].1 - 1.0), yr));
+                if moving.contains(&(ti, i)) {
+                    continue;
+                }
+                let r = Rect::from_x_y_ranges(Rangef::new(xs[ti][i].0 + 1.0, xs[ti][i].1 - 1.0), yr);
+                let (chosen, under) = (self.is_selected(p), hovered == Some(p.id));
+                if chosen && (single || under) {
+                    draw_grips(&painter, r);
+                }
+                if (chosen && single) || under {
+                    draw_corners(&painter, corners[ti][i], r);
                 }
             }
         }
-        // Pieza que se está moviendo (con su pareja): sigue al mouse, en la pista donde caería. Con el imán, una
-        // barra marca dónde va a quedar.
-        let moved = if let Drag::Move { id, grab_dx } = self.drag { self.find(id).map(|at| (id, grab_dx, at)) } else { None };
-        if let (Some((id, grab_dx, (ti, i))), Some(h)) = (moved, pointer) {
-            let kind = self.tracks[ti].kind;
-            let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind).map_or(ti, |r| r.0);
-            let dx = h.x - grab_dx - xs[ti][i].0;
-            for &(tj, j) in &moving {
+        // Lo que se está moviendo sigue al mouse, en la pista donde caería. Con el imán, una barra marca dónde va a
+        // quedar en cada pista lo primero que cae ahí (lo demás va detrás).
+        if let Some((parts, dx)) = &moved {
+            let mut barred: Vec<usize> = Vec::new();
+            for &((tj, j), dest) in parts {
                 let p = &self.tracks[tj].clips[j];
-                let dest = if p.id == id { to } else { tj };
                 let (a, b) = (xs[tj][j].0 + dx, xs[tj][j].1 + dx);
                 let row = Rect::from_x_y_ranges(rect.x_range(), row_of(dest).unwrap_or(rows[0].1));
-                if self.prefs.magnet {
+                if self.prefs.magnet && !barred.contains(&dest) {
+                    barred.push(dest);
                     let center = xt((a + b) / 2.0);
                     let others: Vec<usize> = (0..self.tracks[dest].clips.len()).filter(|&k| !moving.contains(&(dest, k))).collect();
                     let k = others.iter().filter(|&&k| self.tracks[dest].clips[k].start + self.tracks[dest].clips[k].len / 2 < center).count();
@@ -1166,6 +1247,10 @@ impl EditorApp {
             }
         }
 
+        // Recuadro de selección.
+        if let (Drag::Select { from, .. }, Some(h), true) = (&self.drag, pointer, resp.dragged()) {
+            marquee(&painter, Rect::from_two_pos(Pos2::new(rect.left() + from.x, from.y), h));
+        }
         // Dónde quedó enganchado lo que se arrastra.
         if let Some(t) = self.snap {
             painter.vline(tx(t), Rangef::new(ruler.bottom(), lanes_bottom), Stroke::new(1.0_f32, WHITE.gamma_multiply(0.7)));

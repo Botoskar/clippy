@@ -39,6 +39,7 @@ pub enum Act {
     Marker,
     MuteClip,
     Link,
+    SelectAll,
     Magnet,
     Undo,
     Redo,
@@ -52,7 +53,7 @@ pub enum Act {
     Shortcuts,
 }
 
-pub const ALL: [Act; 25] = [
+pub const ALL: [Act; 26] = [
     Act::PlayPause,
     Act::PrevFrame,
     Act::NextFrame,
@@ -67,6 +68,7 @@ pub const ALL: [Act; 25] = [
     Act::Marker,
     Act::MuteClip,
     Act::Link,
+    Act::SelectAll,
     Act::Magnet,
     Act::Undo,
     Act::Redo,
@@ -95,9 +97,9 @@ fn k(key: &str, ctrl: bool, shift: bool) -> Combo {
 }
 
 impl Act {
-    /// Cambia las piezas de la línea de tiempo (sus posiciones o su cantidad).
+    /// Cambia las piezas de la línea de tiempo (sus posiciones o su cantidad) o cuáles están elegidas.
     pub fn edits_timeline(self) -> bool {
-        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::Undo | Act::Redo | Act::NewEdit)
+        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::SelectAll | Act::Undo | Act::Redo | Act::NewEdit)
     }
 
     /// Lo que se puede hacer en pantalla completa: moverse por el video (y salir).
@@ -121,6 +123,7 @@ impl Act {
             Act::Marker => "marker",
             Act::MuteClip => "mute_clip",
             Act::Link => "link_audio",
+            Act::SelectAll => "select_all",
             Act::Magnet => "magnet",
             Act::Undo => "undo",
             Act::Redo => "redo",
@@ -151,6 +154,7 @@ impl Act {
             Act::Marker => tr!("Poner o sacar un marcador", "Add or remove a marker", "Pôr ou tirar um marcador"),
             Act::MuteClip => tr!("Silenciar o activar el sonido del clip", "Mute or unmute the clip", "Silenciar ou ativar o som do clipe"),
             Act::Link => tr!("Separar o unir el audio y el video", "Unlink or link audio and video", "Separar ou unir áudio e vídeo"),
+            Act::SelectAll => tr!("Elegir todos los clips", "Select all clips", "Escolher todos os clipes"),
             Act::Magnet => tr!("Imán: pegar los clips solos", "Magnet: snap clips together", "Ímã: grudar os clipes sozinhos"),
             Act::Undo => tr!("Deshacer", "Undo", "Desfazer"),
             Act::Redo => tr!("Rehacer", "Redo", "Refazer"),
@@ -168,7 +172,7 @@ impl Act {
     pub fn group(self) -> &'static str {
         groups()[match self {
             Act::PlayPause | Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ToStart | Act::ToEnd => 0,
-            Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::Marker | Act::MuteClip | Act::Link | Act::Magnet | Act::Undo | Act::Redo => 1,
+            Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::Marker | Act::MuteClip | Act::Link | Act::SelectAll | Act::Magnet | Act::Undo | Act::Redo => 1,
             Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen => 2,
             Act::NewEdit | Act::Import | Act::Export | Act::Shortcuts => 3,
         }]
@@ -190,6 +194,7 @@ impl Act {
             Act::Marker => k("M", false, false),
             Act::MuteClip => k("M", false, true),
             Act::Link => k("L", true, false),
+            Act::SelectAll => k("A", true, false),
             Act::Magnet => k("N", false, false),
             Act::Undo => k("Z", true, false),
             Act::Redo => k("Y", true, false),

@@ -433,9 +433,7 @@ impl EditorApp {
                 let r = Rect::from_two_pos(*start, h - origin.to_vec2());
                 b.sel = keep.clone();
                 b.sel.extend((nf..n).filter(|&k| at(k).intersects(r)).map(|k| self.assets[k - nf].path.clone()));
-                let shown = r.translate(origin.to_vec2());
-                ui.painter().rect_filled(shown, 2.0, WHITE.gamma_multiply(0.08));
-                ui.painter().rect_stroke(shown, 2.0, Stroke::new(1.0_f32, WHITE.gamma_multiply(0.6)));
+                marquee(ui.painter(), r.translate(origin.to_vec2()));
                 // Cerca del borde (o afuera), la lista se desplaza sola.
                 let screen = view.translate(origin.to_vec2());
                 let push = ((h.y - (screen.bottom() - EDGE)).max(0.0) - (screen.top() + EDGE - h.y).max(0.0)) / EDGE;

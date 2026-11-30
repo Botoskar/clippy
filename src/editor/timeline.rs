@@ -3,10 +3,14 @@
 //! Un clip entra como dos piezas unidas, la imagen en una pista de video y el sonido en una de audio:
 //! se eligen, mueven, recortan, dividen, aceleran y borran juntas hasta que se las separa.
 //!
+//! Se pueden elegir varios clips: las acciones (eliminar, dividir, duplicar, congelar, silenciar, separar o unir
+//! el audio y moverlos) valen para todos, en un solo paso de deshacer.
+//!
 //! Con el imán prendido, las piezas de cada pista quedan una detrás de la otra desde el inicio
 //! (si dos ya se fundían, siguen igual). Apagado, cada pieza queda donde se la suelta; si se
 //! superpone con otra de su pista, lo que se superponen es un fundido cruzado.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -197,19 +201,22 @@ impl Track {
         }
     }
 
-    /// Pone `p`: con el imán, en el lugar que le toca a su centro y pegada a sus vecinas; sin él, donde dice su inicio.
-    fn put(&mut self, p: Piece, magnet: bool) {
+    /// Pone las piezas `run` (ordenadas por inicio): con el imán, una detrás de la otra en el lugar que le toca al
+    /// centro de la primera y pegadas a sus vecinas; sin él, cada una donde dice su inicio.
+    fn put(&mut self, run: Vec<Piece>, magnet: bool) {
         if !magnet {
-            self.clips.push(p);
+            self.clips.extend(run);
             self.sort();
             return;
         }
-        let center = p.start + p.len / 2;
+        let Some(first) = run.first() else { return };
+        let center = first.start + first.len / 2;
         let k = self.clips.iter().filter(|c| c.start + c.len / 2 < center).count();
+        let n = run.len();
         self.reflow(|c, ov| {
-            c.insert(k, p);
-            ov.insert(k, 0);
-            if let Some(o) = ov.get_mut(k + 1) {
+            c.splice(k..k, run);
+            ov.splice(k..k, std::iter::repeat_n(0, n));
+            if let Some(o) = ov.get_mut(k + n) {
                 *o = 0;
             }
         });
@@ -267,8 +274,54 @@ impl EditorApp {
         self.tracks.iter().enumerate().find_map(|(ti, t)| t.clips.iter().position(|p| p.id == id).map(|i| (ti, i)))
     }
 
-    pub(super) fn selection(&self) -> Option<(usize, usize)> {
-        self.selected.and_then(|id| self.find(id))
+    /// Los clips elegidos, cada uno con su pareja si está unido (como `group`), en el orden de las pistas.
+    pub(super) fn selected_groups(&self) -> Vec<Vec<(usize, usize)>> {
+        let mut out: Vec<Vec<(usize, usize)>> = Vec::new();
+        for (ti, t) in self.tracks.iter().enumerate() {
+            for (i, p) in t.clips.iter().enumerate() {
+                if self.selected.contains(&p.id) && !out.iter().any(|g| g.contains(&(ti, i))) {
+                    out.push(self.group(p.id));
+                }
+            }
+        }
+        out
+    }
+
+    /// Todas las piezas elegidas, con sus parejas, ordenadas por pista y lugar.
+    pub(super) fn selection(&self) -> Vec<(usize, usize)> {
+        let mut v = self.selected_groups().concat();
+        v.sort_unstable();
+        v
+    }
+
+    /// La pieza elegida, si hay un solo clip elegido (su pareja va con ella).
+    pub(super) fn single(&self) -> Option<(usize, usize)> {
+        match self.selected_groups().as_slice() {
+            [g] => g.iter().copied().find(|&(ti, i)| self.selected.contains(&self.tracks[ti].clips[i].id)),
+            _ => None,
+        }
+    }
+
+    /// Elige solo la pieza `id` (con su pareja).
+    pub(super) fn select_only(&mut self, id: u64) {
+        self.selected = BTreeSet::from([id]);
+    }
+
+    /// Suma la pieza `id` (con su pareja) a lo elegido o, si ya estaba, la saca.
+    pub(super) fn toggle_selected(&mut self, id: u64) {
+        let Some((ti, i)) = self.find(id) else { return };
+        if self.is_selected(&self.tracks[ti].clips[i]) {
+            for (tj, j) in self.group(id) {
+                self.selected.remove(&self.tracks[tj].clips[j].id);
+            }
+        } else {
+            self.selected.insert(id);
+        }
+    }
+
+    /// Elige todas las piezas de la línea de tiempo.
+    pub(super) fn select_all(&mut self) {
+        self.selected = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.id)).collect();
     }
 
     /// La pieza `id` y, si está unida, su pareja de la otra pista: lo que se edita junto.
@@ -285,10 +338,9 @@ impl EditorApp {
         g
     }
 
-    /// La pieza está elegida, o unida a la elegida.
+    /// La pieza está elegida, o unida a una elegida.
     pub(super) fn is_selected(&self, p: &Piece) -> bool {
-        let link = self.selection().map(|(ti, i)| self.tracks[ti].clips[i].link);
-        self.selected == Some(p.id) || (p.link != 0 && link == Some(p.link))
+        self.selected.contains(&p.id) || (p.link != 0 && self.tracks.iter().flat_map(|t| &t.clips).any(|c| c.link == p.link && self.selected.contains(&c.id)))
     }
 
     /// La pieza que se ve (o se oye) en `t`: la de más arriba en la línea de tiempo.
@@ -392,7 +444,7 @@ impl EditorApp {
         self.tracks = vec![Track::new(v, TrackKind::Video), Track::new(a, TrackKind::Audio)];
         self.markers.clear();
         self.ratio = None;
-        self.selected = None;
+        self.selected.clear();
         self.zoom = 1.0;
         self.zoom_to = None;
         self.set_scroll = Some(0.0);
@@ -482,22 +534,26 @@ impl EditorApp {
             a.id = self.new_id();
             a.curves = (Curve::Even, Curve::Even);
             let at = self.first_track(TrackKind::Audio);
-            self.tracks[at].put(a, false);
+            self.tracks[at].put(vec![a], false);
         }
         self.tracks[vt].clips.push(p);
-        self.selected = Some(id);
+        self.select_only(id);
         self.loader.want_strip(path);
         self.after_edit(start);
         self.message = None;
     }
 
-    /// La pieza (con su pareja) que se edita con el cursor: la elegida si está en el cursor; si no, la de más
-    /// arriba ahí. Con `video`, solo una que tenga imagen.
-    fn at_cursor(&self, video: bool) -> Option<(usize, usize)> {
+    /// Las piezas (una por clip, cada una con su pareja) que se editan con el cursor: las elegidas que están en el
+    /// cursor; si no hay, la de más arriba ahí. Con `video`, solo las que tienen imagen. Por id: editar una corre
+    /// los lugares de las otras.
+    fn at_cursor(&self, video: bool) -> Vec<u64> {
         let t = self.pos();
         let ok = |&(ti, i): &(usize, usize)| self.tracks[ti].clips[i].covers(t) && (!video || self.tracks[ti].kind == TrackKind::Video);
-        let chosen = self.selected.map(|id| self.group(id)).unwrap_or_default().into_iter().find(ok);
-        chosen.or_else(|| self.display_order().into_iter().find_map(|ti| self.tracks[ti].clips.iter().rposition(|p| p.covers(t)).map(|i| (ti, i))).filter(ok))
+        let mut at: Vec<(usize, usize)> = self.selected_groups().into_iter().filter_map(|g| g.into_iter().find(ok)).collect();
+        if at.is_empty() {
+            at.extend(self.display_order().into_iter().find_map(|ti| self.tracks[ti].clips.iter().rposition(|p| p.covers(t)).map(|i| (ti, i))).filter(ok));
+        }
+        at.into_iter().map(|(ti, i)| self.tracks[ti].clips[i].id).collect()
     }
 
     /// Parte en `t` las piezas del grupo de `(ti, i)` que lo cruzan, si a todas les queda al menos MIN_LEN de
@@ -534,29 +590,55 @@ impl EditorApp {
         right
     }
 
-    /// Divide en el cursor la pieza elegida (con su pareja) si está ahí; si no, la de más arriba.
+    /// Divide en el cursor las piezas elegidas (con sus parejas) que lo cruzan; si no hay, la de más arriba.
+    /// Quedan elegidas las mitades de la derecha.
     pub(super) fn split(&mut self) {
         let t = self.pos();
-        let Some(at) = self.at_cursor(false) else { return };
         let before = self.snapshot();
-        if let Some(id) = self.split_at(at, t) {
-            self.selected = Some(id);
+        let mut right = BTreeSet::new();
+        for id in self.at_cursor(false) {
+            right.extend(self.find(id).and_then(|at| self.split_at(at, t)));
+        }
+        if !right.is_empty() {
+            self.selected = right;
             self.record(before);
             self.after_edit(t);
         }
     }
 
-    /// Congela el cuadro que se ve en el cursor: parte ahí la pieza de video (la elegida o la de más arriba) y
+    /// Congela el cuadro que se ve en el cursor: parte ahí las piezas de video (las elegidas o la de más arriba) y
     /// mete entre las dos mitades esa imagen quieta por FREEZE_LEN, con su sonido en silencio; lo que sigue en
-    /// esas pistas se corre.
+    /// esas pistas se corre. Una por pista: si no, una correría a la otra. Quedan elegidas las imágenes quietas.
     pub(super) fn freeze(&mut self) {
         let t = self.pos();
-        let Some((ti, i)) = self.at_cursor(true) else { return };
+        let before = self.snapshot();
+        let mut stills = BTreeSet::new();
+        let mut used: Vec<usize> = Vec::new();
+        let mut first = None;
+        for id in self.at_cursor(true) {
+            let tracks: Vec<usize> = self.group(id).iter().map(|g| g.0).collect();
+            if tracks.iter().any(|t| used.contains(t)) {
+                continue;
+            }
+            if let Some((still, at)) = self.find(id).and_then(|at| self.freeze_at(at, t)) {
+                stills.insert(still);
+                first.get_or_insert(at);
+                used.extend(tracks);
+            }
+        }
+        if let Some(at) = first {
+            self.selected = stills;
+            self.record(before);
+            self.after_edit(at);
+        }
+    }
+
+    /// Congela en `t` la pieza de video `(ti, i)` (ver `freeze`). Devuelve el id de la imagen quieta y dónde quedó.
+    fn freeze_at(&mut self, (ti, i): (usize, usize), t: i64) -> Option<(u64, i64)> {
         let p = self.tracks[ti].clips[i].clone();
         if p.still() {
-            return;
+            return None;
         }
-        let before = self.snapshot();
         let magnet = self.prefs.magnet;
         // Cerca de un borde no se parte: la imagen va antes o después de la pieza.
         let at = if self.split_at((ti, i), t).is_some() {
@@ -577,82 +659,108 @@ impl EditorApp {
         for (tj, piece) in tracks {
             self.tracks[tj].insert(piece, magnet);
         }
-        self.selected = Some(still.id);
-        self.record(before);
-        self.after_edit(at);
+        Some((still.id, at))
     }
 
+    /// Saca lo elegido (con las parejas). Queda elegido lo que pasó a ocupar el lugar de la primera.
     pub(super) fn delete_selected(&mut self) {
-        let Some((ti, i)) = self.selection() else { return };
+        let sel = self.selection();
+        let Some(&(ti, i)) = sel.first() else { return };
         self.push_undo();
-        let start = self.tracks[ti].clips[i].start;
+        let start = sel.iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
         let magnet = self.prefs.magnet;
-        // Cada pieza del grupo está en otra pista: sacar una no corre a las demás.
-        for (tj, j) in self.group(self.tracks[ti].clips[i].id) {
+        // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
+        for &(tj, j) in sel.iter().rev() {
             self.tracks[tj].take(j, magnet);
         }
         let track = &self.tracks[ti];
-        self.selected = track.clips.get(i).or(track.clips.last()).map(|p| p.id);
+        self.selected = track.clips.get(i).or(track.clips.last()).map(|p| p.id).into_iter().collect();
         self.after_edit(start);
     }
 
-    /// Copia la pieza elegida (con su pareja) justo después de ella. Sin el imán, si ahí ya hay algo,
-    /// va después de lo último de esas pistas.
+    /// Copia lo elegido (con las parejas) justo después, a la misma distancia entre sí. Sin el imán, si ahí ya hay
+    /// algo, va después de lo último de esas pistas. Quedan elegidas las copias.
     pub(super) fn duplicate_selected(&mut self) {
-        let Some((ti, i)) = self.selection() else { return };
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
         self.push_undo();
         let magnet = self.prefs.magnet;
-        let group = self.group(self.tracks[ti].clips[i].id);
-        let len = self.tracks[ti].clips[i].len;
-        let free = group.iter().all(|&(tj, j)| {
-            let at = self.tracks[tj].clips[j].end();
-            self.tracks[tj].clips.iter().all(|c| c.end() <= at || c.start >= at + len)
+        let first = sel.iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
+        let len = sel.iter().map(|&(tj, j)| self.tracks[tj].clips[j].end()).max().unwrap_or(0) - first;
+        let free = sel.iter().all(|&(tj, j)| {
+            let p = &self.tracks[tj].clips[j];
+            let (a, b) = (p.start + len, p.end() + len);
+            self.tracks[tj].clips.iter().all(|c| c.end() <= a || c.start >= b)
         });
-        let shift = if free || magnet {
-            len
-        } else {
-            group.iter().map(|&(tj, j)| self.tracks[tj].end() - self.tracks[tj].clips[j].start).max().unwrap_or(len)
-        };
-        let link = if group.len() > 1 { self.new_id() } else { 0 };
-        let copies: Vec<(usize, Piece)> = group.iter().map(|&(tj, j)| (tj, self.tracks[tj].clips[j].clone())).collect();
-        let first = self.tracks[ti].clips[i].id;
-        for (tj, mut p) in copies {
-            let was = p.id;
+        let shift = if free || magnet { len } else { sel.iter().map(|&(tj, _)| self.tracks[tj].end()).max().unwrap_or(0) - first };
+        // Cada pareja copiada queda unida entre sí, con un número nuevo.
+        let mut links: Vec<(u64, u64)> = Vec::new();
+        let mut copies: Vec<(usize, Piece)> = Vec::new();
+        for &(tj, j) in &sel {
+            let mut p = self.tracks[tj].clips[j].clone();
             p.id = self.new_id();
             p.start += shift;
-            p.link = link;
-            if was == first {
-                self.selected = Some(p.id);
+            if p.link != 0 {
+                p.link = match links.iter().find(|l| l.0 == p.link) {
+                    Some(l) => l.1,
+                    None => {
+                        let l = self.new_id();
+                        links.push((p.link, l));
+                        l
+                    }
+                };
             }
-            self.tracks[tj].put(p, magnet);
+            copies.push((tj, p));
         }
-        let start = self.selection().map_or(0, |(ti, i)| self.tracks[ti].clips[i].start);
+        self.selected = copies.iter().map(|c| c.1.id).collect();
+        // `sel` va por pista y lugar: las copias de cada pista ya están en orden.
+        for (tj, t) in self.tracks.iter_mut().enumerate() {
+            let run: Vec<Piece> = copies.iter().filter(|c| c.0 == tj).map(|c| c.1.clone()).collect();
+            if !run.is_empty() {
+                t.put(run, magnet);
+            }
+        }
+        let start = self.selection().iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
         self.after_edit(start);
     }
 
-    /// La pieza de audio de lo elegido (ella misma o su pareja), si tiene.
+    /// La pieza de audio del clip elegido (ella misma o su pareja), si hay uno solo y tiene.
     pub(super) fn selected_audio(&self) -> Option<(usize, usize)> {
-        let id = self.selected?;
-        self.group(id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Audio)
+        let (ti, i) = self.single()?;
+        self.group(self.tracks[ti].clips[i].id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Audio)
     }
 
-    /// La pieza de video de lo elegido (ella misma o su pareja), si tiene.
+    /// La pieza de video del clip elegido (ella misma o su pareja), si hay uno solo y tiene.
     pub(super) fn selected_video(&self) -> Option<(usize, usize)> {
-        let id = self.selected?;
-        self.group(id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Video)
+        let (ti, i) = self.single()?;
+        self.group(self.tracks[ti].clips[i].id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Video)
     }
 
+    /// Las piezas de audio de lo elegido (ellas mismas o sus parejas).
+    pub(super) fn selected_audios(&self) -> Vec<(usize, usize)> {
+        self.selection().into_iter().filter(|&(ti, _)| self.tracks[ti].kind == TrackKind::Audio).collect()
+    }
+
+    /// Silencia el sonido de lo elegido o, si ya estaba todo en silencio, lo vuelve a activar.
     pub(super) fn toggle_mute_selected(&mut self) {
-        let Some((ti, i)) = self.selected_audio() else { return };
+        let audio = self.selected_audios();
+        if audio.is_empty() {
+            return;
+        }
         self.push_undo();
-        let p = &mut self.tracks[ti].clips[i];
-        p.muted = !p.muted;
+        let mute = audio.iter().any(|&(ti, i)| !self.tracks[ti].clips[i].muted);
+        for (ti, i) in audio {
+            self.tracks[ti].clips[i].muted = mute;
+        }
     }
 
-    /// Cambia la velocidad de lo elegido (con su pareja): el mismo tramo del archivo dura menos o más en la línea.
+    /// Cambia la velocidad del clip elegido (con su pareja): el mismo tramo del archivo dura menos o más en la línea.
     /// Con el imán, lo que sigue se corre. El que llama guarda cómo estaba para deshacer.
     pub(super) fn set_speed(&mut self, speed: f64) {
-        let Some(id) = self.selected else { return };
+        let Some((ti, i)) = self.single() else { return };
+        let id = self.tracks[ti].clips[i].id;
         let speed = speed.clamp(media::SPEED_MIN, media::SPEED_MAX);
         let magnet = self.prefs.magnet;
         for (ti, i) in self.group(id) {
@@ -713,10 +821,9 @@ impl EditorApp {
         }
     }
 
-    /// Con qué se uniría la pieza elegida si no está unida: la pieza suelta de la otra clase de pista que
+    /// Con qué se uniría la pieza `(ti, i)` si no está unida: la pieza suelta de la otra clase de pista que
     /// salió del mismo archivo (sus tramos se tocan), la más cercana.
-    fn link_partner(&self) -> Option<(usize, usize)> {
-        let (ti, i) = self.selection()?;
+    fn link_partner(&self, (ti, i): (usize, usize)) -> Option<(usize, usize)> {
         let p = &self.tracks[ti].clips[i];
         if p.link != 0 || p.still() {
             return None;
@@ -737,14 +844,19 @@ impl EditorApp {
         best.map(|b| b.0)
     }
 
-    /// La pieza elegida está unida a otra (se puede separar) o tiene con cuál volver a unirse.
+    /// Algo de lo elegido está unido (se puede separar) o tiene con cuál volver a unirse.
     pub(super) fn can_link(&self) -> bool {
-        self.group(self.selected.unwrap_or(0)).len() > 1 || self.link_partner().is_some()
+        self.selected_groups().iter().any(|g| g.len() > 1 || self.link_partner(g[0]).is_some())
+    }
+
+    /// Algo de lo elegido está unido: el botón separa.
+    fn any_linked(&self) -> bool {
+        self.selected_groups().iter().any(|g| g.len() > 1)
     }
 
     /// Qué hace ahora el botón de separar o unir.
     pub(super) fn link_label(&self) -> &'static str {
-        if self.group(self.selected.unwrap_or(0)).len() > 1 {
+        if self.any_linked() {
             tr!("Separar audio y video", "Unlink audio and video", "Separar áudio e vídeo")
         } else {
             tr!("Volver a unir audio y video", "Relink audio and video", "Unir áudio e vídeo de novo")
@@ -754,30 +866,38 @@ impl EditorApp {
     /// Separa la imagen y el sonido de lo elegido o, si están separados, los vuelve a unir: el sonido
     /// vuelve a quedar a la par de la imagen (y a su velocidad).
     pub(super) fn toggle_link(&mut self) {
-        let Some((ti, i)) = self.selection() else { return };
-        let group = self.group(self.tracks[ti].clips[i].id);
-        if group.len() > 1 {
+        if self.any_linked() {
             self.push_undo();
-            for (tj, j) in group {
+            for (tj, j) in self.selection() {
                 self.tracks[tj].clips[j].link = 0;
             }
             return;
         }
-        let Some((tj, j)) = self.link_partner() else { return };
-        self.push_undo();
-        let link = self.new_id();
-        let p = self.tracks[ti].clips[i].clone();
-        let c = &mut self.tracks[tj].clips[j];
-        let span = c.len as f64 * c.speed;
-        c.speed = p.speed;
-        c.len = (span / p.speed).round() as i64;
-        c.start = p.start + p.line_len(c.src_in - p.src_in);
-        c.link = link;
-        c.fit_fades();
-        self.tracks[ti].clips[i].link = link;
-        self.tracks[tj].sort();
-        let pos = self.pos();
-        self.after_edit(pos);
+        let before = self.snapshot();
+        let ids: Vec<u64> = self.selection().iter().map(|&(ti, i)| self.tracks[ti].clips[i].id).collect();
+        let mut linked = false;
+        for id in ids {
+            // Ya pudo quedar unida a otra de las elegidas.
+            let Some((ti, i)) = self.find(id).filter(|&(ti, i)| self.tracks[ti].clips[i].link == 0) else { continue };
+            let Some((tj, j)) = self.link_partner((ti, i)) else { continue };
+            let link = self.new_id();
+            let p = self.tracks[ti].clips[i].clone();
+            let c = &mut self.tracks[tj].clips[j];
+            let span = c.len as f64 * c.speed;
+            c.speed = p.speed;
+            c.len = (span / p.speed).round() as i64;
+            c.start = p.start + p.line_len(c.src_in - p.src_in);
+            c.link = link;
+            c.fit_fades();
+            self.tracks[ti].clips[i].link = link;
+            self.tracks[tj].sort();
+            linked = true;
+        }
+        if linked {
+            self.record(before);
+            let pos = self.pos();
+            self.after_edit(pos);
+        }
     }
 
     /// Cambia la curva de los fundidos `targets` (pieza y si es el de salida).
@@ -832,27 +952,52 @@ impl EditorApp {
         }
     }
 
-    /// Suelta la pieza `id` (y su pareja, corrida lo mismo) empezando en `start`, en la pista `to` si es de su
-    /// tipo. Con el imán cada una va al lugar que le toca a su centro, pegada a sus vecinas. Devuelve si cambió algo.
+    /// Lo que se mueve al arrastrar la pieza `id`: todo lo elegido si ella está elegida; si no, ella con su
+    /// pareja. Cada pieza (ordenadas por pista y lugar) con la pista adonde va si la arrastrada cae en `to`: las de
+    /// su tipo se corren las mismas pistas que ella (si alguna no entra, ninguna cambia) y las otras quedan en la suya.
+    pub(super) fn moved_with(&self, id: u64, to: usize) -> Vec<((usize, usize), usize)> {
+        let Some((ti, i)) = self.find(id) else { return Vec::new() };
+        let mut parts = if self.is_selected(&self.tracks[ti].clips[i]) { self.selection() } else { self.group(id) };
+        parts.sort_unstable();
+        let kind = self.tracks[ti].kind;
+        let same: Vec<usize> = (0..self.tracks.len()).filter(|&k| self.tracks[k].kind == kind).collect();
+        let rank = |t: usize| same.iter().position(|&k| k == t);
+        let d = rank(to).zip(rank(ti)).map_or(0, |(a, b)| a as isize - b as isize);
+        let dest = |t: usize| match rank(t) {
+            Some(r) => r.checked_add_signed(d).and_then(|r| same.get(r).copied()),
+            None => Some(t),
+        };
+        let fits = parts.iter().all(|&(t, _)| dest(t).is_some());
+        parts.into_iter().map(|(t, j)| ((t, j), if fits { dest(t).unwrap_or(t) } else { t })).collect()
+    }
+
+    /// Suelta lo que se mueve con la pieza `id` (ver `moved_with`), corrido lo mismo que ella para que empiece en
+    /// `start`, con ella en la pista `to` si es de su tipo. Sin el imán mantienen la distancia entre sí; con él,
+    /// las de cada pista quedan una detrás de la otra, en el orden que tenían, donde cae el centro de la primera, y
+    /// pegadas a sus vecinas. Devuelve si cambió algo.
     pub(super) fn drop_piece(&mut self, id: u64, to: usize, start: i64) -> bool {
         let Some((ti, i)) = self.find(id) else { return false };
         let magnet = self.prefs.magnet;
+        let parts = self.moved_with(id, to);
         let shift = start.max(0) - self.tracks[ti].clips[i].start;
-        let group = self.group(id);
         // Que ninguna quede antes del inicio de la línea.
-        let shift = group.iter().map(|&(tj, j)| -self.tracks[tj].clips[j].start).fold(shift, i64::max);
+        let shift = parts.iter().map(|&((tj, j), _)| -self.tracks[tj].clips[j].start).fold(shift, i64::max);
         let before = self.tracks.clone();
         let mut moved: Vec<(usize, Piece)> = Vec::new();
         // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
-        let mut group = group;
-        group.sort_by(|a, b| b.cmp(a));
-        for (tj, j) in group {
+        for &((tj, j), dest) in parts.iter().rev() {
             let mut p = self.tracks[tj].take(j, magnet);
             p.start += shift;
-            moved.push((if p.id == id { to } else { tj }, p));
+            moved.push((dest, p));
         }
-        for (tj, p) in moved {
-            self.tracks[tj].put(p, magnet);
+        moved.sort_by_key(|(t, p)| (*t, p.start));
+        let mut moved = moved.into_iter().peekable();
+        while let Some((t, p)) = moved.next() {
+            let mut run = vec![p];
+            while let Some((_, q)) = moved.next_if(|m| m.0 == t) {
+                run.push(q);
+            }
+            self.tracks[t].put(run, magnet);
         }
         self.tracks != before
     }

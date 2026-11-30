@@ -466,7 +466,7 @@ impl EditorApp {
                 let whole = Frame { crop: [0.0, 0.0, 1.0, 1.0], ..f };
                 let (a, z) = (whole.source(c.rect[0], c.rect[1]), whole.source(c.rect[2], c.rect[3]));
                 let crop = [a[0].min(z[0]), a[1].min(z[1]), a[0].max(z[0]), a[1].max(z[1])];
-                self.selected = Some(id);
+                self.select_only(id);
                 self.edit_frame(|f| f.crop = crop);
             }
         } else if !cancel {

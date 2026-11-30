@@ -20,6 +20,7 @@ mod timeline;
 #[cfg(feature = "devtools")]
 pub mod devtools;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -92,7 +93,8 @@ struct EditorApp {
     /// Proporción del lienzo (None = la del primer clip).
     ratio: Option<media::Ratio>,
     next_id: u64,
-    selected: Option<u64>,
+    /// Las piezas elegidas (sus parejas unidas también lo están, aunque no figuren acá).
+    selected: BTreeSet<u64>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 
@@ -241,7 +243,7 @@ impl EditorApp {
             markers: Vec::new(),
             ratio: None,
             next_id: 2,
-            selected: None,
+            selected: BTreeSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             clock: Clock::new(),
@@ -346,6 +348,10 @@ impl EditorApp {
             if act == Act::Delete && self.delete_library_selection() {
                 continue;
             }
+            // Elegir todo es de la línea de tiempo: con lo último tocado en la biblioteca no hace nada.
+            if act == Act::SelectAll && self.browser.focus {
+                continue;
+            }
             self.run_action(act);
         }
     }
@@ -369,6 +375,7 @@ impl EditorApp {
             Act::Marker => self.toggle_marker(),
             Act::MuteClip => self.toggle_mute_selected(),
             Act::Link => self.toggle_link(),
+            Act::SelectAll => self.select_all(),
             Act::Magnet => {
                 self.prefs.magnet = !self.prefs.magnet;
                 self.prefs.save();
@@ -479,7 +486,7 @@ impl EditorApp {
     /// "Cómo se usa": lo que no se descubre solo (arrastres, Alt, clic derecho), con los atajos de ahora.
     fn guide(&self, ui: &mut egui::Ui) {
         let k = |a: Act| shortcuts::short(&self.prefs.keys, a);
-        let (magnet, freeze, marker, new) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker), k(Act::NewEdit));
+        let (magnet, freeze, marker, new, all) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker), k(Act::NewEdit), k(Act::SelectAll));
         let topics = [
             (
                 tr!("Biblioteca", "Library", "Biblioteca"),
@@ -498,6 +505,14 @@ impl EditorApp {
                     "Arraste as bordas de um clipe para cortá-lo e o meio para mudá-lo de lugar ou de faixa. Com Alt apertado, a borda ou o canto muda só a imagem ou só o som."
                 )
                 .to_string(),
+            ),
+            (
+                tr!("Elegir varios clips", "Select several clips", "Escolher vários clipes"),
+                trf!(
+                    "Con Ctrl o Shift, un clic suma o saca un clip. Arrastrando desde un lugar vacío de las pistas elegís con un recuadro, y {all} elige todos. Lo que hagas vale para todos: moverlos, dividirlos, duplicarlos, silenciarlos o eliminarlos. Para llevar el cursor arrastrando, usá la regla.",
+                    "With Ctrl or Shift, a click adds or removes a clip. Dragging from an empty spot on the tracks selects with a box, and {all} selects them all. Whatever you do applies to all of them: move, split, duplicate, mute or delete them. To drag the playhead, use the ruler.",
+                    "Com Ctrl ou Shift, um clique soma ou tira um clipe. Arrastando a partir de um lugar vazio das faixas você escolhe com um retângulo, e {all} escolhe todos. O que você fizer vale para todos: movê-los, dividi-los, duplicá-los, silenciá-los ou excluí-los. Para levar o cursor arrastando, use a régua."
+                ),
             ),
             (
                 tr!("Fundidos", "Fades", "Transições"),

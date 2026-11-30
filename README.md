@@ -43,7 +43,7 @@ Solo con `--features devtools`:
 | `--test-mic` | Cuánto audio entrega cada micrófono en 3 s. |
 | `--test-hotkeys` | Cada atajo global dispara su acción una sola vez, en el escritorio y con un juego de mentira adelante que toma el teclado (Raw Input con `RIDEV_NOHOTKEYS`, como Genshin Impact). Registra F24, Ctrl + Shift + F24 e Inicio, aprieta teclas y se queda con el foco unos 4 s. |
 | `--test-download` | Descarga la versión publicada como el botón "Actualizar". |
-| `--test-export`, `--test-frame`, `--test-strip`, `--test-session` | Pruebas del editor (ver `src/editor/devtools.rs`). |
+| `--test-export`, `--test-frame`, `--test-strip`, `--test-session`, `--test-ui` | Pruebas del editor (ver `src/editor/devtools.rs`; `--test-ui` hace clics, recuadros y atajos de mentira sobre la línea de tiempo, sin ventana). |
 | `--test` o `--editor` con `CLIPPY_TEST_CRASH=<grabadora\|audio\|editor>[:memoria]` | El proceso se cierra en ese lugar (el hilo que graba, un hilo de audio o el editor al abrirse) por un pánico o, con `:memoria`, por quedarse sin memoria: para ver qué queda en `clippy.log`. |
 | `--settings` o `--editor` con `CLIPPY_TEST_WINDOW=<ancho>x<alto>` | La ventana se abre de ese tamaño y sin maximizar, para ver cómo queda angosta (`760x560` es la de ajustes más chica). |
 

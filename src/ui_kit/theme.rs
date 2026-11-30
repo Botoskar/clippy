@@ -905,6 +905,12 @@ pub fn one_line(painter: &egui::Painter, text: String, font: FontId, max_w: f32)
     painter.layout_job(job)
 }
 
+/// Recuadro de selección (en la biblioteca y en la línea de tiempo), sin animar.
+pub fn marquee(painter: &egui::Painter, r: Rect) {
+    painter.rect_filled(r, 2.0, WHITE.gamma_multiply(0.08));
+    painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, WHITE.gamma_multiply(0.6)));
+}
+
 /// Botón de tamaño fijo: si el texto no entra se corta con "…" y el texto entero aparece al pasar el mouse.
 pub fn button_fit(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, size: Vec2) -> egui::Response {
     let font = TextStyle::Button.resolve(ui.style());

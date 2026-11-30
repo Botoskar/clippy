@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{self, Pos2, Rangef, Rect};
 
 use super::library;
 use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
@@ -83,6 +83,8 @@ impl EditorApp {
         let tracks = parts(&args);
         let shared = |id: u64| tracks.values().flatten().filter(|c| c.id == id).count() > 1;
         self.tracks.clear();
+        // Id de cada pieza y su número de parte.
+        let mut parts_of: Vec<(u64, u64)> = Vec::new();
         for (name, list) in &tracks {
             let kind = if name.starts_with('v') { TrackKind::Video } else { TrackKind::Audio };
             let n: usize = name[1..].parse().unwrap_or(1);
@@ -97,21 +99,192 @@ impl EditorApp {
                 let (fade_in, fade_out) = c.fade;
                 let p = Piece { id: self.next_id, path: c.path.clone(), start: c.start, len: c.len, src_in: c.src_in, speed: c.speed, gain: c.gain, muted: false, link, fade_in, fade_out, curves: c.curves, frame: c.frame };
                 self.tracks[ti].clips.push(p);
+                parts_of.push((self.next_id, c.id));
                 self.loader.want_strip(&c.path);
             }
         }
         if self.count(TrackKind::Video) == 0 {
             self.tracks.insert(0, Track::new(1, TrackKind::Video));
         }
-        self.selected = self.tracks.iter().flat_map(|t| t.clips.first()).next().map(|p| p.id);
+        // Con CLIPPY_TEST_SELECT="1,3", elegidas las piezas de esas partes; si no, la primera.
+        let chosen: Vec<u64> = std::env::var("CLIPPY_TEST_SELECT").unwrap_or_default().split(',').filter_map(|k| k.trim().parse().ok()).collect();
+        self.selected = if chosen.is_empty() {
+            self.tracks.iter().flat_map(|t| t.clips.first()).next().map(|p| p.id).into_iter().collect()
+        } else {
+            parts_of.iter().filter(|(_, part)| chosen.contains(part)).map(|(id, _)| *id).collect()
+        };
         self.ratio = test_ratio();
         self.next_id += 1000;
     }
 }
 
+/// Dónde quedó la línea de tiempo en el último cuadro (la anota `draw_tracks`), para que `--test-ui` sepa dónde tocar.
+#[derive(Clone)]
+pub(super) struct TestLayout {
+    /// x del inicio de la línea y px por segundo.
+    pub(super) x0: f32,
+    pub(super) pps: f32,
+    pub(super) rows: Vec<(usize, Rangef)>,
+    pub(super) ruler: Rect,
+    /// Lo que se ve de las pistas.
+    pub(super) view: Rect,
+}
+
+/// La línea de tiempo del editor sin ventana, con un mouse y un teclado de mentira.
+struct Sim {
+    ctx: egui::Context,
+    app: EditorApp,
+    time: f64,
+    mods: egui::Modifiers,
+    at: Pos2,
+}
+
+impl Sim {
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 420.0))),
+            time: Some(self.time),
+            predicted_dt: 1.0 / 60.0,
+            modifiers: self.mods,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let _ = self.ctx.run(raw, |ctx| {
+            app.shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| app.timeline_panel(ui));
+        });
+    }
+
+    /// Dónde está `<t>` (segundos, o `fin`: el costado derecho de la vista) en la pista `v1`, `a2`... o en la regla.
+    fn point(&self, t: &str, lane: &str) -> Pos2 {
+        let l: TestLayout = self.ctx.data(|d| d.get_temp(egui::Id::new("test_layout"))).expect("sin línea de tiempo");
+        let x = if t == "fin" { l.view.right() - 4.0 } else { l.x0 + secs(t) as f32 / 1e7 * l.pps };
+        if lane == "regla" {
+            return Pos2::new(x, l.ruler.center().y);
+        }
+        let kind = if lane.starts_with('v') { TrackKind::Video } else { TrackKind::Audio };
+        let n: usize = lane[1..].parse().unwrap_or(1);
+        let ti = (0..self.app.tracks.len()).filter(|&i| self.app.tracks[i].kind == kind).nth(n - 1).expect("no hay esa pista");
+        Pos2::new(x, l.rows.iter().find(|r| r.0 == ti).expect("pista sin lugar").1.center())
+    }
+
+    fn move_to(&mut self, p: Pos2) {
+        self.at = p;
+        self.frame(vec![egui::Event::PointerMoved(p)]);
+    }
+
+    fn button(&mut self, button: egui::PointerButton, pressed: bool) {
+        let e = egui::Event::PointerButton { pos: self.at, button, pressed, modifiers: self.mods };
+        self.frame(vec![e]);
+    }
+
+    fn key(&mut self, combo: &str) {
+        let mut mods = egui::Modifiers::NONE;
+        let mut name = String::new();
+        for part in combo.split('+') {
+            match part {
+                "ctrl" => mods = mods | egui::Modifiers::COMMAND,
+                "shift" => mods = mods | egui::Modifiers::SHIFT,
+                k => name = k[..1].to_uppercase() + &k[1..],
+            }
+        }
+        let key = egui::Key::from_name(&name).expect("tecla desconocida");
+        self.mods = mods;
+        for pressed in [true, false] {
+            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }]);
+        }
+        self.mods = egui::Modifiers::NONE;
+    }
+
+    /// Hace un paso de `--test-ui`.
+    fn step(&mut self, step: &str) {
+        let (mods, step) = match step.split_once('+').filter(|(m, _)| *m == "ctrl" || *m == "shift") {
+            Some(("ctrl", s)) => (egui::Modifiers::COMMAND, s),
+            Some((_, s)) => (egui::Modifiers::SHIFT, s),
+            None => (egui::Modifiers::NONE, step),
+        };
+        let a: Vec<&str> = step.split(':').collect();
+        match a[0] {
+            "clic" | "derecho" => {
+                let p = self.point(a[1], a[2]);
+                let button = if a[0] == "clic" { egui::PointerButton::Primary } else { egui::PointerButton::Secondary };
+                self.move_to(p);
+                self.mods = mods;
+                self.button(button, true);
+                self.button(button, false);
+            }
+            "arrastrar" => {
+                let (from, to) = (self.point(a[1], a[2]), self.point(a[3], a[4]));
+                self.move_to(from);
+                self.mods = mods;
+                self.button(egui::PointerButton::Primary, true);
+                for k in 1..=12 {
+                    self.move_to(from + (to - from) * (k as f32 / 12.0));
+                }
+                for _ in 0..a.get(5).and_then(|n| n.parse().ok()).unwrap_or(0) {
+                    self.frame(Vec::new());
+                }
+                self.button(egui::PointerButton::Primary, false);
+            }
+            "tecla" => self.key(a[1]),
+            "cursor" => self.app.seek(secs(a[1])),
+            "iman" => self.app.prefs.magnet = a[1] == "si",
+            "zoom" => self.app.zoom = a[1].parse().unwrap_or(1.0),
+            other => panic!("paso desconocido: {other}"),
+        }
+        self.mods = egui::Modifiers::NONE;
+        self.frame(Vec::new());
+        self.frame(Vec::new());
+    }
+
+    /// Cómo quedó: el cursor, lo elegido y cada pista (`*` elegida, `~` unida a su pareja).
+    fn print(&self) {
+        let a = &self.app;
+        println!("  cursor {:.2} s · {} clips elegidos · {} pasos para deshacer", a.pos() as f64 / 1e7, a.selected_groups().len(), a.undo.len());
+        for ti in a.display_order() {
+            let pieces: Vec<String> = a.tracks[ti]
+                .clips
+                .iter()
+                .map(|p| {
+                    let name = p.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let marks = [(a.is_selected(p), "*"), (p.link != 0, "~"), (p.muted, " mudo"), (p.still(), " quieto")];
+                    let marks: String = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
+                    format!("[{name} {:.1}-{:.1}{marks}]", p.start as f64 / 1e7, p.end() as f64 / 1e7)
+                })
+                .collect();
+            println!("  {}: {}", a.track_name(ti), pieces.join(" "));
+        }
+    }
+}
+
+/// `--test-ui <paso> [<paso>...]`: la línea de tiempo de `CLIPPY_TEST_TIMELINE`, sin ventana, con el mouse y el teclado
+/// de mentira; imprime cómo queda después de cada paso. `<t>` va en segundos de la línea (o `fin`: el costado derecho
+/// de la vista) y `<pista>` es v1, a1... o `regla`. Pasos: `clic:<t>:<pista>`, `derecho:<t>:<pista>` (clic derecho), `arrastrar:<t>:<pista>:<t>:<pista>[:<cuadros
+/// quieto antes de soltar>]` (los dos también con `ctrl+` o `shift+` adelante), `tecla:<combinación>` (`ctrl+a`,
+/// `delete`, `ctrl+z`...), `cursor:<t>`, `iman:si|no` y `zoom:<veces>`.
+fn test_ui(steps: &[String]) -> i32 {
+    let ctx = egui::Context::default();
+    crate::ui_kit::theme::setup_style(&ctx);
+    let app = EditorApp::new(ctx.clone(), None);
+    let mut sim = Sim { ctx, app, time: 0.0, mods: egui::Modifiers::NONE, at: Pos2::ZERO };
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    println!("al empezar");
+    sim.print();
+    for s in steps {
+        sim.step(s);
+        println!("{s}");
+        sim.print();
+    }
+    0
+}
+
 pub fn test_cli(args: &[String]) -> i32 {
     let _mf = Mf::init();
     match args.first().map(|s| s.as_str()) {
+        Some("--test-ui") => test_ui(&args[1..]),
         Some("--test-export") => {
             let out = PathBuf::from(&args[1]);
             let tracks = parts(&args[2..]);

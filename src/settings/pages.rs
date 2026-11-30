@@ -142,9 +142,8 @@ impl SettingsApp {
         let tip = trf!("Tenés la {cur}.", "You have {cur}.", "Você tem a {cur}.");
         let size = egui::vec2(ui.available_width(), 36.0);
         let r = ui.add_enabled_ui(!busy, |ui| icon_button(ui, Glyph::Download, &label, Kind::Secondary, size)).inner;
-        // Primero se confirma, viendo qué trae la versión nueva.
         if r.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
-            self.confirm_update = Some((v.clone(), update::notes(&v)));
+            self.ask_update(&v);
         }
     }
 
@@ -234,7 +233,7 @@ impl SettingsApp {
                             trf!("Actualizar a {v}", "Update to {v}", "Atualizar para {v}")
                         };
                         if ui.add_enabled_ui(!busy, |ui| button(ui, &label, Kind::Secondary)).inner.clicked() {
-                            self.start_update();
+                            self.ask_update(&v);
                         }
                     }
                     None => {

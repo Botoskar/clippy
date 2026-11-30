@@ -151,6 +151,12 @@ impl SettingsApp {
         }
     }
 
+    /// Lo que hacen los botones "Actualizar a X": primero se confirma, viendo qué trae la versión nueva
+    /// (`news_modals`); recién "Actualizar" ahí llama a `start_update`.
+    fn ask_update(&mut self, v: &str) {
+        self.confirm_update = Some((v.to_string(), update::notes(v)));
+    }
+
     /// Descarga la versión nueva en segundo plano y la instala (cierra todo y vuelve a abrir Clippy).
     fn start_update(&mut self) {
         let Some((_, url)) = self.update.clone() else { return };

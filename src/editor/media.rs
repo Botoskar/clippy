@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 
+use super::stretch::Stretch;
 use crate::clipcache::{Wave, WaveBuilder};
 use crate::i18n::{tr, trf};
 use crate::mf::{aac_type, frames_at, pcm_sample, pcm_type, sample_bytes, time_of, FRAME_BYTES};
@@ -815,73 +816,57 @@ unsafe fn export_copy(edit: &Edit, parts: &[Clip], info: &Probe, out: &Path, pro
     Ok(())
 }
 
-/// Audio de un archivo decodificado en orden (PCM 48 kHz estéreo).
+/// Audio de un archivo decodificado en orden (PCM 48 kHz estéreo), a la velocidad de su pieza.
 struct Pcm {
     r: IMFSourceReader,
-    /// Muestras (izquierda, derecha, ...) desde el cuadro de audio `at` del archivo.
-    buf: Vec<i16>,
-    at: i64,
+    stretch: Stretch,
+    /// Cuadro del archivo donde tocaría seguir en el próximo `mix`.
+    next: f64,
     eos: bool,
 }
 
 impl Pcm {
+    /// Para sonar desde el cuadro `from` del archivo.
     unsafe fn open(path: &Path, from: i64) -> Result<Pcm> {
         let r = reader(path, false, None, false)?;
         r.SetStreamSelection(ANY, false)?;
         r.SetStreamSelection(AUDIO, true)?;
         r.SetCurrentMediaType(AUDIO, None, &pcm_type()?)?;
-        seek(&r, from)?;
-        Ok(Pcm { r, buf: Vec::new(), at: frames_at(from), eos: false })
+        seek(&r, time_of(from))?;
+        Ok(Pcm { r, stretch: Stretch::new(from), next: from as f64, eos: false })
     }
 
-    /// Suma a `out` (estéreo) el audio del archivo desde el cuadro `from` (puede caer entre dos), avanzando
-    /// `speed` cuadros del archivo por cada uno de la salida (más rápido suena más agudo, como una cinta), con el
-    /// volumen `gain(k)` en el cuadro `k` de la salida. Donde el archivo no tiene audio queda silencio. `from`
-    /// nunca retrocede.
+    /// Suma a `out` (estéreo) el audio del archivo desde el cuadro `from`, avanzando `speed` cuadros del archivo
+    /// por cada uno de la salida sin cambiar el tono (ver `stretch`), con el volumen `gain(k)` en el cuadro `k` de
+    /// la salida. Donde el archivo no tiene audio queda silencio. `from` nunca retrocede; si salta para adelante
+    /// (piezas que no quedan pegadas justo), el sonido salta con él.
     unsafe fn mix(&mut self, from: f64, speed: f64, out: &mut [f32], gain: impl Fn(i64) -> f32) -> Result<()> {
-        let n = (out.len() / 2) as i64;
-        let last = (from + n as f64 * speed).floor() as i64;
-        while !self.eos && self.at + self.buf.len() as i64 / 2 < last + 2 {
+        let n = out.len() / 2;
+        self.stretch.skip(from - self.next);
+        self.next = from + n as f64 * speed;
+        while !self.eos && self.stretch.missing(n, speed) > 0 {
             let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
             if self.r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() {
                 self.eos = true;
                 break;
             }
             if let Some(s) = s {
-                let f = frames_at(ts);
-                let end = self.at + self.buf.len() as i64 / 2;
-                if self.buf.is_empty() {
-                    self.at = f;
-                } else if f > end {
-                    self.buf.resize(self.buf.len() + 2 * (f - end) as usize, 0);
-                }
-                self.buf.extend(sample_bytes(&s)?.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)));
+                self.stretch.push(frames_at(ts), &sample_bytes(&s)?);
             }
             if flags & EOS != 0 {
                 self.eos = true;
             }
         }
-        let have = self.buf.len() as i64 / 2;
-        for k in 0..n {
-            let pos = from + k as f64 * speed - self.at as f64;
-            if pos < 0.0 {
-                continue;
-            }
-            let i = pos.floor() as i64;
-            if i >= have {
-                break;
-            }
-            // Entre dos cuadros del archivo, la mezcla de los dos.
-            let (a, b, f) = (i as usize * 2, (i + 1).min(have - 1) as usize * 2, (pos - i as f64) as f32);
-            let g = gain(k);
-            for ch in 0..2 {
-                let v = self.buf[a + ch] as f32 * (1.0 - f) + self.buf[b + ch] as f32 * f;
-                out[k as usize * 2 + ch] += v * g;
-            }
+        if self.eos {
+            self.stretch.end();
         }
-        let used = (last - self.at).clamp(0, have);
-        self.buf.drain(..used as usize * 2);
-        self.at += used;
+        let mut sound = vec![[0f32; 2]; n];
+        let got = self.stretch.pull(speed, &mut sound);
+        for (k, (o, s)) in out.as_chunks_mut::<2>().0.iter_mut().zip(&sound[..got]).enumerate() {
+            let g = gain(k as i64);
+            o[0] += s[0] * g;
+            o[1] += s[1] * g;
+        }
         Ok(())
     }
 }
@@ -915,8 +900,9 @@ impl Mixer {
                     continue;
                 }
                 let (lo, hi) = (f.max(a), (f + n).min(b));
+                let from = frames_at(c.src_in) as f64 + (lo - a) as f64 * c.speed;
                 if pcm.is_none() {
-                    match Pcm::open(&c.path, c.src_at(c.start + time_of(lo - a))) {
+                    match Pcm::open(&c.path, from as i64) {
                         Ok(p) => *pcm = Some(p),
                         Err(e) => {
                             crate::log::log(&format!("exportar: sin audio de {} ({e:?})", c.name()));
@@ -928,11 +914,10 @@ impl Mixer {
                 let c = &*c;
                 let gain = |k: i64| c.gain_at(c.start + time_of(lo + k - a));
                 if let Some(p) = pcm {
-                    let from = frames_at(c.src_in) as f64 + (lo - a) as f64 * c.speed;
                     p.mix(from, c.speed, &mut acc[((lo - f) * 2) as usize..((hi - f) * 2) as usize], gain)?;
                 }
             }
-            let bytes: Vec<u8> = acc.iter().flat_map(|v| (v.clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes()).collect();
+            let bytes: Vec<u8> = acc.iter().flat_map(|v| (v.round() as i16).to_le_bytes()).collect();
             w.WriteSample(stream, &pcm_sample(&bytes, time_of(out0 + f - f0))?)?;
             f += n;
         }

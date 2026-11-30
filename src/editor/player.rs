@@ -1,7 +1,6 @@
 //! Reproductor de vista previa: video decodificado por GPU (si se puede) y audio por WASAPI.
 //! Dos hilos (video y audio) siguen un mismo reloj.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -16,8 +15,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 use super::media::{self, d3d_manager, pack, reader, seek, AUDIO, EOS, VIDEO};
+use super::stretch::Stretch;
 use crate::i18n::tr;
-use crate::mf::{self, frames_at, Mf, FRAME_BYTES};
+use crate::mf::{self, frames_at, Mf};
 
 /// Reloj de reproducción compartido (100 ns): si avanza, desde dónde y cuándo, y a qué velocidad (1 = normal).
 pub struct Clock(Mutex<(bool, Instant, i64, f64)>);
@@ -77,7 +77,7 @@ pub struct Player {
     pub shared: Arc<Shared>,
     pub duration: i64,
     gain: Arc<AtomicU32>,
-    /// Velocidad (bits de un f64): el sonido se estira o se comprime, como una cinta.
+    /// Velocidad (bits de un f64): el sonido dura más o menos sin cambiar de tono.
     speed: Arc<AtomicU64>,
     vtx: Option<Sender<VCmd>>,
     atx: Option<Sender<ACmd>>,
@@ -401,7 +401,7 @@ fn audio_thread(path: PathBuf, rx: Receiver<ACmd>, gain: Arc<AtomicU32>, speed: 
         for _ in rx.iter() {}
         return;
     };
-    let mut feed = Feed::default();
+    let mut feed = Feed::at(0);
     let mut playing = false;
     loop {
         let cmd = if playing {
@@ -425,7 +425,7 @@ fn audio_thread(path: PathBuf, rx: Receiver<ACmd>, gain: Arc<AtomicU32>, speed: 
                 Some(ACmd::Play(pos)) => {
                     let _ = client.Stop();
                     let _ = client.Reset();
-                    feed = Feed { skip_until: pos, ..Feed::default() };
+                    feed = Feed::at(pos);
                     let _ = seek(&r, pos);
                     playing = true;
                     fill(&r, &render, bufsize, &client, &mut feed, f32::from_bits(gain.load(Ordering::Relaxed)), f64::from_bits(speed.load(Ordering::Relaxed)));
@@ -471,25 +471,25 @@ unsafe fn audio_setup(path: &std::path::Path) -> Result<(IMFSourceReader, IAudio
     Ok((r, client, render, size))
 }
 
-/// Audio leído del archivo que todavía no pasó a la placa de sonido.
-#[derive(Default)]
+/// Audio leído del archivo que todavía no pasó a la placa de sonido, ya a la velocidad de la pieza.
 struct Feed {
-    queue: VecDeque<u8>,
+    stretch: Stretch,
     eos: bool,
-    /// Recién buscado: lo que el archivo entrega antes de este punto se descarta.
-    skip_until: i64,
-    /// A otra velocidad: dónde va la lectura entre el primer cuadro de `queue` y el siguiente (0 a 1).
-    frac: f64,
 }
 
-/// Llena lo que haya libre en la placa de sonido. A otra velocidad (`speed`), cada cuadro que sale mezcla los dos
-/// cuadros del archivo entre los que cae.
+impl Feed {
+    /// Para sonar desde `pos` (100 ns).
+    fn at(pos: i64) -> Feed {
+        Feed { stretch: Stretch::new(frames_at(pos)), eos: false }
+    }
+}
+
+/// Llena lo que haya libre en la placa de sonido, a `speed` sin cambiar el tono (ver `stretch`).
 unsafe fn fill(r: &IMFSourceReader, render: &IAudioRenderClient, bufsize: u32, client: &IAudioClient, feed: &mut Feed, gain: f32, speed: f64) {
     let Ok(pad) = client.GetCurrentPadding() else { return };
     let free = (bufsize - pad) as usize;
-    let Feed { queue, eos, skip_until, frac } = feed;
-    let need = (*frac + free as f64 * speed).ceil() as usize + 2;
-    while queue.len() / FRAME_BYTES < need && !*eos {
+    let Feed { stretch, eos } = feed;
+    while !*eos && stretch.missing(free, speed) > 0 {
         let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
         if r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() {
             *eos = true;
@@ -497,48 +497,25 @@ unsafe fn fill(r: &IMFSourceReader, render: &IAudioRenderClient, bufsize: u32, c
         }
         if let Some(s) = s {
             if let Ok(bytes) = mf::sample_bytes(&s) {
-                // Recortar lo que quedó antes del punto pedido.
-                let skip = if *skip_until > ts {
-                    (frames_at(*skip_until - ts) as usize * FRAME_BYTES).min(bytes.len())
-                } else {
-                    0
-                };
-                queue.extend(&bytes[skip..]);
+                stretch.push(frames_at(ts), &bytes);
             }
         }
         if flags & EOS != 0 {
             *eos = true;
         }
     }
-    *skip_until = 0;
-    // Cuadros que se pueden armar con lo que hay: cada uno necesita también el cuadro del archivo que sigue.
-    let room = (queue.len() / FRAME_BYTES) as f64 - 1.0 - *frac;
-    let n = if room <= 0.0 {
-        0
-    } else if speed <= 0.0 {
-        free
-    } else {
-        free.min((room / speed).ceil() as usize)
-    };
-    if n == 0 {
+    if *eos {
+        stretch.end();
+    }
+    if free == 0 {
         return;
     }
-    if let Ok(p) = render.GetBuffer(n as u32) {
-        let dst = std::slice::from_raw_parts_mut(p as *mut i16, n * 2);
-        let data = queue.make_contiguous();
-        let at = |i: usize, ch: usize| i16::from_le_bytes([data[i * FRAME_BYTES + ch * 2], data[i * FRAME_BYTES + ch * 2 + 1]]) as f32;
-        for j in 0..n {
-            let pos = *frac + j as f64 * speed;
-            let (i, f) = (pos as usize, (pos - pos.floor()) as f32);
-            for ch in 0..2 {
-                let v = (at(i, ch) * (1.0 - f) + at(i + 1, ch) * f) * gain;
-                dst[j * 2 + ch] = v.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            }
-        }
-        let _ = render.ReleaseBuffer(n as u32, 0);
-        let end = *frac + n as f64 * speed;
-        let used = end.floor() as usize;
-        queue.drain(..used * FRAME_BYTES);
-        *frac = end - used as f64;
+    let Ok(p) = render.GetBuffer(free as u32) else { return };
+    let mut out = vec![[0f32; 2]; free];
+    let n = stretch.pull(speed, &mut out);
+    let dst = std::slice::from_raw_parts_mut(p as *mut i16, n * 2);
+    for (d, s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(&out) {
+        *d = [(s[0] * gain).round() as i16, (s[1] * gain).round() as i16];
     }
+    let _ = render.ReleaseBuffer(n as u32, 0);
 }

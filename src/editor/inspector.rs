@@ -141,14 +141,6 @@ impl EditorApp {
         if r.changed() {
             self.set_speed(s);
         }
-        if speed != 1.0 && self.selected_audio().is_some() {
-            let hint = tr!(
-                "El sonido sube o baja de tono con la velocidad.",
-                "The sound's pitch goes up or down with the speed.",
-                "O som sobe ou desce de tom com a velocidade."
-            );
-            ui.label(RichText::new(hint).size(12.5).color(MUTED));
-        }
     }
 
     fn sound_section(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {

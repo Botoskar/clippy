@@ -81,6 +81,7 @@ src/
     preview.rs     vista previa: lienzo con su proporción y recorte de la imagen
     prefs.rs       editor.json (atajos, últimas opciones y carpeta de exportación, paneles, imán)
     media.rs       exportar: copia sin recodificar o capas ubicadas y fundidas por GPU, velocidad, mezcla de audio
+    stretch.rs     velocidad del sonido sin cambiar el tono (WSOLA), en la vista previa y al exportar
     shortcuts.rs, library.rs, player.rs, devtools.rs
   ui_kit/          estilo y widgets, ventanas nativas, íconos, sonidos
     watch.rs       despierta una ventana cuando algo cambia afuera (sin repintar en reposo)

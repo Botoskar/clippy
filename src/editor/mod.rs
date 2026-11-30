@@ -11,6 +11,7 @@ mod player;
 mod prefs;
 mod preview;
 mod shortcuts;
+mod stretch;
 mod export;
 mod panels;
 mod playback;

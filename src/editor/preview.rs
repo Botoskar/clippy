@@ -25,8 +25,15 @@ pub(super) const RATIOS: [(Option<Ratio>, &str); 7] = [
     (Some((21, 9)), "21:9"),
 ];
 
-/// Alto de la barra de abajo de la vista previa.
+/// Alto de la barra de abajo de la vista previa y aire entre ella y la imagen.
 const BAR_H: f32 = 34.0;
+const BAR_GAP: f32 = 8.0;
+/// Recortando: ancho de las formas del recorte, y lo mínimo que tienen que tener al lado de los botones para ir en el
+/// mismo renglón (si no, van en uno propio, arriba).
+const CROP_SHAPES_W: f32 = 340.0;
+const CROP_SHAPES_MIN: f32 = 140.0;
+/// Espacio entre los botones de la barra del recorte.
+const CROP_GAP: f32 = 8.0;
 /// Agarradera de un borde o una esquina del recorte.
 const CROP_GRIP: f32 = 14.0;
 /// Lo mínimo que puede quedar del recorte (px de pantalla).
@@ -96,8 +103,11 @@ fn biggest(aspect: f32, size: (f32, f32)) -> [f32; 4] {
 impl EditorApp {
     pub(super) fn preview(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
-        let area = Rect::from_min_max(full.min, Pos2::new(full.right(), full.bottom() - BAR_H - 8.0));
-        let bar = Rect::from_min_max(Pos2::new(full.left(), area.bottom() + 8.0), full.max);
+        // Recortando con la vista previa angosta, la barra tiene dos renglones: las formas arriba y los botones abajo.
+        let two_rows = self.crop.is_some() && full.width() - crop_buttons_w(ui) - CROP_GAP < CROP_SHAPES_MIN;
+        let bar_h = if two_rows { 2.0 * BAR_H + BAR_GAP } else { BAR_H };
+        let area = Rect::from_min_max(full.min, Pos2::new(full.right(), full.bottom() - bar_h - BAR_GAP));
+        let bar = Rect::from_min_max(Pos2::new(full.left(), area.bottom() + BAR_GAP), full.max);
         if self.crop.as_ref().is_some_and(|c| self.find(c.id).is_none()) {
             self.crop = None;
         }
@@ -434,11 +444,17 @@ impl EditorApp {
 
     /// Barra de abajo mientras se recorta: la forma del recorte y terminar. Enter aplica y Esc cancela.
     fn crop_bar(&mut self, ui: &mut egui::Ui, bar: Rect, mut c: CropEdit, size: (f32, f32)) {
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
-        ui.spacing_mut().item_spacing.x = 4.0;
+        // Un renglón (las formas a la izquierda, los botones a la derecha) o dos, si `preview` le dio el alto de dos.
+        let (shapes_row, buttons_row) = if bar.height() > BAR_H {
+            (Rect::from_min_size(bar.min, egui::vec2(bar.width(), BAR_H)), Rect::from_min_max(Pos2::new(bar.left(), bar.bottom() - BAR_H), bar.max))
+        } else {
+            (bar, bar)
+        };
+        let shapes_w = if shapes_row == buttons_row { bar.width() - crop_buttons_w(ui) - CROP_GAP } else { bar.width() };
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(shapes_row).layout(Layout::left_to_right(Align::Center)));
         let shapes = crop_shapes(self.canvas_shape());
         let opts: Vec<(usize, &str)> = shapes.iter().enumerate().map(|(k, (label, _))| (k, *label)).collect();
-        ui.allocate_ui(egui::vec2(340.0, 32.0), |ui| {
+        row.allocate_ui(egui::vec2(shapes_w.min(CROP_SHAPES_W), 32.0), |ui| {
             if seg(ui, &mut c.shape, &opts) {
                 if let Some(a) = shapes[c.shape].1 {
                     c.rect = biggest(a, size);
@@ -446,18 +462,21 @@ impl EditorApp {
             }
         });
         let (mut done, mut cancel) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            done |= button(ui, tr!("Listo", "Done", "Pronto"), Kind::Secondary).on_hover_text("Enter").clicked();
-            cancel |= button(ui, tr!("Cancelar", "Cancel", "Cancelar"), Kind::Ghost).on_hover_text("Esc").clicked();
-            if button(ui, tr!("Ver todo", "Show all", "Ver tudo"), Kind::Ghost)
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(buttons_row).layout(Layout::right_to_left(Align::Center)));
+        {
+            let ui = &mut row;
+            ui.spacing_mut().item_spacing.x = CROP_GAP;
+            let [ok, no, all] = crop_buttons();
+            done |= button(ui, ok, Kind::Secondary).on_hover_text("Enter").clicked();
+            cancel |= button(ui, no, Kind::Ghost).on_hover_text("Esc").clicked();
+            if button(ui, all, Kind::Ghost)
                 .on_hover_text(tr!("Volver a la imagen entera", "Back to the whole picture", "Voltar à imagem inteira"))
                 .clicked()
             {
                 c.rect = [0.0, 0.0, 1.0, 1.0];
                 c.shape = 0;
             }
-        });
+        }
         if done {
             let id = c.id;
             if let Some((ti, i)) = self.find(id) {
@@ -477,6 +496,16 @@ impl EditorApp {
 /// El recorte `from` con los bordes `e` (izquierda, arriba, derecha, abajo) corridos (`dx`, `dy`), sin salirse de la
 /// imagen ni quedar más chico que `min`. Con `aspect` (ancho / alto del recorte en fracciones de la imagen) la forma
 /// se mantiene.
+/// Botones de la barra del recorte, de derecha a izquierda: terminar, cancelar y volver a la imagen entera.
+fn crop_buttons() -> [&'static str; 3] {
+    [tr!("Listo", "Done", "Pronto"), tr!("Cancelar", "Cancel", "Cancelar"), tr!("Ver todo", "Show all", "Ver tudo")]
+}
+
+/// Lo que ocupan juntos los botones de la barra del recorte.
+fn crop_buttons_w(ui: &egui::Ui) -> f32 {
+    crop_buttons().iter().map(|b| button_width(ui, None, b)).sum::<f32>() + 2.0 * CROP_GAP
+}
+
 fn drag_crop(from: [f32; 4], e: [bool; 4], (dx, dy): (f32, f32), min: (f32, f32), aspect: Option<f32>) -> [f32; 4] {
     let [l, t, r, b] = from;
     if e == [true; 4] {

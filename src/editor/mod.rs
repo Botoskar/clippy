@@ -45,13 +45,20 @@ use panels::{Drag, Menu};
 use browser::Browser;
 use preview::{CropEdit, Fullscreen};
 
-/// Tamaño mínimo de la ventana: entran los paneles en su tamaño mínimo y la vista previa.
-const MIN_SIZE: [f32; 2] = [960.0, 600.0];
+/// Tamaño mínimo de la ventana: entran los paneles en su tamaño mínimo y la vista previa, y entra en lo que deja
+/// maximizada una pantalla de 1366×768 al 125 % (1093×543).
+const MIN_SIZE: [f32; 2] = [960.0, 540.0];
 /// Los paneles se agrandan o achican arrastrando su borde, sin pasar de estos límites (y de un 45 % del
 /// ancho o un 60 % del alto de la ventana), así la vista previa nunca desaparece.
 const SIDE_MIN: f32 = 220.0;
 const TIMELINE_MIN: f32 = 200.0;
 const PREVIEW_MIN_W: f32 = 320.0;
+/// Lo menos que queda para la vista previa (con su barra de abajo): en una ventana baja, la línea de tiempo cede alto
+/// antes de que la imagen desaparezca.
+const PREVIEW_MIN_H: f32 = 180.0;
+/// Alto de la barra de arriba y aire dentro del panel de la línea de tiempo.
+const TOP_H: f32 = 60.0;
+const TIMELINE_PAD: egui::Vec2 = egui::vec2(14.0, 10.0);
 
 pub fn run(file: Option<PathBuf>) {
     let win = Window::Editor;
@@ -176,15 +183,20 @@ impl eframe::App for EditorApp {
         let mut resized = false;
 
         egui::TopBottomPanel::top("top")
-            .exact_height(60.0)
+            .exact_height(TOP_H)
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(18.0, 12.0)))
             .show(ctx, |ui| self.top_bar(ui));
         forget_panel_size(ctx, "timeline");
+        // Hasta un 60 % del alto, dejando siempre lugar para la vista previa. Lo menos es lo que necesitan sus pistas
+        // para que no se pisen sus nombres y botones (con muchas pistas crece; si la ventana es muy baja, gana la vista
+        // previa).
+        let timeline_max = (screen.height() * 0.6).min(screen.height() - TOP_H - PREVIEW_MIN_H).max(TIMELINE_MIN);
+        let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
         let shown = egui::TopBottomPanel::bottom("timeline")
             .resizable(true)
             .default_height(self.prefs.timeline_h)
-            .height_range(TIMELINE_MIN..=(screen.height() * 0.6).max(TIMELINE_MIN))
-            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(14.0, 10.0)))
+            .height_range(timeline_min..=timeline_max)
+            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y)))
             .show(ctx, |ui| self.timeline_panel(ui))
             .response
             .rect;

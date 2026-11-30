@@ -21,12 +21,27 @@ use super::{EditorApp, HelpTab};
 
 const PAD: f32 = 16.0;
 
+/// Barra de arriba: ancho de la barra de progreso de la exportación y lo mínimo que tiene que quedar para leer el
+/// aviso al lado de sus botones.
+const PROGRESS_W: f32 = 240.0;
+const MESSAGE_MIN_W: f32 = 120.0;
+
 /// Columna de la izquierda, con el nombre y los botones de cada pista.
 const GUTTER: f32 = 108.0;
 
 const RULER_H: f32 = 26.0;
 
 const LANE_GAP: f32 = 6.0;
+/// Lo menos que mide una pista para que su nombre y su botón (ojo o parlante) no toquen los de la de al lado, y lo
+/// menos para que no se encimen (más bajas, en una ventana muy baja con muchas pistas, no se dibujan).
+const LANE_FIT: f32 = ICON_TOGGLE - LANE_GAP;
+const LANE_TIGHT: f32 = 10.0;
+/// Alto de la barra de herramientas de la línea de tiempo y aire hasta las pistas.
+const TOOLBAR_H: f32 = 40.0;
+const TOOLBAR_GAP: f32 = 6.0;
+/// Botón de reproducir de la barra y espacio hasta el tiempo.
+const PLAY: f32 = 36.0;
+const PLAY_GAP: f32 = 12.0;
 /// Alto mínimo de una pista al arrastrar el borde entre las de video y las de audio.
 const LANE_MIN: f32 = 32.0;
 
@@ -386,7 +401,7 @@ impl EditorApp {
                     }
                     ui.add(
                         egui::ProgressBar::new(p)
-                            .desired_width(240.0)
+                            .desired_width(PROGRESS_W.min(ui.available_width()))
                             .desired_height(32.0)
                             .rounding(6.0)
                             .text(RichText::new(trf!("Exportando… {:.0}%", "Exporting… {:.0}%", "Exportando… {:.0}%", p * 100.0)).color(BLACK)),
@@ -404,13 +419,16 @@ impl EditorApp {
                         ui.add_space(8.0);
                         ui.scope(|ui| {
                             ui.multiply_opacity(fade);
-                            if let Some(out) = out {
-                                if icon_button(ui, Glyph::Folder, tr!("Abrir carpeta", "Open folder", "Abrir pasta"), Kind::Secondary, Vec2::ZERO).clicked() {
+                            let (folder, watch) = (tr!("Abrir carpeta", "Open folder", "Abrir pasta"), tr!("Ver video", "Watch video", "Ver vídeo"));
+                            let buttons = button_width(ui, Some(Glyph::Folder), folder) + button_width(ui, None, watch) + 2.0 * ui.spacing().item_spacing.x;
+                            // Los botones del aviso, solo si al lado queda lugar para leerlo (en una ventana muy angosta).
+                            if let Some(out) = out.filter(|_| ui.available_width() - buttons >= MESSAGE_MIN_W) {
+                                if icon_button(ui, Glyph::Folder, folder, Kind::Secondary, Vec2::ZERO).clicked() {
                                     if let Some(d) = out.parent() {
                                         open_folder(d);
                                     }
                                 }
-                                if button(ui, tr!("Ver video", "Watch video", "Ver vídeo"), Kind::Secondary).clicked() {
+                                if button(ui, watch, Kind::Secondary).clicked() {
                                     let _ = std::process::Command::new("explorer").arg(&out).spawn();
                                 }
                             }
@@ -431,9 +449,11 @@ impl EditorApp {
         let chosen = self.selected_groups().len();
         let empty = self.is_empty();
         ui.horizontal(|ui| {
-            ui.set_height(40.0);
-            let third = ui.available_width() / 3.0;
-            ui.allocate_ui_with_layout(egui::vec2(third, 40.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_height(TOOLBAR_H);
+            // Lo de la izquierda y lo de la derecha ocupan su ancho; reproducir y el tiempo van centrados en el panel, o
+            // en el lugar que quede entre los dos si no, así nunca se pisan.
+            let bar = ui.available_rect_before_wrap();
+            let left = ui.allocate_ui_with_layout(egui::vec2(bar.width(), TOOLBAR_H), Layout::left_to_right(Align::Center), |ui| {
                 ui.add_enabled_ui(!empty, |ui| {
                     if icon_button(ui, Glyph::Scissors, tr!("Dividir", "Split", "Dividir"), Kind::Secondary, Vec2::ZERO).on_hover_text(format!("{} ({})", tr!("Cortar en el cursor", "Split at playhead", "Cortar no cursor"), shortcuts::short(&self.prefs.keys, Act::Split))).clicked() {
                         self.split();
@@ -466,21 +486,10 @@ impl EditorApp {
                         self.toggle_marker();
                     }
                 });
-            });
-            ui.allocate_ui_with_layout(egui::vec2(third, 40.0), Layout::left_to_right(Align::Center), |ui| {
-                let time = format!("{}  /  {}", fmt_time(pos), fmt_time(total));
-                let tw = ui.painter().layout_no_wrap(time.clone(), FontId::proportional(15.0), TEXT).size().x;
-                let group = 36.0 + 12.0 + tw;
-                ui.add_space(((third - group) / 2.0).max(0.0));
-                ui.add_enabled_ui(!empty, |ui| {
-                    if play_button(ui, self.playing, 36.0).on_hover_text(format!("{} ({})", tr!("Reproducir / pausar", "Play / pause", "Reproduzir / pausar"), shortcuts::short(&self.prefs.keys, Act::PlayPause))).clicked() {
-                        self.toggle_play();
-                    }
-                });
-                ui.add_space(4.0);
-                ui.label(RichText::new(time).size(15.0).color(TEXT));
-            });
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), |ui| {
+            })
+            .response
+            .rect;
+            let right = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOLBAR_H), Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, tr!("Ajustar", "Fit", "Ajustar"), Kind::Ghost).on_hover_text(Act::ZoomFit.label()).clicked() {
                     self.run_action(Act::ZoomFit);
                 }
@@ -513,9 +522,31 @@ impl EditorApp {
                 if icon_only_button(ui, Glyph::Magnet, if magnet { Kind::Secondary } else { Kind::Ghost }, &tip).clicked() {
                     self.run_action(Act::Magnet);
                 }
+            })
+            .response
+            .rect;
+            let time = format!("{}  /  {}", fmt_time(pos), fmt_time(total));
+            let gap = ui.spacing().item_spacing.x;
+            let tw = ui.painter().layout_no_wrap(time.clone(), FontId::proportional(15.0), TEXT).size().x;
+            let (lo, hi) = (left.right() + gap, right.left() - gap);
+            // Sin lugar para el tiempo (solo en una ventana más angosta que la mínima), queda reproducir solo.
+            let show_time = hi - lo >= PLAY + PLAY_GAP + tw;
+            let group = if show_time { PLAY + PLAY_GAP + tw } else { PLAY };
+            let x = (bar.center().x - group / 2.0).min(hi - group).max(lo);
+            let at = Rect::from_min_size(Pos2::new(x, bar.top()), egui::vec2(group, TOOLBAR_H));
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = PLAY_GAP;
+                ui.add_enabled_ui(!empty, |ui| {
+                    if play_button(ui, self.playing, PLAY).on_hover_text(format!("{} ({})", tr!("Reproducir / pausar", "Play / pause", "Reproduzir / pausar"), shortcuts::short(&self.prefs.keys, Act::PlayPause))).clicked() {
+                        self.toggle_play();
+                    }
+                });
+                if show_time {
+                    ui.label(RichText::new(time).size(15.0).color(TEXT));
+                }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(TOOLBAR_GAP);
 
         // Pistas: ocupan el alto que le dé el usuario al panel.
         let tracks_h = (ui.available_height() - SCROLLBAR_H).max(RULER_H + 2.0 * LANE_GAP);
@@ -525,6 +556,11 @@ impl EditorApp {
             self.track_headers(ui, g);
             self.tracks(ui, tracks_h);
         });
+    }
+
+    /// Alto que necesita el contenido del panel de la línea de tiempo para que ninguna pista quede más baja que `LANE_FIT`.
+    pub(super) fn tracks_min_h(&self) -> f32 {
+        TOOLBAR_H + TOOLBAR_GAP + RULER_H + self.tracks.len() as f32 * (LANE_FIT + LANE_GAP) + SCROLLBAR_H
     }
 
     /// Franja vertical de cada pista, de arriba hacia abajo, si todo (regla incluida) empieza en `top` y mide `h`.
@@ -667,6 +703,9 @@ impl EditorApp {
         for (ti, yr) in self.rows(g.top(), g.height()) {
             let t = &self.tracks[ti];
             let row = Rect::from_x_y_ranges(g.x_range(), yr);
+            // Solo en una ventana tan baja que la línea de tiempo no llega a su mínimo: sin lugar para el nombre y el botón,
+            // no se dibujan (encimados con los de la pista de al lado no se podrían leer ni tocar).
+            let fits = row.height() >= LANE_TIGHT;
             let removable = t.kind == TrackKind::Audio || !one_video;
             ui.interact(row, ui.id().with(("track", t.id)), Sense::click()).context_menu(|ui| {
                 let b = ui
@@ -694,7 +733,10 @@ impl EditorApp {
                     },
                 ),
             };
-            let at = Rect::from_center_size(Pos2::new(x, row.center().y), Vec2::splat(24.0));
+            if !fits {
+                continue;
+            }
+            let at = Rect::from_center_size(Pos2::new(x, row.center().y), Vec2::splat(ICON_TOGGLE));
             if ui.put(at, |ui: &mut egui::Ui| icon_toggle(ui, glyph, on, tip)).clicked() {
                 act = Some((ti, false));
             }

@@ -30,6 +30,17 @@ pub(super) fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
 impl SettingsApp {
     /// Barra lateral: logo, estado de la grabación, secciones y acceso al editor.
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
+        // El pie (actualizar, abrir el editor, la carpeta, salir) queda siempre abajo y entero; lo de arriba se desplaza
+        // si la ventana es baja, así nunca quedan uno encima del otro.
+        egui::TopBottomPanel::bottom("nav_foot")
+            .frame(egui::Frame::none().inner_margin(Margin { top: 14.0, ..Default::default() }))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| self.nav_footer(ui));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.nav_top(ui));
+    }
+
+    /// Lo de arriba de la barra lateral: logo, estado de la grabación y secciones.
+    fn nav_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             app_mark(ui, 28.0);
             ui.label(RichText::new("Clippy").family(bold()).size(20.0).color(TEXT));
@@ -85,31 +96,33 @@ impl SettingsApp {
                 self.end_capture();
             }
         }
+    }
 
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if wide_button(ui, tr!("Salir de Clippy", "Quit Clippy", "Sair do Clippy"), Kind::Danger, 36.0)
-                .on_hover_text(tr!("Deja de grabar y cierra todo", "Stops recording and closes everything", "Para de gravar e fecha tudo"))
-                .clicked()
-            {
-                self.confirm_quit = true;
+    /// Pie de la barra lateral, de arriba hacia abajo: actualizar (si hay versión nueva), abrir el editor, la carpeta
+    /// de clips y salir.
+    fn nav_footer(&mut self, ui: &mut egui::Ui) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let w = ui.available_width();
+            self.update_button(ui);
+            // Un solo botón principal: con la grabadora cerrada, lo principal es abrirla.
+            let editor = if self.main_running { Kind::Primary } else { Kind::Secondary };
+            if icon_button(ui, Glyph::Film, tr!("Abrir editor", "Open editor", "Abrir editor"), editor, egui::vec2(w, 42.0)).clicked() {
+                Mode::Editor(None).launch();
             }
-            ui.add_space(14.0);
-            divider(ui);
-            ui.add_space(14.0);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let w = ui.available_width();
-                if icon_button(ui, Glyph::Folder, tr!("Carpeta de clips", "Clips folder", "Pasta de clipes"), Kind::Secondary, egui::vec2(w, 36.0)).clicked() {
-                    open_folder(&self.cfg.output_dir);
-                }
-                // Un solo botón principal: con la grabadora cerrada, lo principal es abrirla.
-                let editor = if self.main_running { Kind::Primary } else { Kind::Secondary };
-                if icon_button(ui, Glyph::Film, tr!("Abrir editor", "Open editor", "Abrir editor"), editor, egui::vec2(w, 42.0)).clicked() {
-                    Mode::Editor(None).launch();
-                }
-                self.update_button(ui);
-            });
+            if icon_button(ui, Glyph::Folder, tr!("Carpeta de clips", "Clips folder", "Pasta de clipes"), Kind::Secondary, egui::vec2(w, 36.0)).clicked() {
+                open_folder(&self.cfg.output_dir);
+            }
         });
+        ui.add_space(14.0);
+        divider(ui);
+        ui.add_space(14.0);
+        if wide_button(ui, tr!("Salir de Clippy", "Quit Clippy", "Sair do Clippy"), Kind::Danger, 36.0)
+            .on_hover_text(tr!("Deja de grabar y cierra todo", "Stops recording and closes everything", "Para de gravar e fecha tudo"))
+            .clicked()
+        {
+            self.confirm_quit = true;
+        }
     }
 
     pub(super) fn home_page(&mut self, ui: &mut egui::Ui) {
@@ -128,11 +141,6 @@ impl SettingsApp {
     fn update_button(&mut self, ui: &mut egui::Ui) {
         let Some((v, _)) = self.update.clone() else { return };
         let busy = self.update_busy();
-        // El pie se arma de abajo hacia arriba: lo primero que se agrega queda abajo del botón.
-        if let Some(Err(e)) = self.update_status.lock().unwrap().clone() {
-            let msg = trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}");
-            ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(DANGER)).wrap());
-        }
         let label = if busy {
             trf!("Bajando la {v}…", "Downloading {v}…", "Baixando a {v}…")
         } else {
@@ -144,6 +152,10 @@ impl SettingsApp {
         let r = ui.add_enabled_ui(!busy, |ui| icon_button(ui, Glyph::Download, &label, Kind::Secondary, size)).inner;
         if r.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
             self.ask_update(&v);
+        }
+        if let Some(Err(e)) = self.update_status.lock().unwrap().clone() {
+            let msg = trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}");
+            ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(DANGER)).wrap());
         }
     }
 
@@ -190,8 +202,13 @@ impl SettingsApp {
     /// Tarjeta destacada para abrir el editor.
     fn editor_hero(&mut self, ui: &mut egui::Ui) {
         hero_card(ui, |ui| {
+                let open = tr!("Abrir editor", "Open editor", "Abrir editor");
+                let button_w = button_width(ui, Some(Glyph::Film), open).max(150.0);
                 ui.horizontal(|ui| {
+                    // El botón tiene su lugar a la derecha; el texto usa el que queda y sigue en otra línea si no entra.
+                    let text_w = ui.available_width() - button_w - ui.spacing().item_spacing.x;
                     ui.vertical(|ui| {
+                        ui.set_width(text_w);
                         ui.label(RichText::new(tr!("Editor de clips", "Clip editor", "Editor de clipes")).family(bold()).size(17.0).color(TEXT));
                         let sub = tr!(
                             "Recortá, uní y exportá tus jugadas en un solo video.",
@@ -212,7 +229,7 @@ impl SettingsApp {
                         ui.label(RichText::new(info).size(12.5).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, Glyph::Film, tr!("Abrir editor", "Open editor", "Abrir editor"), Kind::Secondary, egui::vec2(150.0, 40.0)).clicked() {
+                        if icon_button(ui, Glyph::Film, open, Kind::Secondary, egui::vec2(button_w, 40.0)).clicked() {
                             Mode::Editor(None).launch();
                         }
                     });
@@ -223,8 +240,8 @@ impl SettingsApp {
     pub(super) fn about_section(&mut self, ui: &mut egui::Ui) {
         section(ui, tr!("Acerca de", "About", "Sobre"), |ui| {
             row(ui, tr!("Versión", "Version", "Versão"), LABEL_W, |ui| {
-                ui.label(RichText::new(format!("Clippy {}", env!("CARGO_PKG_VERSION"))).color(TEXT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match self.update.clone() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match self.update.clone() {
                     Some((v, _)) => {
                         let busy = self.update_busy();
                         let label = if busy {
@@ -237,17 +254,20 @@ impl SettingsApp {
                         }
                     }
                     None => {
-                        let label = if self.checking {
-                            tr!("Buscando…", "Checking…", "Verificando…")
-                        } else {
-                            tr!("Buscar actualizaciones", "Check for updates", "Buscar atualizações")
-                        };
-                        // Ancho fijo: al pasar a "Buscando…" no se achica ni se corre.
-                        let size = egui::vec2(190.0, 0.0);
+                        let check = tr!("Buscar actualizaciones", "Check for updates", "Buscar atualizações");
+                        let busy = tr!("Buscando…", "Checking…", "Verificando…");
+                        let label = if self.checking { busy } else { check };
+                        // Del ancho del más largo de los dos textos: al pasar a "Buscando…" no se achica ni se corre.
+                        let size = egui::vec2(button_width(ui, None, check).max(button_width(ui, None, busy)), 0.0);
                         if ui.add_enabled_ui(!self.checking, |ui| button_sized(ui, label, Kind::Secondary, size)).inner.clicked() {
                             self.start_check();
                         }
                     }
+                    }
+                    // La versión, en lo que deja el botón.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(format!("Clippy {}", env!("CARGO_PKG_VERSION"))).color(TEXT)).truncate());
+                    });
                 });
             });
             self.finish_check(ui.ctx());
@@ -277,7 +297,7 @@ impl SettingsApp {
                 Device::Gpu(None) => tr!("Placa de video", "Graphics card", "Placa de vídeo").into(),
                 Device::Cpu => tr!("Procesador", "Processor", "Processador").into(),
             };
-            ui.label(RichText::new(label).color(TEXT));
+            ui.add(egui::Label::new(RichText::new(label).color(TEXT)).truncate());
         });
         if *d == Device::Cpu {
             let (p, fps) = (CPU_MAX_SHORT, CPU_MAX_FPS);
@@ -423,7 +443,7 @@ impl SettingsApp {
             row(ui, tr!("Memoria", "Memory", "Memória"), LABEL_W, |ui| {
                 let ram = fmt_bytes(self.cfg.typical_ram_mb() as f64 * 1e6);
                 let txt = trf!("Unos {ram} de RAM mientras graba", "About {ram} of RAM while recording", "Cerca de {ram} de RAM enquanto grava");
-                ui.label(RichText::new(txt).family(bold()).color(TEXT));
+                ui.add(egui::Label::new(RichText::new(txt).family(bold()).color(TEXT)).wrap());
             });
             hint(
                 ui,

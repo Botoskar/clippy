@@ -237,7 +237,7 @@ impl EditorApp {
                     }
                     row(ui, tr!("Resolución", "Resolution", "Resolução"), 170.0, |ui| {
                         let opts: Vec<(u32, &str)> = res_opts.iter().map(|(v, l)| (*v, l.as_str())).collect();
-                        seg(ui, &mut d.height, &opts);
+                        choice(ui, &mut d.height, &opts);
                     });
                     let orig_fps = format!("Original · {src_fps}");
                     let mut fps_opts: Vec<(u32, String)> = vec![(0, orig_fps)];
@@ -248,7 +248,7 @@ impl EditorApp {
                     }
                     row(ui, tr!("Cuadros por segundo", "Frames per second", "Quadros por segundo"), 170.0, |ui| {
                         let opts: Vec<(u32, &str)> = fps_opts.iter().map(|(v, l)| (*v, l.as_str())).collect();
-                        seg(ui, &mut d.fps, &opts);
+                        choice(ui, &mut d.fps, &opts);
                     });
                     row(ui, tr!("Calidad", "Quality", "Qualidade"), 170.0, |ui| {
                         dropdown(
@@ -452,5 +452,19 @@ impl From<String> for Quality {
 impl From<Quality> for &'static str {
     fn from(q: Quality) -> Self {
         q.id()
+    }
+}
+
+/// Resolución y cuadros por segundo: con una sola opción (un clip chico o lento) no hay nada que elegir, así que va como
+/// texto y no como un selector con su única opción resaltada.
+fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) {
+    match opts {
+        [(only, label)] => {
+            *v = *only;
+            ui.label(RichText::new(*label).color(TEXT));
+        }
+        _ => {
+            seg(ui, v, opts);
+        }
     }
 }

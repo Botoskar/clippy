@@ -401,10 +401,13 @@ pub fn glyph(g: Glyph, center: Pos2, size: f32, col: Color32) -> Vec<Shape> {
     v
 }
 
+/// Lado de `icon_toggle`.
+pub const ICON_TOGGLE: f32 = 24.0;
+
 /// Botón chico de solo ícono para algo que se prende y se apaga (ver una pista, su sonido).
 /// Apagado, el ícono se ve tachado y más tenue. `tip` dice qué hace.
 pub fn icon_toggle(ui: &mut egui::Ui, glyph: Glyph, on: bool, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(ICON_TOGGLE), Sense::click());
     if ui.is_rect_visible(rect) {
         let fg = if !on { MUTED } else if resp.hovered() { TEXT } else { ICON };
         let mut shapes = Vec::new();
@@ -426,10 +429,13 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: Glyph, text: &str, kind: Kind, size
     button_impl(ui, Some(glyph), text, kind, size)
 }
 
+/// Lado de un botón de solo ícono.
+pub const ICON_BUTTON: f32 = 32.0;
+
 /// Botón cuadrado de solo ícono, para acciones que se reconocen sin texto (deshacer, zoom).
 /// `tip` dice qué hace (y su atajo): se ve al pasar el mouse, también con el botón apagado.
 pub fn icon_only_button(ui: &mut egui::Ui, glyph: Glyph, kind: Kind, tip: &str) -> egui::Response {
-    button_impl(ui, Some(glyph), "", kind, Vec2::splat(32.0)).on_hover_text(tip).on_disabled_hover_text(tip)
+    button_impl(ui, Some(glyph), "", kind, Vec2::splat(ICON_BUTTON)).on_hover_text(tip).on_disabled_hover_text(tip)
 }
 
 /// Botón con el texto siempre centrado. `size.x == 0` ajusta el ancho al texto.
@@ -447,15 +453,28 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
     ui.painter().layout_no_wrap(text.to_owned(), button_font(), Color32::PLACEHOLDER).size().x
 }
 
-fn button_impl(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, size: Vec2) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), button_font(), Color32::PLACEHOLDER);
-    let icon_w = match glyph {
+/// Lo que ocupa el ícono de un botón, con el espacio hasta el texto si lo hay.
+fn glyph_room(glyph: Option<Glyph>, text: &str) -> f32 {
+    match glyph {
         Some(_) if text.is_empty() => GLYPH_W,
         Some(_) => GLYPH_W + GLYPH_GAP,
         None => 0.0,
-    };
-    let w = if size.x > 0.0 { size.x } else { galley.size().x + icon_w + 28.0 };
+    }
+}
+
+/// Ancho de un botón que se ajusta a su texto (`size.x == 0`): para reservarle lugar antes de dibujar lo que va al lado.
+pub fn button_width(ui: &egui::Ui, glyph: Option<Glyph>, text: &str) -> f32 {
+    text_width(ui, text) + glyph_room(glyph, text) + BUTTON_PAD
+}
+
+/// Aire a los costados del texto de un botón que se ajusta a él (sumando los dos lados).
+const BUTTON_PAD: f32 = 28.0;
+
+fn button_impl(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, size: Vec2) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), button_font(), Color32::PLACEHOLDER);
+    let icon_w = glyph_room(glyph, text);
+    let w = if size.x > 0.0 { size.x } else { galley.size().x + icon_w + BUTTON_PAD };
     let h = if size.y > 0.0 { size.y } else { 32.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
@@ -691,13 +710,13 @@ pub fn divider(ui: &mut egui::Ui) {
     ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, LINE));
 }
 
-/// Fila "etiqueta | control" con la etiqueta en una columna fija.
+/// Fila "etiqueta | control" con la etiqueta en una columna fija (si no entra, se corta con "…").
 pub fn row(ui: &mut egui::Ui, label: &str, label_w: f32, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(34.0);
         ui.allocate_ui_with_layout(egui::vec2(label_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(label_w);
-            ui.label(RichText::new(label).color(TEXT));
+            ui.add(egui::Label::new(RichText::new(label).color(TEXT)).truncate());
         });
         add(ui);
     });
@@ -802,6 +821,9 @@ pub fn centered(ui: &mut egui::Ui, max_w: f32, add: impl FnOnce(&mut egui::Ui)) 
     });
 }
 
+/// Aire mínimo entre un diálogo y los bordes de la ventana, cuando esta es más angosta que el diálogo.
+const MODAL_MARGIN: f32 = 24.0;
+
 /// Diálogo modal: encabezado (título, descripción y X), cuerpo y pie con botones.
 /// Dentro de `add` usar `modal_body` y `modal_footer`. Devuelve true si se tocó la X o Esc.
 pub fn modal(ctx: &egui::Context, id: &str, title: &str, subtitle: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -831,12 +853,15 @@ pub fn modal(ctx: &egui::Context, id: &str, title: &str, subtitle: &str, width: 
                 .rounding(14.0)
                 .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(160) })
                 .show(ui, |ui| {
-                    ui.set_width(width);
+                    // En una ventana angosta, el diálogo se achica para dejar aire a los costados.
+                    ui.set_width(width.min(screen.width() - 2.0 * MODAL_MARGIN));
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                    // Encabezado
+                    // Encabezado: el título y la descripción en lo que deja la X.
                     egui::Frame::none().inner_margin(Margin { left: 26.0, right: 18.0, top: 20.0, bottom: 18.0 }).show(ui, |ui| {
                         ui.horizontal_top(|ui| {
+                            let text_w = ui.available_width() - CLOSE_SIZE - ui.spacing().item_spacing.x;
                             ui.vertical(|ui| {
+                                ui.set_width(text_w);
                                 ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.label(RichText::new(title).family(bold()).size(19.0).color(TEXT));
                                 if !subtitle.is_empty() {
@@ -929,8 +954,11 @@ fn full_line(ui: &mut egui::Ui) {
     ui.painter().hline(r.x_range(), line.center().y, Stroke::new(1.0_f32, LINE));
 }
 
+/// Lado de la X de un diálogo.
+const CLOSE_SIZE: f32 = 32.0;
+
 fn close_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CLOSE_SIZE), Sense::click());
     let mut shapes = Vec::new();
     if resp.hovered() {
         shapes.push(Shape::rect_filled(rect, 6.0, CONTROL_HOVER));
@@ -973,8 +1001,9 @@ pub fn nav_item(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
 pub fn keycap(ui: &mut egui::Ui, text: &str, waiting: bool) -> egui::Response {
     const H: f32 = 76.0;
     const LIP: f32 = 5.0;
-    // El nombre puede ser largo ("Ctrl + Shift + F12"): achicar la letra para que entre.
-    let max_w = 280.0;
+    // El nombre puede ser largo ("Ctrl + Shift + F12"): achicar la letra para que entre. En una ventana angosta la
+    // tecla no pasa de la mitad del lugar, así queda espacio para el texto de al lado.
+    let max_w = 280.0_f32.min(ui.available_width() / 2.0).max(96.0);
     let mut size = 26.0;
     let mut galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(size, bold()), TEXT);
     while galley.size().x > max_w - 36.0 && size > 13.0 {

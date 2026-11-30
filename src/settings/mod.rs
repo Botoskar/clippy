@@ -23,6 +23,11 @@ mod news;
 mod pages;
 
 const LABEL_W: f32 = 168.0;
+/// Tamaño mínimo de la ventana: entra en lo que deja maximizada una pantalla de 1366×768 al 125 % (1093×543).
+const MIN_SIZE: [f32; 2] = [760.0, 520.0];
+/// Aire alrededor del contenido de cada página. El de arriba y abajo va dentro de lo que se desplaza, así el
+/// contenido llega hasta el borde de la ventana en vez de cortarse antes.
+const PAGE_MARGIN: egui::Vec2 = egui::vec2(36.0, 28.0);
 /// Ayuda mientras se espera una tecla nueva (Inicio y Atajos).
 fn capture_hint() -> &'static str {
     tr!(
@@ -38,7 +43,7 @@ pub fn run() {
     let title = win.title();
     let _ = eframe::run_native(
         &title,
-        window_options(&title, [760.0, 560.0]),
+        window_options(&title, MIN_SIZE),
         Box::new(|cc| {
             setup_style(&cc.egui_ctx);
             Ok(Box::new(SettingsApp::new(cc.egui_ctx.clone())))
@@ -332,9 +337,10 @@ impl eframe::App for SettingsApp {
             .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(16.0, 18.0)))
             .show(ctx, |ui| self.nav(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(36.0, 28.0)))
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(PAGE_MARGIN.x, 0.0)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(PAGE_MARGIN.y);
                     centered(ui, 860.0, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                         match self.page {
@@ -366,6 +372,7 @@ impl eframe::App for SettingsApp {
                             }
                         }
                     });
+                    ui.add_space(PAGE_MARGIN.y);
                 });
             });
 

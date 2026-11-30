@@ -279,43 +279,22 @@ impl EditorApp {
         let dragged = Dragged::get(ui.ctx());
         ui.horizontal(|ui| {
             ui.set_height(32.0);
-            match self.browser.dir.clone() {
-                Some(dir) => {
-                    let back = icon_only_button(ui, Glyph::Back, Kind::Ghost, tr!("Volver a la biblioteca", "Back to the library", "Voltar à biblioteca"));
-                    if back.clicked() {
-                        todo.push(Do::Open(None));
-                    }
-                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let name = ui.add(egui::Label::new(RichText::new(name).family(bold()).size(17.0).color(TEXT)).truncate());
-                    // «Volver» y el nombre reciben lo que se arrastra: vuelve a la carpeta de clips. Si se queda un
-                    // momento, se abre la biblioteca para soltarlo en otra carpeta.
-                    let zone = back.rect.union(name.rect).expand(4.0);
-                    let r = ui.interact(zone, ui.id().with("lib_back_drop"), Sense::hover());
-                    if dragged.is_some() && r.contains_pointer() {
-                        ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, WHITE));
-                        self.browser.target = Some(Target::Dir(None));
-                        let now = ui.input(|i| i.time);
-                        let left = T_DWELL as f64 - (now - *self.browser.dwell.get_or_insert(now));
-                        if let Some(d) = r.dnd_release_payload::<Dragged>() {
-                            todo.push(Do::Move(d.paths.clone(), self.cfg.output_dir.clone()));
-                        } else if left <= 0.0 {
-                            todo.push(Do::Open(None));
-                        } else {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
-                        }
-                    } else {
-                        self.browser.dwell = None;
-                    }
-                }
-                None => {
-                    self.browser.dwell = None;
-                    ui.label(RichText::new(tr!("Biblioteca", "Library", "Biblioteca")).family(bold()).size(17.0).color(TEXT));
-                }
-            }
+            // Lo de la derecha va primero, así el título (o el nombre de la carpeta) usa lo que queda y se corta con "…"
+            // en vez de quedar debajo de los botones. Si el panel es angosto, «Importar» queda solo con el +.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let key = shortcuts::short(&self.prefs.keys, Act::Import);
                 let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
-                if icon_button(ui, Glyph::Plus, tr!("Importar", "Import", "Importar"), Kind::Secondary, Vec2::ZERO).on_hover_text(tip).clicked() {
+                let import = tr!("Importar", "Import", "Importar");
+                let title = tr!("Biblioteca", "Library", "Biblioteca");
+                let title_w = ui.painter().layout_no_wrap(title.to_owned(), FontId::new(17.0, bold()), TEXT).size().x;
+                let gaps = 2.0 * ui.spacing().item_spacing.x;
+                let compact = ui.available_width() < button_width(ui, Some(Glyph::Plus), import) + ICON_BUTTON + gaps + title_w;
+                let r = if compact {
+                    icon_only_button(ui, Glyph::Plus, Kind::Secondary, &format!("{import}: {tip}"))
+                } else {
+                    icon_button(ui, Glyph::Plus, import, Kind::Secondary, Vec2::ZERO).on_hover_text(tip)
+                };
+                if r.clicked() {
                     self.import_dialog();
                 }
                 if self.browser.dir.is_none() {
@@ -332,6 +311,39 @@ impl EditorApp {
                         }
                     }
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| match self.browser.dir.clone() {
+                    Some(dir) => {
+                        let back = icon_only_button(ui, Glyph::Back, Kind::Ghost, tr!("Volver a la biblioteca", "Back to the library", "Voltar à biblioteca"));
+                        if back.clicked() {
+                            todo.push(Do::Open(None));
+                        }
+                        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let name = ui.add(egui::Label::new(RichText::new(name).family(bold()).size(17.0).color(TEXT)).truncate());
+                        // «Volver» y el nombre reciben lo que se arrastra: vuelve a la carpeta de clips. Si se queda un
+                        // momento, se abre la biblioteca para soltarlo en otra carpeta.
+                        let zone = back.rect.union(name.rect).expand(4.0);
+                        let r = ui.interact(zone, ui.id().with("lib_back_drop"), Sense::hover());
+                        if dragged.is_some() && r.contains_pointer() {
+                            ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, WHITE));
+                            self.browser.target = Some(Target::Dir(None));
+                            let now = ui.input(|i| i.time);
+                            let left = T_DWELL as f64 - (now - *self.browser.dwell.get_or_insert(now));
+                            if let Some(d) = r.dnd_release_payload::<Dragged>() {
+                                todo.push(Do::Move(d.paths.clone(), self.cfg.output_dir.clone()));
+                            } else if left <= 0.0 {
+                                todo.push(Do::Open(None));
+                            } else {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+                            }
+                        } else {
+                            self.browser.dwell = None;
+                        }
+                    }
+                    None => {
+                        self.browser.dwell = None;
+                        ui.add(egui::Label::new(RichText::new(title).family(bold()).size(17.0).color(TEXT)).truncate());
+                    }
+                });
             });
         });
         ui.add_space(10.0);

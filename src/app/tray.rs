@@ -17,7 +17,7 @@ use super::autostart;
 use super::hotkeys::Hotkeys;
 use super::keys::hotkey_name;
 use super::status::{self, Status};
-use super::mode::{Mode, Window, TRAY_CLASS, TRAY_MUTEX, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE};
+use super::mode::{tray_class, tray_mutex, Mode, Window, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE};
 use super::update;
 use crate::config::{self, Config, GlobalAction};
 use crate::i18n::{tr, trf};
@@ -60,7 +60,7 @@ pub fn run(background: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Una sola instancia: si ya está corriendo, abrir sus ajustes.
-        let _mutex = CreateMutexW(None, true, TRAY_MUTEX);
+        let _mutex = CreateMutexW(None, true, &tray_mutex());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             open_settings();
             return;
@@ -75,11 +75,12 @@ pub fn run(background: bool) {
         }
 
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: TRAY_CLASS, ..Default::default() };
+        let class = tray_class();
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            TRAY_CLASS,
+            &class,
             w!("ClippyHost"),
             WS_OVERLAPPED,
             0,

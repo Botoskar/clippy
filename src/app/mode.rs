@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP, WM_CLOSE};
@@ -95,8 +95,8 @@ pub enum Window {
 
 impl Window {
     /// Título en el idioma actual.
-    pub fn title(self) -> &'static str {
-        self.title_in(i18n::lang())
+    pub fn title(self) -> String {
+        tagged(self.title_in(i18n::lang()), " ")
     }
 
     fn title_in(self, lang: Lang) -> &'static str {
@@ -110,20 +110,21 @@ impl Window {
 
     /// La ventana abierta en otro proceso, aunque se haya abierto con otro idioma.
     pub fn find(self) -> Option<HWND> {
-        Lang::ALL.into_iter().find_map(|l| find_own_window(self.title_in(l)))
+        Lang::ALL.into_iter().find_map(|l| find_own_window(&tagged(self.title_in(l), " ")))
     }
 
     /// Candado de instancia única.
-    pub fn mutex(self) -> PCWSTR {
-        match self {
-            Window::Settings => w!("Local\\Clippy.Settings"),
-            Window::Editor => w!("Local\\Clippy.Editor"),
-        }
+    pub fn mutex(self) -> HSTRING {
+        let name = match self {
+            Window::Settings => "Local\\Clippy.Settings",
+            Window::Editor => "Local\\Clippy.Editor",
+        };
+        tagged(name, ".").into()
     }
 
     /// ¿Está abierta (o terminando de cerrarse)?
     pub fn running(self) -> bool {
-        mutex_exists(self.mutex())
+        mutex_exists(&self.mutex())
     }
 
     /// Pide cerrarla (como si el usuario tocara la X).
@@ -136,12 +137,45 @@ impl Window {
     }
 }
 
+// --- Instancia de prueba -------------------------------------------------------------
+
+/// `base` con el nombre de esta instancia de prueba, si hay (ver `instance`).
+fn tagged(base: &str, sep: &str) -> String {
+    match instance() {
+        "" => base.to_owned(),
+        name => format!("{base}{sep}{name}"),
+    }
+}
+
+/// Prueba (CLIPPY_INSTANCE=<nombre>): los candados, la clase de la bandeja y los títulos de ventana llevan ese
+/// sufijo, así los `--editor` y `--settings` de cada worktree no chocan entre sí ni con el Clippy del usuario.
+/// Los procesos que abre (`Mode::launch`) heredan la variable y se encuentran entre ellos.
+#[cfg(feature = "devtools")]
+fn instance() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = std::env::var("CLIPPY_INSTANCE").unwrap_or_default();
+        name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
+    })
+}
+
+#[cfg(not(feature = "devtools"))]
+fn instance() -> &'static str {
+    ""
+}
+
 // --- Proceso de la bandeja (grabadora) ------------------------------------------------
 
 /// Candado de instancia única de la grabadora.
-pub const TRAY_MUTEX: PCWSTR = w!("Local\\Clippy.Main");
+pub fn tray_mutex() -> HSTRING {
+    tagged("Local\\Clippy.Main", ".").into()
+}
+
 /// Clase de la ventana oculta de la grabadora (recibe los mensajes de los otros procesos).
-pub const TRAY_CLASS: PCWSTR = w!("ClippyHostWindow");
+pub fn tray_class() -> HSTRING {
+    tagged("ClippyHostWindow", ".").into()
+}
+
 // Mensajes que recibe la ventana de la bandeja (todos acá para que no se pisen los números).
 /// Clic en el ícono de la bandeja (lo manda Windows).
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -156,11 +190,11 @@ pub const WM_UPDATE: u32 = WM_APP + 6;
 
 /// ¿Está abierta la grabadora? (aunque su ventana todavía no exista).
 pub fn tray_running() -> bool {
-    mutex_exists(TRAY_MUTEX)
+    mutex_exists(&tray_mutex())
 }
 
 /// ¿Algún proceso tiene tomado ese candado de instancia única?
-fn mutex_exists(name: PCWSTR) -> bool {
+fn mutex_exists(name: &HSTRING) -> bool {
     unsafe {
         match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) {
             Ok(h) => {
@@ -173,7 +207,7 @@ fn mutex_exists(name: PCWSTR) -> bool {
 }
 
 pub fn find_tray() -> Option<HWND> {
-    unsafe { FindWindowW(TRAY_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
+    unsafe { FindWindowW(&tray_class(), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
 }
 
 /// Proceso de la grabadora, si está abierta (para enterarse cuando se cierra).

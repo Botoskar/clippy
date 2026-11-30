@@ -113,12 +113,26 @@ Compilá siempre en el `target/` de tu worktree con estos perfiles (el primer bu
 `--target-dir` o `build-dir` compartido entre worktrees mezcla los exe: uno termina probando el código de otro.
 
 No hay tests automáticos. Varios agentes prueban a la vez, cada uno en su worktree, así que cada prueba
-corre aislada y sin ventanas:
+corre aislada:
 
 - **Grabación**: `--test` con `APPDATA` apuntando a una carpeta propia. Así el `clippy.log` y el
   `config.json` (los de fábrica) son solo de esa corrida.
-- **Editor**: `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session` (ver `editor/devtools.rs`).
-- **De a uno por vez**, porque tocan cosas de toda la PC: `--settings` y `--editor` (candado de instancia
-  única y título de ventana: chocan con otro agente o con el Clippy del usuario), `CLIPPY_TEST_MODE` (cambia
-  la resolución del monitor), `--test-hotkeys` (aprieta teclas y mueve el foco) y medir FPS o CPU. Abrí
-  ventanas solo si el cambio toca la interfaz, al final.
+- **Editor**: primero sin ventana: `--test-ui` (maneja la línea de tiempo con mouse y teclado de egui),
+  `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session` (ver `editor/devtools.rs`).
+- **Ventanas** (`--editor`, `--settings`), solo para capturas y siempre antes del merge si el cambio toca la
+  interfaz: con `CLIPPY_INSTANCE` y `APPDATA` propios. La instancia suma un sufijo a los candados, a la clase
+  de la bandeja y al título (`Editor de Clippy <instancia>`, `Clippy <instancia>`), así no chocan con otro
+  agente ni con el Clippy del usuario. Capturá con `PrintWindow` buscando ese título y cerrá solo tus
+  procesos (por pid o por la ruta de tu exe), nunca `taskkill /IM clippy.exe`.
+
+  ```bash
+  CLIPPY_INSTANCE=<worktree> APPDATA=<carpeta>/datos target/fast/clippy.exe --editor
+  ```
+
+- **Lo que toca toda la PC** va con el candado que comparten todas las sesiones: `CLIPPY_TEST_MODE` (cambia la
+  resolución del monitor), `--test-hotkeys` (aprieta teclas y mueve el foco) y medir FPS o CPU. El script
+  espera si otra sesión lo tiene; no improvises otras esperas.
+
+  ```bash
+  powershell -NoProfile -File .claude/exclusivo.ps1 target/fast/clippy.exe --test-hotkeys
+  ```

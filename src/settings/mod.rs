@@ -34,10 +34,11 @@ fn capture_hint() -> &'static str {
 
 pub fn run() {
     let win = Window::Settings;
-    let Some(_mutex) = single_instance(win.mutex(), || win.find()) else { return };
+    let Some(_mutex) = single_instance(&win.mutex(), || win.find()) else { return };
+    let title = win.title();
     let _ = eframe::run_native(
-        win.title(),
-        window_options(win.title(), [760.0, 560.0]),
+        &title,
+        window_options(&title, [760.0, 560.0]),
         Box::new(|cc| {
             setup_style(&cc.egui_ctx);
             Ok(Box::new(SettingsApp::new(cc.egui_ctx.clone())))
@@ -305,7 +306,7 @@ impl Drop for SettingsApp {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        maximize_once(ctx, &mut self.maximized, Window::Settings.title());
+        maximize_once(ctx, &mut self.maximized, &Window::Settings.title());
         // El idioma se aplica al toque al elegirlo (y si cambia desde afuera, al recargar config.json).
         i18n::set(self.cfg.language);
         self.poll_outside();

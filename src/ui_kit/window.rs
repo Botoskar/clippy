@@ -4,7 +4,7 @@ use eframe::egui;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 
 /// Si la ventana ya está abierta (en otro proceso de Clippy, `find` la busca), la trae al frente y devuelve None.
-pub fn single_instance(mutex: windows::core::PCWSTR, find: impl FnOnce() -> Option<HWND>) -> Option<windows::Win32::Foundation::HANDLE> {
+pub fn single_instance(mutex: &windows::core::HSTRING, find: impl FnOnce() -> Option<HWND>) -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};

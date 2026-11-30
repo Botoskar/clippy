@@ -13,6 +13,8 @@
 //!   FPS (más pasadas, más carga y menos FPS; 8 si no se dice: en una RTX 2060 a 1440x1080, unos 130 FPS). Para que
 //!   cuente como juego, corré una copia del exe con otro nombre ("clippy" no es juego).
 //! - `--test-hotkeys`: los atajos globales, con y sin un juego que toma el teclado; ver `app::devtools`.
+//! - `--editor`, `--settings` o la bandeja con `CLIPPY_INSTANCE=<nombre>`: no chocan con los de otra instancia; ver
+//!   `app::mode`.
 //! - `--test` o `--editor` con `CLIPPY_TEST_CRASH`: el proceso se cierra por un error; ver `crash_at`.
 
 use std::sync::Arc;

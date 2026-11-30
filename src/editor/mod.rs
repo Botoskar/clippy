@@ -55,10 +55,11 @@ const PREVIEW_MIN_W: f32 = 320.0;
 
 pub fn run(file: Option<PathBuf>) {
     let win = Window::Editor;
-    let Some(_mutex) = single_instance(win.mutex(), || win.find()) else { return };
+    let Some(_mutex) = single_instance(&win.mutex(), || win.find()) else { return };
+    let title = win.title();
     let _ = eframe::run_native(
-        win.title(),
-        window_options(win.title(), MIN_SIZE),
+        &title,
+        window_options(&title, MIN_SIZE),
         Box::new(move |cc| {
             setup_style(&cc.egui_ctx);
             Ok(Box::new(EditorApp::new(cc.egui_ctx.clone(), file)))
@@ -145,7 +146,7 @@ struct EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        maximize_once(ctx, &mut self.maximized, Window::Editor.title());
+        maximize_once(ctx, &mut self.maximized, &Window::Editor.title());
         if self.watcher.take_changed() {
             self.reload_config();
             self.scan();

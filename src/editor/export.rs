@@ -425,7 +425,6 @@ impl EditorApp {
             Some(Ok(mode)) => {
                 let name = job.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 self.message = Some((true, trf!("Listo: {name} ({mode})", "Done: {name} ({mode})", "Pronto: {name} ({mode})"), Some(job.out.clone())));
-                self.dirty = false;
                 self.job = None;
                 self.scan();
             }

@@ -46,12 +46,13 @@ pub enum Act {
     ZoomOut,
     ZoomFit,
     Fullscreen,
+    NewEdit,
     Import,
     Export,
     Shortcuts,
 }
 
-pub const ALL: [Act; 24] = [
+pub const ALL: [Act; 25] = [
     Act::PlayPause,
     Act::PrevFrame,
     Act::NextFrame,
@@ -73,6 +74,7 @@ pub const ALL: [Act; 24] = [
     Act::ZoomOut,
     Act::ZoomFit,
     Act::Fullscreen,
+    Act::NewEdit,
     Act::Import,
     Act::Export,
     Act::Shortcuts,
@@ -95,7 +97,7 @@ fn k(key: &str, ctrl: bool, shift: bool) -> Combo {
 impl Act {
     /// Cambia las piezas de la línea de tiempo (sus posiciones o su cantidad).
     pub fn edits_timeline(self) -> bool {
-        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::Undo | Act::Redo)
+        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::Undo | Act::Redo | Act::NewEdit)
     }
 
     /// Lo que se puede hacer en pantalla completa: moverse por el video (y salir).
@@ -126,6 +128,7 @@ impl Act {
             Act::ZoomOut => "zoom_out",
             Act::ZoomFit => "zoom_fit",
             Act::Fullscreen => "fullscreen",
+            Act::NewEdit => "new_edit",
             Act::Import => "import",
             Act::Export => "export",
             Act::Shortcuts => "shortcuts",
@@ -155,6 +158,7 @@ impl Act {
             Act::ZoomOut => tr!("Alejar línea de tiempo", "Zoom out timeline", "Afastar linha do tempo"),
             Act::ZoomFit => tr!("Ver toda la línea de tiempo", "Fit whole timeline", "Ver toda a linha do tempo"),
             Act::Fullscreen => tr!("Pantalla completa", "Fullscreen", "Tela cheia"),
+            Act::NewEdit => tr!("Nueva edición (vacía la línea de tiempo)", "New edit (clears the timeline)", "Nova edição (esvazia a linha do tempo)"),
             Act::Import => tr!("Importar videos", "Import videos", "Importar vídeos"),
             Act::Export => tr!("Exportar video", "Export video", "Exportar vídeo"),
             Act::Shortcuts => tr!("Ayuda y atajos", "Help and shortcuts", "Ajuda e atalhos"),
@@ -166,7 +170,7 @@ impl Act {
             Act::PlayPause | Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ToStart | Act::ToEnd => 0,
             Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::Marker | Act::MuteClip | Act::Link | Act::Magnet | Act::Undo | Act::Redo => 1,
             Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen => 2,
-            Act::Import | Act::Export | Act::Shortcuts => 3,
+            Act::NewEdit | Act::Import | Act::Export | Act::Shortcuts => 3,
         }]
     }
 
@@ -193,6 +197,7 @@ impl Act {
             Act::ZoomOut => k("Minus", true, false),
             Act::ZoomFit => k("0", true, false),
             Act::Fullscreen => k("F11", false, false),
+            Act::NewEdit => k("N", true, false),
             Act::Import => k("I", true, false),
             Act::Export => k("E", true, false),
             Act::Shortcuts => k("F1", false, false),

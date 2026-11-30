@@ -6,7 +6,7 @@
 //!   Con `CLIPPY_TEST_STALL=<segundos>`, pasado ese tiempo la captura se traba (la duplicación se pierde apenas se abre).
 //! - `--test-mic`: cuánto audio entrega cada micrófono en 3 s.
 //! - `--test-download`: descarga la versión publicada como el botón "Actualizar".
-//! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`: ver `editor::devtools`.
+//! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session`: ver `editor::devtools`.
 //! - `--test-fullscreen <ancho>x<alto> <segundos> [alttab] [carga[=<pasadas>]]`: un juego de mentira en pantalla
 //!   completa exclusiva (D3D11, cambia el modo de video como una resolución estirada) que cambia de color en cada
 //!   cuadro; con `alttab`, cada 6 s sale 2 s y vuelve; con `carga`, lleva la placa al 100 % como un juego sin límite de
@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     if at("--test-mic").is_some() {
         return Some(test_mic());
     }
-    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers") {
+    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers" || a == "--test-session") {
         return Some(crate::editor::devtools::test_cli(&args[i..]));
     }
     at("--test").map(|i| test_mode(&args[i + 1..]))

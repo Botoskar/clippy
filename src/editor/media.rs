@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 use windows::core::{Interface, HSTRING, GUID, PROPVARIANT};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -251,7 +252,7 @@ pub fn same_shape((aw, ah): (u32, u32), (bw, bh): (u32, u32)) -> bool {
 }
 
 /// Cómo ocupa el lienzo una imagen que no tiene su forma.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Sizing {
     /// Entra entera, con bordes negros.
     #[default]
@@ -263,7 +264,7 @@ pub enum Sizing {
 }
 
 /// Cómo se ve la imagen de una pieza: girada, espejada, recortada y cómo ocupa el lienzo.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Frame {
     /// Cuartos de vuelta en el sentido del reloj (0 a 3).
     pub turns: u8,
@@ -372,7 +373,7 @@ impl Frame {
 }
 
 /// Forma de los fundidos del audio.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Curve {
     /// Potencia constante: al cruzarse dos sonidos distintos el volumen no baja.
     #[default]

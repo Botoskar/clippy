@@ -67,7 +67,7 @@ Con `gh`, armá el cuerpo con las mismas secciones que la plantilla.
 - Atajos globales: `config::GlobalAction` (ids, etiqueta, tecla); cómo se escuchan, `app/hotkeys.rs`. Atajos del
   editor: `editor/shortcuts.rs`.
 - Qué cuenta como juego: solo `src/record/game.rs` (lo usan el modo "Solo juegos" y el canal de audio).
-- `config.json` lo escriben la ventana de ajustes y la bandeja; `editor.json` solo el editor;
+- `config.json` lo escriben la ventana de ajustes y la bandeja; `editor.json` y `session.json` solo el editor;
   `recorder.json` (con qué graba y por qué no puede, `app/status.rs`) solo la bandeja.
 - Código que solo sirve para probar va detrás de `#[cfg(feature = "devtools")]`.
 
@@ -117,7 +117,7 @@ corre aislada y sin ventanas:
 
 - **Grabación**: `--test` con `APPDATA` apuntando a una carpeta propia. Así el `clippy.log` y el
   `config.json` (los de fábrica) son solo de esa corrida.
-- **Editor**: `--test-export`, `--test-frame`, `--test-strip`, `--test-covers` (ver `editor/devtools.rs`).
+- **Editor**: `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session` (ver `editor/devtools.rs`).
 - **De a uno por vez**, porque tocan cosas de toda la PC: `--settings` y `--editor` (candado de instancia
   única y título de ventana: chocan con otro agente o con el Clippy del usuario), `CLIPPY_TEST_MODE` (cambia
   la resolución del monitor), `--test-hotkeys` (aprieta teclas y mueve el foco) y medir FPS o CPU. Abrí

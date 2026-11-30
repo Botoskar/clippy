@@ -14,6 +14,19 @@ pub fn app_dir() -> PathBuf {
         .join("Clippy")
 }
 
+/// Escribe `name` en la carpeta de la app sin dejarlo nunca a medias: primero `name.tmp`, que se manda al disco,
+/// y recién ahí se pone en su lugar. Si se corta la luz queda el archivo de antes o el nuevo, nunca uno roto.
+pub fn write_file(name: &str, contents: &str) -> std::io::Result<()> {
+    let dir = app_dir();
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(contents.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, dir.join(name))
+}
+
 fn timestamp() -> String {
     let t = unsafe { GetLocalTime() };
     format!(

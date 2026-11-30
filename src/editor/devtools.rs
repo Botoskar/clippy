@@ -1,7 +1,7 @@
 //! Pruebas del editor sin ventana (solo con `--features devtools`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -16,6 +16,7 @@ use super::EditorApp;
 /// Pruebas sin ventana:
 /// `--test-export <salida.mp4> <pista> <archivo> <ini_s> <fin_s> [<pista> <archivo> <ini_s> <fin_s> ...]` (ver `parts`)
 /// `--test-frame <archivo> <t_s> <salida.ppm>`
+/// `--test-session <archivo>` (ver `test_session`)
 fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
 }
@@ -168,6 +169,7 @@ pub fn test_cli(args: &[String]) -> i32 {
             println!("{n} miniaturas (abriendo el decodificador): {:?}", t.elapsed());
             0
         }
+        Some("--test-session") => test_session(&PathBuf::from(&args[1])),
         Some("--test-covers") => {
             // Portadas de varios archivos, como las saca la biblioteca: una por una y en varios hilos.
             for threads in [1, 4] {
@@ -220,4 +222,115 @@ pub fn test_cli(args: &[String]) -> i32 {
         }
         _ => 2,
     }
+}
+
+/// La edición guardada en session.json, con un editor sin ventana (correr con `APPDATA` propio, porque la borra):
+/// vuelve igual al reabrir, se guarda sola un rato después de cada cambio aunque el proceso muera, un clip abierto
+/// con el editor se suma, "Nueva edición" se deshace, las piezas de un archivo que ya no está se sacan con aviso y
+/// un JSON roto arranca vacío. Imprime cada paso; sale con 1 si alguno falla.
+fn test_session(clip: &Path) -> i32 {
+    let ctx = egui::Context::default();
+    let open = |file: Option<PathBuf>| EditorApp::new(ctx.clone(), file);
+    let edit = |app: &EditorApp| serde_json::to_string(&app.snapshot()).unwrap_or_default();
+    let pieces = |app: &EditorApp| app.tracks.iter().flat_map(|t| t.clips.clone()).collect::<Vec<Piece>>();
+    let file = crate::log::app_dir().join("session.json");
+    let saved = || std::fs::read_to_string(&file).unwrap_or_default();
+    let mut failed = 0;
+    let mut check = |what: &str, ok: bool| {
+        println!("{} {what}", if ok { "OK   " } else { "FALLA" });
+        failed += !ok as i32;
+    };
+    let _ = std::fs::remove_file(&file);
+
+    // Editar y cerrar: vuelve la misma edición, con el cursor y el zoom.
+    let mut a = open(Some(clip.to_path_buf()));
+    check("abrir con un clip lo pone en la línea", !pieces(&a).is_empty());
+    a.seek(a.total() / 2);
+    a.split();
+    a.toggle_marker();
+    a.set_ratio(Some((9, 16)));
+    a.zoom = 3.0;
+    check("un cambio no se escribe en el acto", saved().is_empty());
+    a.save_session(); // al cerrar la ventana
+    let (before, pos) = (edit(&a), a.pos());
+    drop(a);
+    let mut b = open(None);
+    check("al reabrir vuelve la misma edición", edit(&b) == before);
+    check("vuelven el cursor y el zoom", b.pos() == pos && b.zoom == 3.0);
+
+    // Un cambio se guarda solo, SAVE_DELAY después; si el proceso muere ahí, no se pierde.
+    let t = b.total();
+    b.seek(t / 4);
+    b.split();
+    b.autosave();
+    check("justo después del cambio todavía no escribe", !saved().contains(&edit(&b)));
+    std::thread::sleep(super::session::SAVE_DELAY + Duration::from_millis(100));
+    b.autosave();
+    check("pasado el rato se guarda solo", saved().contains(&edit(&b)));
+
+    // Con el botón del mouse apretado (arrastrando) no escribe aunque ya sea hora; al soltarlo, sí.
+    let mouse = |down: bool| {
+        let pos = egui::pos2(10.0, 10.0);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() });
+        let _ = ctx.run(raw, |_| {});
+    };
+    mouse(true);
+    b.toggle_marker();
+    std::thread::sleep(super::session::SAVE_DELAY + Duration::from_millis(100));
+    b.autosave();
+    check("arrastrando no escribe", !saved().contains(&edit(&b)));
+    mouse(false);
+    b.autosave();
+    check("al soltar se guarda", saved().contains(&edit(&b)));
+
+    let (before, had) = (edit(&b), pieces(&b));
+    drop(b); // sin guardar al cerrar: como si se matara el proceso
+    let c = open(None);
+    check("matando el proceso vuelve todo", edit(&c) == before);
+    drop(c);
+
+    // Abrir un clip con una edición en curso lo suma sin tocar lo que había.
+    let mut d = open(Some(clip.to_path_buf()));
+    let now = pieces(&d);
+    check("un clip abierto se suma a la edición", now.len() > had.len() && had.iter().all(|p| now.contains(p)));
+
+    // Nueva edición vacía la línea y se deshace.
+    let before = edit(&d);
+    d.new_edit();
+    check("nueva edición vacía la línea", d.is_blank());
+    d.undo();
+    check("y se puede deshacer", edit(&d) == before);
+
+    // Un archivo que ya no está: sus piezas se sacan y se avisa cuál.
+    let gone = crate::log::app_dir().join("borrado.mp4");
+    let _ = std::fs::copy(clip, &gone);
+    d.add_to_timeline(&gone);
+    let n = pieces(&d).len();
+    d.save_session();
+    drop(d);
+    let mut removed = false;
+    for _ in 0..20 {
+        removed = std::fs::remove_file(&gone).is_ok();
+        if removed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check("se borró el archivo de prueba", removed);
+    let e = open(None);
+    let msg = e.message.as_ref().map(|m| m.1.clone()).unwrap_or_default();
+    println!("      aviso: {msg}");
+    check("sus piezas se sacan", pieces(&e).len() == n - 2 && pieces(&e).iter().all(|p| p.path != gone));
+    check("y el aviso dice de qué archivo", msg.contains("borrado.mp4"));
+    drop(e);
+
+    // Un JSON roto: arranca vacío y lo anota en clippy.log.
+    let _ = std::fs::write(&file, "{roto");
+    let f = open(None);
+    let log = std::fs::read_to_string(crate::log::app_dir().join("clippy.log")).unwrap_or_default();
+    check("con el JSON roto arranca vacío", f.is_empty() && f.message.is_none());
+    check("y lo anota en clippy.log", log.contains("session.json no se entiende"));
+    failed.min(1)
 }

@@ -44,7 +44,7 @@ const SNAP: f32 = 8.0;
 const EDGE: f32 = 48.0;
 const AUTO_SCROLL: f32 = 900.0;
 /// Zoom de la línea de tiempo: 1 = entra entera.
-const ZOOM_MAX: f32 = 40.0;
+pub(super) const ZOOM_MAX: f32 = 40.0;
 /// Mientras se arrastra, el video busca el cuadro como mucho cada tanto (buscar es caro).
 pub(super) const SEEK_EVERY: Duration = Duration::from_millis(40);
 
@@ -270,6 +270,17 @@ impl EditorApp {
                 let tip = format!("{} ({})", tr!("Rehacer", "Redo", "Refazer"), shortcuts::short(&self.prefs.keys, Act::Redo));
                 if icon_only_button(ui, Glyph::Redo, Kind::Ghost, &tip).clicked() {
                     self.redo();
+                }
+            });
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!self.is_blank(), |ui| {
+                let tip = format!(
+                    "{} ({})",
+                    tr!("Vaciar la línea de tiempo para empezar otra (se puede deshacer)", "Clear the timeline to start another one (can be undone)", "Esvaziar a linha do tempo para começar outra (dá para desfazer)"),
+                    shortcuts::short(&self.prefs.keys, Act::NewEdit)
+                );
+                if button(ui, tr!("Nueva edición", "New edit", "Nova edição"), Kind::Ghost).on_hover_text(tip).clicked() {
+                    self.new_edit();
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

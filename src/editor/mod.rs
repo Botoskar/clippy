@@ -15,6 +15,7 @@ mod stretch;
 mod export;
 mod panels;
 mod playback;
+mod session;
 mod timeline;
 #[cfg(feature = "devtools")]
 pub mod devtools;
@@ -132,8 +133,8 @@ struct EditorApp {
     /// Ventana de la tuerca abierta, y en qué pestaña.
     help: Option<HelpTab>,
     export_dlg: Option<ExportDialog>,
-    /// Hay cambios sin exportar.
-    dirty: bool,
+    /// Cuándo guardar la edición en session.json (hay un cambio sin guardar).
+    save_at: Option<Instant>,
     confirm_close: bool,
     allow_close: bool,
     keys_editor: shortcuts::Editor,
@@ -149,6 +150,7 @@ impl eframe::App for EditorApp {
         }
         self.poll_export();
         self.shortcuts(ctx);
+        self.autosave();
         self.tick();
         self.update_texture();
         if self.playing {
@@ -214,6 +216,10 @@ impl eframe::App for EditorApp {
         self.close_guard(ctx);
         self.drop_files(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
+    }
 }
 
 impl EditorApp {
@@ -262,19 +268,24 @@ impl EditorApp {
             maximized: false,
             help: None,
             export_dlg: None,
-            dirty: false,
+            save_at: None,
             confirm_close: false,
             allow_close: false,
             keys_editor: shortcuts::Editor::default(),
             cfg_mtime: config::config_mtime(),
         };
         app.scan();
+        let notice = app.restore_session();
         #[cfg(feature = "devtools")]
         app.load_test_timeline();
         #[cfg(feature = "devtools")]
         crate::devtools::crash_at("editor");
+        // Un video abierto con el editor (desde el Explorador) se suma a la edición, como si se arrastrara.
         if let Some(f) = file {
             app.import(vec![f], true);
+        }
+        if let Some(n) = notice {
+            app.message = Some((false, n, None));
         }
         app
     }
@@ -372,6 +383,7 @@ impl EditorApp {
                 self.set_scroll = Some(0.0);
             }
             Act::Fullscreen => self.toggle_fullscreen(),
+            Act::NewEdit => self.new_edit(),
             Act::Import => self.import_dialog(),
             Act::Export => self.export(),
             Act::Shortcuts => {
@@ -467,7 +479,7 @@ impl EditorApp {
     /// "Cómo se usa": lo que no se descubre solo (arrastres, Alt, clic derecho), con los atajos de ahora.
     fn guide(&self, ui: &mut egui::Ui) {
         let k = |a: Act| shortcuts::short(&self.prefs.keys, a);
-        let (magnet, freeze, marker) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker));
+        let (magnet, freeze, marker, new) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker), k(Act::NewEdit));
         let topics = [
             (
                 tr!("Biblioteca", "Library", "Biblioteca"),
@@ -530,6 +542,14 @@ impl EditorApp {
                     "{freeze} congela o quadro do cursor por 3 segundos (arraste a borda para durar mais ou menos). {marker} põe um marcador: clique para ir até ele, arraste para movê-lo ou tire-o com o botão direito. Com o ímã, as bordas grudam nos marcadores."
                 ),
             ),
+            (
+                tr!("Tu edición se guarda sola", "Your edit saves itself", "Sua edição se salva sozinha"),
+                trf!(
+                    "No hace falta guardar: si cerrás el editor, se cuelga o se corta la luz, al abrirlo sigue igual. Un video que abrís con el editor desde el Explorador se suma al final. Nueva edición ({new}) vacía la línea de tiempo para empezar otra, y se puede deshacer.",
+                    "No need to save: if you close the editor, it crashes or the power goes out, it's all still there when you open it. A video you open with the editor from File Explorer is added at the end. New edit ({new}) clears the timeline to start another one, and can be undone.",
+                    "Não precisa salvar: se você fechar o editor, ele travar ou faltar luz, ao abri-lo tudo continua igual. Um vídeo que você abre com o editor pelo Explorador entra no final. Nova edição ({new}) esvazia a linha do tempo para começar outra, e dá para desfazer."
+                ),
+            ),
         ];
         ui.columns(2, |cols| {
             for (n, (title, text)) in topics.iter().enumerate() {
@@ -541,57 +561,40 @@ impl EditorApp {
         });
     }
 
-    /// Si hay cambios sin exportar (o se está exportando), preguntar antes de cerrar.
+    /// Mientras se exporta, preguntar antes de cerrar: cerrar cancela la exportación. La edición no hace falta,
+    /// se guarda sola.
     fn close_guard(&mut self, ctx: &egui::Context) {
-        let risky = (self.dirty && !self.is_empty()) || self.job.is_some();
-        if ctx.input(|i| i.viewport().close_requested()) && risky && !self.allow_close {
+        if self.job.is_none() {
+            self.confirm_close = false;
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = true;
         }
         if !self.confirm_close {
             return;
         }
-        let exporting = self.job.is_some();
-        let (title, body) = if exporting {
-            (
-                tr!("Se está exportando el video", "The video is being exported", "O vídeo está sendo exportado"),
-                tr!("Si cerrás ahora, se cancela la exportación.", "If you close now, the export is canceled.", "Se você fechar agora, a exportação é cancelada."),
-            )
-        } else {
-            (
-                tr!("¿Cerrar sin exportar?", "Close without exporting?", "Fechar sem exportar?"),
-                tr!(
-                    "Tenés cambios en la línea de tiempo que todavía no exportaste. Si cerrás, se pierden.",
-                    "You have timeline changes you haven't exported yet. If you close, they're lost.",
-                    "Você tem mudanças na linha do tempo que ainda não exportou. Se fechar, elas se perdem."
-                ),
-            )
-        };
-        let mut action = 0;
+        let title = tr!("Se está exportando el video", "The video is being exported", "O vídeo está sendo exportado");
+        let body = tr!("Si cerrás ahora, se cancela la exportación.", "If you close now, the export is canceled.", "Se você fechar agora, a exportação é cancelada.");
+        let mut close = None;
         let x = modal(ctx, "close", title, "", 480.0, |ui| {
             modal_body(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(body).color(MUTED)).wrap());
             });
             modal_footer(ui, |ui| {
                 if button_sized(ui, tr!("Seguir editando", "Keep editing", "Continuar editando"), Kind::Secondary, egui::vec2(0.0, 38.0)).clicked() {
-                    action = 1;
+                    close = Some(false);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !exporting && button_sized(ui, tr!("Exportar", "Export", "Exportar"), Kind::Primary, egui::vec2(120.0, 38.0)).clicked() {
-                        action = 3;
-                    }
-                    if button_sized(ui, tr!("Cerrar sin guardar", "Close without saving", "Fechar sem salvar"), Kind::Danger, egui::vec2(0.0, 38.0)).clicked() {
-                        action = 2;
+                    if button_sized(ui, tr!("Cancelar y cerrar", "Cancel and close", "Cancelar e fechar"), Kind::Danger, egui::vec2(0.0, 38.0)).clicked() {
+                        close = Some(true);
                     }
                 });
             });
         });
-        if x && action == 0 {
-            action = 1;
-        }
-        match action {
-            1 => self.confirm_close = false,
-            2 => {
+        match close.or(x.then_some(false)) {
+            Some(true) => {
                 if let Some(j) = &self.job {
                     j.progress.cancel.store(true, Ordering::Relaxed);
                 }
@@ -599,11 +602,8 @@ impl EditorApp {
                 self.confirm_close = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            3 => {
-                self.confirm_close = false;
-                self.export();
-            }
-            _ => {}
+            Some(false) => self.confirm_close = false,
+            None => {}
         }
     }
 

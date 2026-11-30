@@ -51,8 +51,10 @@ impl Default for Prefs {
     }
 }
 
+const FILE: &str = "editor.json";
+
 fn path() -> PathBuf {
-    app_dir().join("editor.json")
+    app_dir().join(FILE)
 }
 
 fn read(p: &Path) -> Option<Prefs> {
@@ -72,10 +74,6 @@ impl Prefs {
     }
 
     pub(super) fn save(&self) {
-        let _ = std::fs::create_dir_all(app_dir());
-        let tmp = app_dir().join("editor.json.tmp");
-        if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, path());
-        }
+        let _ = crate::log::write_file(FILE, &serde_json::to_string_pretty(self).unwrap_or_default());
     }
 }

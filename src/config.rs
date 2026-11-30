@@ -276,8 +276,10 @@ fn total_ram() -> u64 {
     })
 }
 
+const FILE: &str = "config.json";
+
 pub fn config_path() -> PathBuf {
-    app_dir().join("config.json")
+    app_dir().join(FILE)
 }
 
 pub fn exists() -> bool {
@@ -296,10 +298,7 @@ pub fn load() -> Config {
 }
 
 pub fn save(cfg: &Config) -> std::io::Result<()> {
-    std::fs::create_dir_all(app_dir())?;
-    let tmp = app_dir().join("config.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap_or_default())?;
-    std::fs::rename(&tmp, config_path())
+    crate::log::write_file(FILE, &serde_json::to_string_pretty(cfg).unwrap_or_default())
 }
 
 pub fn config_mtime() -> Option<std::time::SystemTime> {

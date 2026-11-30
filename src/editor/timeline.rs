@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::i18n::{tr, trf};
 use super::media::{self, Clip, Curve, Edit, Frame, Ratio};
 use super::playback::UNKNOWN_FRAME;
@@ -29,13 +31,13 @@ fn push_capped(stack: &mut Vec<Snapshot>, v: Snapshot) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum TrackKind {
     Video,
     Audio,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Piece {
     pub(super) id: u64,
     pub(super) path: PathBuf,
@@ -99,7 +101,7 @@ impl Piece {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Track {
     pub(super) id: u64,
     pub(super) kind: TrackKind,
@@ -214,8 +216,8 @@ impl Track {
     }
 }
 
-/// Cómo estaba la línea de tiempo (pistas, marcadores y proporción), para deshacer.
-#[derive(Clone)]
+/// Cómo estaba la línea de tiempo (pistas, marcadores y proporción), para deshacer y para la sesión guardada.
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     tracks: Vec<Track>,
     markers: Vec<i64>,
@@ -253,6 +255,11 @@ impl EditorApp {
 
     pub(super) fn is_empty(&self) -> bool {
         self.tracks.iter().all(|t| t.clips.is_empty())
+    }
+
+    /// Como recién abierto: sin piezas, marcadores ni proporción elegida (una edición nueva no cambiaría nada).
+    pub(super) fn is_blank(&self) -> bool {
+        self.is_empty() && self.markers.is_empty() && self.ratio.is_none()
     }
 
     /// Pista y lugar de la pieza `id`.
@@ -336,7 +343,7 @@ impl EditorApp {
 
     /// Guarda cómo estaba la línea (`before`) para poder deshacer el cambio que se hizo o se va a hacer.
     pub(super) fn record(&mut self, before: Snapshot) {
-        self.dirty = true;
+        self.save_soon();
         push_capped(&mut self.undo, before);
         self.redo.clear();
     }
@@ -367,10 +374,34 @@ impl EditorApp {
         now
     }
 
+    /// Vuelve a la línea `s` guardada (al abrir el editor), sin pasar por deshacer: los números nuevos siguen a los suyos.
+    pub(super) fn reopen(&mut self, s: Snapshot) {
+        self.restore(s);
+        let ids = self.tracks.iter().flat_map(|t| std::iter::once(t.id).chain(t.clips.iter().flat_map(|p| [p.id, p.link])));
+        self.next_id = ids.fold(self.next_id, u64::max);
+    }
+
+    /// Empieza una edición nueva: la línea de tiempo vacía, sin marcadores y con la proporción del primer clip.
+    /// Se puede deshacer.
+    pub(super) fn new_edit(&mut self) {
+        if self.is_blank() {
+            return;
+        }
+        self.push_undo();
+        let (v, a) = (self.new_id(), self.new_id());
+        self.tracks = vec![Track::new(v, TrackKind::Video), Track::new(a, TrackKind::Audio)];
+        self.markers.clear();
+        self.ratio = None;
+        self.selected = None;
+        self.zoom = 1.0;
+        self.zoom_to = None;
+        self.set_scroll = Some(0.0);
+        self.after_edit(0);
+    }
+
     pub(super) fn undo(&mut self) {
         if let Some(prev) = self.undo.pop() {
             let pos = self.pos();
-            self.dirty = true;
             let now = self.restore(prev);
             self.redo.push(now);
             self.after_edit(pos);
@@ -380,7 +411,6 @@ impl EditorApp {
     pub(super) fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
             let pos = self.pos();
-            self.dirty = true;
             let now = self.restore(next);
             push_capped(&mut self.undo, now);
             self.after_edit(pos);
@@ -981,9 +1011,10 @@ impl EditorApp {
         }
     }
 
-    /// Tras cualquier cambio: pausar, soltar reproductores que ya no se usan y ubicar el cursor.
+    /// Tras cualquier cambio: guardarlo en un rato, pausar, soltar reproductores que ya no se usan y ubicar el cursor.
     /// Las piezas quedan en su lugar de una (deshacer y el teclado no se animan).
     pub(super) fn after_edit(&mut self, pos: i64) {
+        self.save_soon();
         self.settle = None;
         self.pause();
         let used: Vec<PathBuf> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.path.clone())).collect();

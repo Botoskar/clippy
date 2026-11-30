@@ -171,7 +171,10 @@ impl App {
         self.cfg = new;
         if restart || (self.cfg.enabled && self.rec.is_none()) {
             self.rec = None; // detiene la grabadora anterior
-            self.set_status(Status::default());
+            // La nueva casi siempre graba con la misma placa: dejarla escrita evita que Ajustes esconda «Codifica con»
+            // y la vuelva a mostrar (si arranca con otra, `Started` lo corrige). En pausa no graba con nada.
+            let device = self.status.device.clone().filter(|_| self.cfg.enabled);
+            self.set_status(Status { device, error: None });
             self.game = None;
             if self.cfg.enabled {
                 self.rec = Some(Recorder::start(self.cfg.clone(), notifier(self.hwnd)));

@@ -203,10 +203,33 @@ impl Act {
     fn repeats(self) -> bool {
         matches!(self, Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ZoomIn | Act::ZoomOut)
     }
+
+    /// Acción cuyo atajo con Shift también dispara esta: Rehacer es Shift + Deshacer (Ctrl + Shift + Z de
+    /// fábrica), como en casi todos los programas.
+    fn shift_of(self) -> Option<Act> {
+        match self {
+            Act::Redo => Some(Act::Undo),
+            _ => None,
+        }
+    }
 }
 
 pub fn binding(keys: &Keys, a: Act) -> Combo {
     keys.get(a.id()).cloned().unwrap_or_else(|| a.default_combo())
+}
+
+/// Las combinaciones que disparan una acción: la elegida y, si tiene `shift_of`, Shift + el atajo de esa otra
+/// mientras no sea el de ninguna acción (si lo es, gana esa acción). Sin las vacías.
+fn combos(keys: &Keys, a: Act) -> Vec<Combo> {
+    let mut out = vec![binding(keys, a)];
+    if let Some(base) = a.shift_of() {
+        let shifted = Combo { shift: true, ..binding(keys, base) };
+        if !ALL.iter().any(|&o| binding(keys, o) == shifted) {
+            out.push(shifted);
+        }
+    }
+    out.retain(|c| !c.key.is_empty());
+    out
 }
 
 /// Texto para mostrar una combinación ("Ctrl + D", "Espacio", "Sin asignar").
@@ -245,8 +268,11 @@ pub fn label(c: &Combo) -> String {
     s + key
 }
 
+/// Texto de los atajos de una acción ("Ctrl + D", "Ctrl + Y o Ctrl + Shift + Z", "Sin asignar").
 pub fn short(keys: &Keys, a: Act) -> String {
-    label(&binding(keys, a))
+    let mut all = combos(keys, a).into_iter().map(|c| label(&c));
+    let Some(first) = all.next() else { return label(&Combo::default()) };
+    all.fold(first, |s, next| trf!("{s} o {next}", "{s} or {next}", "{s} ou {next}"))
 }
 
 fn combo_of(key: egui::Key, m: egui::Modifiers) -> Combo {
@@ -260,7 +286,7 @@ pub fn pressed(ctx: &egui::Context, keys: &Keys) -> Vec<Act> {
         for e in &i.events {
             if let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e {
                 let c = combo_of(*key, *modifiers);
-                if let Some(a) = ALL.iter().copied().find(|&a| binding(keys, a) == c) {
+                if let Some(a) = ALL.iter().copied().find(|&a| combos(keys, a).contains(&c)) {
                     if !*repeat || a.repeats() {
                         out.push(a);
                     }
@@ -336,7 +362,10 @@ impl Editor {
                         let capturing = this.capturing == Some(a);
                         let text = if capturing { tr!("Apretá una tecla…", "Press a key…", "Aperte uma tecla…").to_string() } else { short(keys, a) };
                         let kind = if capturing { Kind::Selected } else { Kind::Secondary };
-                        if button_fit(ui, None, &text, kind, egui::vec2(150.0, 30.0)).on_hover_text(tr!("Clic para cambiar · Esc cancela", "Click to change · Esc cancels", "Clique para mudar · Esc cancela")).clicked() {
+                        // Todos del mismo ancho; crece solo si no entra, como Rehacer con sus dos atajos.
+                        let text_w = one_line(ui.painter(), text.clone(), egui::TextStyle::Button.resolve(ui.style()), f32::INFINITY).size().x;
+                        let w = (text_w + 2.0 * ui.spacing().button_padding.x).ceil().max(150.0);
+                        if button_fit(ui, None, &text, kind, egui::vec2(w, 30.0)).on_hover_text(tr!("Clic para cambiar · Esc cancela", "Click to change · Esc cancels", "Clique para mudar · Esc cancela")).clicked() {
                             this.capturing = if capturing { None } else { Some(a) };
                             this.note = None;
                         }

@@ -13,6 +13,7 @@
 //!   FPS (más pasadas, más carga y menos FPS; 8 si no se dice: en una RTX 2060 a 1440x1080, unos 130 FPS). Para que
 //!   cuente como juego, corré una copia del exe con otro nombre ("clippy" no es juego).
 //! - `--test-hotkeys`: los atajos globales, con y sin un juego que toma el teclado; ver `app::devtools`.
+//! - `--test` o `--editor` con `CLIPPY_TEST_CRASH`: el proceso se cierra por un error; ver `crash_at`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +39,24 @@ pub fn run(args: &[String]) -> Option<i32> {
         return Some(crate::editor::devtools::test_cli(&args[i..]));
     }
     at("--test").map(|i| test_mode(&args[i + 1..]))
+}
+
+/// Prueba (CLIPPY_TEST_CRASH=<lugar>[:memoria]): el proceso se cierra en ese lugar por un pánico o, con `:memoria`,
+/// por pedir más memoria de la que hay, para ver qué queda en clippy.log. Lugares: `grabadora` (el hilo que graba),
+/// `audio` (un hilo de captura de audio) y `editor` (al abrirse). El pánico se anota con el archivo y la línea de quien
+/// llama.
+#[track_caller]
+pub fn crash_at(place: &str) {
+    let Ok(v) = std::env::var("CLIPPY_TEST_CRASH") else { return };
+    let (at, how) = v.split_once(':').unwrap_or((&v, ""));
+    if at != place {
+        return;
+    }
+    if how == "memoria" {
+        // 64 TiB: Windows no los da y Rust corta ahí mismo.
+        std::hint::black_box(Vec::<u8>::with_capacity(1 << 46));
+    }
+    panic!("prueba CLIPPY_TEST_CRASH en {place}");
 }
 
 fn test_download() -> i32 {

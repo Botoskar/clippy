@@ -44,6 +44,7 @@ Solo con `--features devtools`:
 | `--test-hotkeys` | Cada atajo global dispara su acción una sola vez, en el escritorio y con un juego de mentira adelante que toma el teclado (Raw Input con `RIDEV_NOHOTKEYS`, como Genshin Impact). Registra F24, Ctrl + Shift + F24 e Inicio, aprieta teclas y se queda con el foco unos 4 s. |
 | `--test-download` | Descarga la versión publicada como el botón "Actualizar". |
 | `--test-export`, `--test-frame`, `--test-strip` | Pruebas del editor (ver `src/editor/devtools.rs`). |
+| `--test` o `--editor` con `CLIPPY_TEST_CRASH=<grabadora\|audio\|editor>[:memoria]` | El proceso se cierra en ese lugar (el hilo que graba, un hilo de audio o el editor al abrirse) por un pánico o, con `:memoria`, por quedarse sin memoria: para ver qué queda en `clippy.log`. |
 | `--settings` o `--editor` con `CLIPPY_TEST_WINDOW=<ancho>x<alto>` | La ventana se abre de ese tamaño y sin maximizar, para ver cómo queda angosta (`760x560` es la de ajustes más chica). |
 
 ## Mapa del código
@@ -53,7 +54,7 @@ src/
   main.rs          elige el modo
   config.rs        config.json (grabación, audio, atajos globales, idioma)
   i18n.rs          idioma de la interfaz (español, inglés, portugués; "auto" sigue a Windows) y `tr!`
-  log.rs           %APPDATA%\Clippy, clippy.log y marcas de tiempo
+  log.rs           %APPDATA%\Clippy, clippy.log (también pánicos y falta de memoria) y marcas de tiempo
   mf.rs            Media Foundation y el formato de audio de toda la app (PCM 48 kHz estéreo, AAC)
   clipcache.rs     caché de forma de onda y fotogramas clave por clip (la escribe la grabadora, la lee el editor)
   app/             el proceso como app de Windows

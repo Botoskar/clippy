@@ -17,13 +17,15 @@ use app::mode::Mode;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let mode = Mode::parse(&args);
+    log::keep_crashes(mode.name());
     #[cfg(feature = "devtools")]
     if let Some(code) = devtools::run(&args) {
         std::process::exit(code);
     }
     // Aplica el idioma elegido antes de abrir cualquier ventana (sus títulos ya van traducidos).
     config::load();
-    match Mode::parse(&args) {
+    match mode {
         Mode::ApplyUpdate(target) => std::process::exit(app::update::apply(&target)),
         Mode::Settings => settings::run(),
         Mode::Editor(file) => editor::run(file),

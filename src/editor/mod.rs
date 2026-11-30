@@ -271,6 +271,8 @@ impl EditorApp {
         app.scan();
         #[cfg(feature = "devtools")]
         app.load_test_timeline();
+        #[cfg(feature = "devtools")]
+        crate::devtools::crash_at("editor");
         if let Some(f) = file {
             app.import(vec![f], true);
         }

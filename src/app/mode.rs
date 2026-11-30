@@ -42,6 +42,16 @@ impl Mode {
         }
     }
 
+    /// Cómo se llama el proceso en clippy.log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Mode::Tray { .. } => "grabadora",
+            Mode::Settings => "ajustes",
+            Mode::Editor(_) => "editor",
+            Mode::ApplyUpdate(_) => "actualizador",
+        }
+    }
+
     fn args(&self) -> Vec<OsString> {
         match self {
             Mode::Tray { background: false } => vec![],

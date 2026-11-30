@@ -104,6 +104,8 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+    #[cfg(feature = "devtools")]
+    crate::devtools::crash_at("grabadora");
     let mut target = Target::default();
     // El último error avisado: mientras se repita en cada reintento, no se vuelve a anotar ni avisar.
     let mut failing = None;

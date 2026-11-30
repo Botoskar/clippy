@@ -125,6 +125,8 @@ impl Audio {
             // Solo espera eventos y baja cada paquete a estéreo: la prioridad no le suma CPU, solo
             // hace que llegue a tiempo aunque el juego ocupe el procesador.
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            #[cfg(feature = "devtools")]
+            crate::devtools::crash_at("audio");
             let mut got = Vec::new();
             while !s.stop.load(Ordering::Relaxed) {
                 // Con tope: la captura por proceso no avisa nada mientras el juego está callado.

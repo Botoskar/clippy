@@ -8,11 +8,12 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, LUID, POINT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 
 use super::cursor::Cursor;
+use super::hdr::{self, ToSdr};
 use super::screen::{self, wide};
 use crate::i18n::tr;
 use crate::log::log;
@@ -27,6 +28,8 @@ const RETRY: i64 = 50_000_000;
 const STALL: i64 = 50_000_000;
 /// Imágenes nuevas que tiene que haber recibido una sesión para darla por andando (2 s a 60 fps).
 const WORKED: u32 = 120;
+/// Con HDR, cada cuánto se vuelve a leer el "Brillo del contenido SDR" (100 ns).
+const WHITE_EVERY: i64 = 20_000_000;
 
 /// Qué hizo `Capture::aim`.
 pub enum Aim {
@@ -105,6 +108,13 @@ pub struct Capture {
     /// Se pidió el cursor (`set_cursor`) y con qué se dibuja (None si apagado o si no se pudo preparar).
     cursor_on: bool,
     cursor: Option<Cursor>,
+    /// Con el monitor en HDR, el blanco de lo SDR (ver `screen::hdr_white`) y cuándo volver a leerlo: se puede cambiar
+    /// mientras graba sin que se corte la duplicación.
+    white: Option<f32>,
+    white_at: i64,
+    to_sdr: Option<ToSdr>,
+    /// Ya se anotó que no se pudo capturar en 16 bits (para no repetirlo en cada reapertura).
+    hdr_failed: bool,
 }
 
 impl Capture {
@@ -182,6 +192,10 @@ impl Capture {
                 dup_lost: 0,
                 cursor_on: false,
                 cursor: None,
+                white: None,
+                white_at: 0,
+                to_sdr: None,
+                hdr_failed: false,
             };
             cap.open()?;
             Ok(cap)
@@ -244,7 +258,11 @@ impl Capture {
 
     fn open(&mut self) -> Result<()> {
         self.dup = None;
-        let dup = unsafe { self.out.output.DuplicateOutput(&self.device)? };
+        let (dup, white) = match self.duplicate_hdr() {
+            Some((dup, white)) => (dup, Some(white)),
+            None => (unsafe { self.out.output.DuplicateOutput(&self.device)? }, None),
+        };
+        self.set_white(white);
         self.rotation = unsafe { dup.GetDesc() }.Rotation;
         self.dup = Some(dup);
         if let Some(c) = &mut self.cursor {
@@ -253,6 +271,37 @@ impl Capture {
         // Se vuelve a abrir cada vez que un juego cambia el modo de video: ahí se ve si se estira.
         self.stretch = screen::all().into_iter().find(|s| s.name == self.out.name && !s.keeps_shape).map(|s| s.panel);
         Ok(())
+    }
+
+    /// Si el monitor está en HDR, la duplicación en 16 bits y el blanco de lo SDR. None si no está en HDR o si no se pudo
+    /// (se captura en 8 bits, como siempre).
+    fn duplicate_hdr(&mut self) -> Option<(IDXGIOutputDuplication, f32)> {
+        let white = screen::hdr_white(&self.out.name)?;
+        let formats = [hdr::FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+        match self.out.output.cast::<IDXGIOutput5>().and_then(|o| unsafe { o.DuplicateOutput1(&self.device, 0, &formats) }) {
+            Ok(dup) => Some((dup, white)),
+            Err(e) => {
+                if !std::mem::replace(&mut self.hdr_failed, true) {
+                    log(&format!("{} está en HDR pero no se pudo capturar en 16 bits ({e}): el clip puede salir más claro", self.out.name));
+                }
+                None
+            }
+        }
+    }
+
+    /// Anota si cambió el HDR o su blanco (con HDR apagado, nada: el log queda como siempre).
+    fn set_white(&mut self, white: Option<f32>) {
+        if white == self.white {
+            return;
+        }
+        match white {
+            Some(w) => log(&format!("{} en HDR (contenido SDR a {:.0} nits): se captura en 16 bits y se pasa a SDR", self.out.name, w * 80.0)),
+            None => {
+                log(&format!("{} sin HDR", self.out.name));
+                self.to_sdr = None;
+            }
+        }
+        self.white = white;
     }
 
     /// Pasa a grabar `monitor`. Con `native` el video tiene que quedar a la resolución de ese
@@ -375,6 +424,13 @@ impl Capture {
                 log(&format!("captura de {} recuperada", self.out.name));
             }
         }
+        if self.white.is_some() && now >= self.white_at {
+            self.white_at = now + WHITE_EVERY;
+            // Si se apagó el HDR, la duplicación se pierde y al reabrirla se ve.
+            if let Some(w) = screen::hdr_white(&self.out.name) {
+                self.set_white(Some(w));
+            }
+        }
         let dup = self.dup.clone().unwrap();
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
@@ -429,12 +485,16 @@ impl Capture {
             let turned = matches!(self.rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270);
             let image = if turned { (d.Height, d.Width) } else { (d.Width, d.Height) };
             let shape = self.stretch.unwrap_or(image);
+            // En HDR llega en 16 bits y se guarda ya pasada a SDR, en 8 bits como siempre.
+            let hdr = d.Format == hdr::FORMAT;
+            let format = if hdr { DXGI_FORMAT_B8G8R8A8_UNORM } else { d.Format };
             let fits = self.latest.as_ref().is_some_and(|f| {
                 let mut l = D3D11_TEXTURE2D_DESC::default();
                 f.tex.GetDesc(&mut l);
-                (f.rotation, f.shape) == (self.rotation, shape) && (l.Width, l.Height, l.Format) == (d.Width, d.Height, d.Format)
+                (f.rotation, f.shape) == (self.rotation, shape) && (l.Width, l.Height, l.Format) == (d.Width, d.Height, format)
             });
             if !fits {
+                d.Format = format;
                 d.MipLevels = 1;
                 d.ArraySize = 1;
                 d.Usage = D3D11_USAGE_DEFAULT;
@@ -450,7 +510,15 @@ impl Capture {
                 self.latest = Some(Frame { tex, rotation: self.rotation, shape });
             }
             if let Some(f) = &self.latest {
-                self.context.CopyResource(&f.tex, frame);
+                if hdr {
+                    let to_sdr = match &mut self.to_sdr {
+                        Some(t) => t,
+                        slot => slot.insert(ToSdr::new(&self.device)?),
+                    };
+                    to_sdr.run(&self.context, frame, &f.tex, self.white.unwrap_or(1.0))?;
+                } else {
+                    self.context.CopyResource(&f.tex, frame);
+                }
                 if let Some(c) = &mut self.cursor {
                     c.forget();
                 }

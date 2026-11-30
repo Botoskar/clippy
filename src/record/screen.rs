@@ -18,6 +18,47 @@ pub struct Screen {
 
 /// Los monitores encendidos. Vacío si Windows no lo informa (se graba como antes, con la forma del modo de video).
 pub fn all() -> Vec<Screen> {
+    paths()
+        .into_iter()
+        .filter_map(|(name, p)| {
+            let t = &p.targetInfo;
+            let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
+            pref.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, size_of_val(&pref), t.adapterId, t.id);
+            if unsafe { DisplayConfigGetDeviceInfo(&mut pref.header) } != 0 || pref.width == 0 || pref.height == 0 {
+                return None;
+            }
+            let turned = matches!(t.rotation, DISPLAYCONFIG_ROTATION_ROTATE90 | DISPLAYCONFIG_ROTATION_ROTATE270);
+            Some(Screen {
+                name,
+                panel: if turned { (pref.height, pref.width) } else { (pref.width, pref.height) },
+                // Sin escalado de la GPU (IDENTITY) escala el monitor, que casi siempre estira.
+                keeps_shape: matches!(t.scaling, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX | DISPLAYCONFIG_SCALING_CENTERED),
+            })
+        })
+        .collect()
+}
+
+/// Si Windows muestra el monitor `name` en HDR, a qué altura pone lo SDR ("Brillo del contenido SDR"), en unidades de
+/// scRGB (1.0 = 80 nits). None si no está en HDR o no se puede leer.
+pub fn hdr_white(name: &str) -> Option<f32> {
+    let (_, p) = paths().into_iter().find(|(n, _)| n == name)?;
+    let t = &p.targetInfo;
+    let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+    color.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size_of_val(&color), t.adapterId, t.id);
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+    white.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, size_of_val(&white), t.adapterId, t.id);
+    unsafe {
+        if DisplayConfigGetDeviceInfo(&mut color.header) != 0 || DisplayConfigGetDeviceInfo(&mut white.header) != 0 {
+            return None;
+        }
+        // Encendido (bit 1) y no forzado a color amplio sin HDR (bit 2, algunas notebooks).
+        let bits = color.Anonymous.value;
+        (bits & 0b110 == 0b010 && white.SDRWhiteLevel > 0).then(|| white.SDRWhiteLevel as f32 / 1000.0)
+    }
+}
+
+/// Los caminos activos (fuente -> monitor), con el nombre de la fuente ("\\.\DISPLAY1", el mismo que da DXGI).
+fn paths() -> Vec<(String, DISPLAYCONFIG_PATH_INFO)> {
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
@@ -30,26 +71,12 @@ pub fn all() -> Vec<Screen> {
         }
         paths.truncate(np as usize);
         paths
-            .iter()
+            .into_iter()
             .filter_map(|p| {
-                let (s, t) = (&p.sourceInfo, &p.targetInfo);
+                let s = &p.sourceInfo;
                 let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
                 name.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size_of_val(&name), s.adapterId, s.id);
-                let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
-                pref.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, size_of_val(&pref), t.adapterId, t.id);
-                if DisplayConfigGetDeviceInfo(&mut name.header) != 0 || DisplayConfigGetDeviceInfo(&mut pref.header) != 0 {
-                    return None;
-                }
-                if pref.width == 0 || pref.height == 0 {
-                    return None;
-                }
-                let turned = matches!(t.rotation, DISPLAYCONFIG_ROTATION_ROTATE90 | DISPLAYCONFIG_ROTATION_ROTATE270);
-                Some(Screen {
-                    name: wide(&name.viewGdiDeviceName),
-                    panel: if turned { (pref.height, pref.width) } else { (pref.width, pref.height) },
-                    // Sin escalado de la GPU (IDENTITY) escala el monitor, que casi siempre estira.
-                    keeps_shape: matches!(t.scaling, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX | DISPLAYCONFIG_SCALING_CENTERED),
-                })
+                (DisplayConfigGetDeviceInfo(&mut name.header) == 0).then(|| (wide(&name.viewGdiDeviceName), p))
             })
             .collect()
     }

@@ -111,6 +111,10 @@ fn set_mode(size: Option<(u32, u32)>) -> windows::Win32::Graphics::Gdi::DISP_CHA
 }
 
 fn test_mode(args: &[String]) -> i32 {
+    // Como la bandeja: la captura en 16 bits de un monitor en HDR lo pide.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let wait: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(8);
     let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let mut cfg = crate::config::load();

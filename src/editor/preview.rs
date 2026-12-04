@@ -101,6 +101,22 @@ fn biggest(aspect: f32, size: (f32, f32)) -> [f32; 4] {
 }
 
 impl EditorApp {
+    /// La cámara de la segunda pantalla sobre el lienzo (si toca en el cursor): la caja del overlay con el
+    /// cuadro que su reproductor publicó.
+    fn cam_paint(&self, clip: &egui::Painter, canvas: Rect, scale: f32, cw: f32, ch: f32) {
+        let (Some(ov), Some((tex, _))) = (self.cam_of(), self.cam_layer.as_ref()) else { return };
+        let t = self.pos();
+        if !ov.on(t) {
+            return;
+        }
+        let dst_px = ov.place((cw, ch));
+        let dst = Rect::from_min_max(canvas.min + Vec2::new(dst_px[0], dst_px[1]) * scale, canvas.min + Vec2::new(dst_px[2], dst_px[3]) * scale);
+        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        clip.add(image_mesh(tex.id(), dst, uv, 1.0));
+    }
+}
+
+impl EditorApp {
     pub(super) fn preview(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
         // Recortando con la vista previa angosta, la barra tiene dos renglones: las formas arriba y los botones abajo.
@@ -147,6 +163,8 @@ impl EditorApp {
                     clip.add(image_mesh(l.tex.id(), dst, pl.uv, l.alpha));
                 }
             }
+            // Encima de todo, la cámara de la segunda pantalla en su esquina, si toca en el cursor.
+            self.cam_paint(&clip, canvas, scale, cw, ch);
         }
         if resp.clicked() {
             self.toggle_play();

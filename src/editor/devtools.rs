@@ -64,7 +64,7 @@ fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
             let src_in = secs(&c[2]);
             let len = if speed > 0.0 { ((secs(&c[3]) - src_in) as f64 / speed) as i64 } else { secs(&c[3]) - src_in };
             let frame = test_frame();
-            let clip = Clip { id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
+            let clip = Clip { cam_src: None, id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
             tracks.entry(n).or_default().push(clip);
         }
     }

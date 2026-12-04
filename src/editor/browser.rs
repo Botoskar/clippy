@@ -819,6 +819,18 @@ impl EditorApp {
         self.release_files(&own);
         let mut gone = Vec::new();
         let mut failed = Vec::new();
+        // La cámara acompaña al principal: si va a la Papelera, va con él.
+        let own: Vec<PathBuf> = {
+            let cams: Vec<PathBuf> = own.iter().filter(|p| library::is_cam(p)).map(|p| library::cam_pair(p)).collect();
+            own.into_iter().flat_map(|p| {
+                let cam = library::cam_pair(&p);
+                if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4")) && cam.exists() && !cams.contains(&cam) {
+                    vec![p, cam]
+                } else {
+                    vec![p]
+                }
+            }).collect()
+        };
         for p in own {
             match library::recycle(&p) {
                 Ok(()) => gone.push(p),
@@ -1041,6 +1053,12 @@ impl EditorApp {
             (2, Dialog::Name { name, files, rename, .. }) => {
                 if let Err(e) = self.name_folder(&name, files.clone(), rename.clone()) {
                     self.browser.dialog = Some(Dialog::Name { name, files, rename, error: Some(e) });
+                } else {
+                    // Renombrar un video arrastra a su cámara (y sus cachés) si están al lado.
+                    if let Some(from) = rename {
+                        let to = self.cfg.output_dir.join(name.trim());
+                        library::rename_cam_pair(&from, &to);
+                    }
                 }
             }
             (0, d) => self.browser.dialog = Some(d),

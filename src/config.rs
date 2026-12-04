@@ -267,6 +267,13 @@ impl Config {
         )
     }
 
+    /// Valores de la segunda pantalla que obligan a reiniciar la grabación si cambian en caliente: la secundaria
+    /// se crea al arrancar la sesión, así que encenderla, apagarla, moverla de monitor o cambiarle los cuadros
+    /// vale lo mismo que cambiar el monitor principal.
+    pub fn secondary_params(&self) -> (bool, String, u32) {
+        (self.secondary_enabled, self.secondary_monitor.clone(), self.secondary_fps)
+    }
+
     /// Tamaño del video (pares) para un monitor que se grabaría a `full`, con la resolución elegida.
     pub fn video_size(&self, full: (u32, u32)) -> (u32, u32) {
         match self.resolution {

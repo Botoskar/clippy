@@ -48,6 +48,8 @@ pub struct Info {
     pub wanted: Vec<usize>,
     pub wave: Option<Wave>,
     pub keyframes: Option<Vec<i64>>,
+    /// Corrimiento del `.cam.mp4` que acompaña (lo sabe el que grabó), si hay y está en la caché.
+    pub cam_src: Option<i64>,
     /// Tamaño y fecha del archivo cuando se leyó: si cambian, se vuelve a leer.
     stamp: Option<(u64, SystemTime)>,
     cover_requested: bool,
@@ -135,6 +137,17 @@ impl Loader {
             drop(info);
             Self::push(&self.strips, path);
         }
+    }
+
+    /// El corrimiento anotado para la cámara de `path` (lo grabó la grabadora en la caché del `.cam.mp4`).
+    pub fn cam_src(&self, path: &Path) -> Option<i64> {
+        let cam = media::cam_path(path)?;
+        if let Some(c) = self.info.lock().unwrap().get(&cam).and_then(|i| i.cam_src) {
+            return Some(c);
+        }
+        let (_, _, c) = crate::clipcache::load(&cam)?;
+        self.info.lock().unwrap().entry(cam).or_default().cam_src = c;
+        c
     }
 
     pub fn probe(&self, path: &Path) -> Option<Probe> {
@@ -262,15 +275,16 @@ impl Strip {
 /// archivo, que salen enseguida) y, si la forma de onda no está en la caché, la pide a su fila.
 fn start_strip(p: &Path, info: &Infos, waves: &Queue, ctx: &egui::Context) -> Option<Strip> {
     let pr = ensure_probe(p, info)?;
-    let (wave, kf) = match crate::clipcache::load(p) {
-        Some((w, k)) => (Some(w), k),
-        None => (None, media::keyframes(p).unwrap_or_default()),
+    let (wave, kf, cam_src) = match crate::clipcache::load(p) {
+        Some((w, k, c)) => (Some(w), k, c),
+        None => (None, media::keyframes(p).unwrap_or_default(), None),
     };
     let plan = strip_plan(pr.duration, &kf);
     {
         let mut i = info.lock().unwrap();
         let e = i.entry(p.to_path_buf()).or_default();
         e.keyframes = Some(kf);
+        e.cam_src = cam_src;
         e.thumbs = plan.clone();
         match wave {
             Some(w) => e.wave = Some(w),
@@ -395,15 +409,33 @@ pub fn save_imported(v: &[PathBuf]) {
     let _ = std::fs::write(library_file(), serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
+/// El `.cam.mp4` de una segunda pantalla: "Clippy 4.cam.mp4" junto a "Clippy 4.mp4". No se lista solo en la
+/// biblioteca: es la cámara del clip principal.
+pub fn is_cam(p: &Path) -> bool {
+    let mp4 = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    mp4 && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase().ends_with(".cam"))
+}
+
+/// De un `.cam.mp4` al clip principal; de un principal a su cámara.
+pub fn cam_pair(p: &Path) -> PathBuf {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_string();
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    match stem.strip_suffix(".cam") {
+        Some(base) => p.with_file_name(format!("{base}.{ext}")),
+        None => p.with_file_name(format!("{stem}.cam.{ext}")),
+    }
+}
+
 pub fn is_video(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| VIDEO_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-/// Videos de `dir` que se muestran (el archivo temporal de una exportación en curso, no).
+/// Videos de `dir` que se muestran (el archivo temporal de una exportación en curso y las cámaras `.cam.mp4`
+/// de las segundas pantallas, que acompañan a su clip, no).
 fn videos_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_video(p) && !p.to_string_lossy().contains("clippy-tmp"))
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_video(p) && !is_cam(p) && !p.to_string_lossy().contains("clippy-tmp"))
 }
 
 /// Las carpetas de adentro de la de los clips (`root`) y los videos que se ven: en la de los clips (`dir` None), los
@@ -494,11 +526,35 @@ fn free_names(p: &Path, dir: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Mueve un video a la carpeta `dir` (si ahí hay uno que se llama igual, le agrega un número). Su caché se va con
 /// él. Devuelve dónde quedó.
+/// Al renombrar un video con cámara al lado (o viceversa), la pareja lo sigue, con su caché. El de `to` ya
+/// está validado y libre; el de la cámara se libera igual que en `move_into`.
+pub fn rename_cam_pair(from: &Path, to: &Path) {
+    let pair = cam_pair(from);
+    if !pair.exists() || pair == to {
+        return;
+    }
+    let to_pair = cam_pair(to);
+    let to_pair = free_names(&to_pair, to.parent().unwrap_or(to)).next().unwrap_or(to_pair);
+    if std::fs::rename(&pair, &to_pair).is_ok() {
+        let cache = crate::clipcache::cache_file(&pair);
+        let _ = std::fs::rename(cache, crate::clipcache::cache_file(&to_pair));
+    }
+}
+
 pub fn move_into(p: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     let to = free_names(p, dir).next().unwrap_or_default();
     let cache = crate::clipcache::cache_file(p);
     retry(|| std::fs::rename(p, &to))?;
     let _ = std::fs::rename(cache, crate::clipcache::cache_file(&to));
+    // La cámara de la segunda pantalla acompaña al principal (con nombre nuevo que no pise nada).
+    let cam = cam_pair(p);
+    if cam.exists() {
+        let cam_to = free_names(&cam, dir).next().unwrap_or_default();
+        if retry(|| std::fs::rename(&cam, &cam_to)).is_ok() {
+            let cam_cache = crate::clipcache::cache_file(&cam);
+            let _ = std::fs::rename(cam_cache, crate::clipcache::cache_file(&cam_to));
+        }
+    }
     Ok(to)
 }
 

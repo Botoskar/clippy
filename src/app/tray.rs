@@ -173,7 +173,7 @@ fn notifier(hwnd: HWND) -> Notify {
 
 impl App {
     fn apply(&mut self, new: Config, startup: bool) {
-        let restart = new.video_params() != self.cfg.video_params();
+        let restart = new.video_params() != self.cfg.video_params() || new.secondary_params() != self.cfg.secondary_params();
         let keys = |c: &Config| (GlobalAction::ALL.map(|a| c.hotkey(a)), c.enabled);
         let hotkey_changed = keys(&new) != keys(&self.cfg);
         self.cfg = new;

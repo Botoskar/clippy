@@ -43,6 +43,7 @@ use timeline::{Snapshot, Track, TrackKind};
 use export::{ExportDialog, ExportJob};
 use panels::{Drag, Menu};
 use browser::Browser;
+use media::Overlay;
 use preview::{CropEdit, Fullscreen};
 
 /// Tamaño mínimo de la ventana: entran los paneles en su tamaño mínimo y la vista previa, y entra en lo que deja
@@ -100,6 +101,14 @@ struct EditorApp {
     markers: Vec<i64>,
     /// Proporción del lienzo (None = la del primer clip).
     ratio: Option<media::Ratio>,
+    /// Cámara de la segunda pantalla (el `.cam.mp4` del clip principal), si hay y se muestra algo.
+    cam: Option<Overlay>,
+    /// Reproductor del `.cam.mp4` (su archivo) y el gen del último cuadro publicado.
+    cam_voice: Option<(PathBuf, player::Player)>,
+    /// Acaba de abrirse la cámara: buscar sí o sí en la próxima pasada.
+    cam_fresh: bool,
+    /// Último cuadro de la cámara y el gen que lo produjo.
+    cam_layer: Option<(egui::TextureHandle, u64)>,
     next_id: u64,
     /// Las piezas elegidas (sus parejas unidas también lo están, aunque no figuren acá).
     selected: BTreeSet<u64>,
@@ -273,6 +282,10 @@ impl EditorApp {
             idle: Vec::new(),
             shown: Vec::new(),
             layers: Vec::new(),
+            cam: None,
+            cam_voice: None,
+            cam_fresh: false,
+            cam_layer: None,
             crop: None,
             fullscreen: None,
             zoom: 1.0,

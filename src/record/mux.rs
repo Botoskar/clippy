@@ -21,6 +21,9 @@ pub struct Job {
     pub base: i64,
     pub frame_dur: i64,
     pub audio: Option<track::Clip>,
+    /// Dónde empieza esta pista en la línea de tiempo del clip principal (negativo = va atrasado): el editor
+    /// lo usa para alinear la cámara del `.cam.mp4` sin volver a calcularla. None = es el clip principal.
+    pub cam_src: Option<i64>,
 }
 
 pub fn write(job: Job) -> Result<PathBuf> {
@@ -32,7 +35,12 @@ pub fn write(job: Job) -> Result<PathBuf> {
     } else {
         // Forma de onda y fotogramas clave listos para el editor (así abre el clip al instante).
         let kf: Vec<i64> = job.packets.iter().filter(|p| p.key).map(|p| p.pts - job.base).collect();
-        crate::clipcache::save(&job.path, &job.audio.map(|a| a.wave).unwrap_or_default(), &kf);
+        match job.cam_src {
+            // La cámara guarda su corrimiento: su primer cuadro de archivo `base` toca el instante -cam_src del
+            // principal (en `write_inner` los tiempos se pasan a pts - job.base, así que es simétrico).
+            Some(src) => crate::clipcache::save_with_cam(&job.path, &Default::default(), &kf, Some(-src)),
+            None => crate::clipcache::save(&job.path, &job.audio.map(|a| a.wave).unwrap_or_default(), &kf),
+        }
     }
     r.map(|_| job.path)
 }

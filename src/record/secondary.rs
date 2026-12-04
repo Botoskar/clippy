@@ -265,7 +265,11 @@ fn save_window(enc: &Encoder, packets: &VecDeque<Packet>, start: i64, end: i64, 
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
     let cam = path.with_file_name(format!("{stem}.cam.mp4"));
     std::thread::spawn(move || {
-        let job = super::mux::Job { path: cam, video_type, packets: pk, base, frame_dur, audio: None };
+        // El corrimiento que el editor necesita: el primer cuadro del .cam.mp4 (pts `base` en su línea propia,
+        // que es la del principal) es el fotograma clave anterior al arranque del clip `start`. Su tiempo de
+        // archivo queda en 0 al guardarse, así que va atrasado `base - start`: negativo del desfase.
+        let cam_src = base - start;
+        let job = super::mux::Job { path: cam, video_type, packets: pk, base, frame_dur, audio: None, cam_src: Some(cam_src) };
         match super::mux::write(job) {
             Ok(p) => log(&format!("cámara guardada: {}", p.display())),
             Err(e) => log(&format!("no se pudo guardar la cámara: {e:?}")),

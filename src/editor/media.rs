@@ -204,6 +204,8 @@ pub fn keyframes(path: &Path) -> Result<Vec<i64>> {
 pub struct Clip {
     /// La pieza de la línea de tiempo de la que sale (0 si no sale de una).
     pub id: u64,
+    /// Dónde empieza en el archivo la cámara de este tramo (None = este tramo no lleva cámara).
+    pub cam_src: Option<i64>,
     pub path: PathBuf,
     /// Dónde empieza en la línea de tiempo y cuánto dura ahí.
     pub start: i64,
@@ -413,6 +415,10 @@ impl Clip {
     pub fn src_at(&self, t: i64) -> i64 {
         src_at(self.start, self.src_in, self.speed, t)
     }
+    /// El instante del `.cam.mp4` que acompaña a este instante de la línea (si este tramo lleva cámara).
+    pub fn cam_src_at(&self, t: i64) -> Option<i64> {
+        Some(src_at(self.start, self.cam_src?, self.speed, t))
+    }
     pub fn src_out(&self) -> i64 {
         self.src_at(self.end())
     }
@@ -444,6 +450,50 @@ pub struct Edit {
     pub audio: Vec<Vec<Clip>>,
     /// Proporción del lienzo; None = la del primer clip.
     pub ratio: Option<Ratio>,
+    /// La cámara de la segunda pantalla encima del video, si la hay (ver `Overlay`).
+    pub cam: Option<Overlay>,
+}
+
+/// Dónde y cuándo se ve la cámara de la segunda pantalla (`.cam.mp4`) en el lienzo. Los tiempos son de la
+/// línea de tiempo: los cuadros del archivo se buscan con `cam_src` como corrimiento (el `.cam.mp4` arranca en
+/// el fotograma clave anterior al del clip principal, así que su tiempo de archivo va atrasado respecto de la
+/// línea; `cam_src` del tramo es justo esa diferencia).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Overlay {
+    /// Esquina donde va la imagen: 0 = arriba a la izquierda, 1 = arriba a la derecha, 2 = abajo a la derecha,
+    /// 3 = abajo a la izquierda (en el orden de las manecillas del reloj mirando el lienzo).
+    pub corner: u8,
+    /// Lado de la cámara contra el lado corto del lienzo, de 0 a 1 (0,2 = mediana).
+    pub size: f32,
+    /// Tramos donde se ve, ordenados y sin tocarse. Fuera de ellos no se dibuja nada: la cámara no tapa.
+    pub visible: Vec<(i64, i64)>,
+}
+
+impl Overlay {
+    pub const SIZES: [(&'static str, f32); 4] = [("S", 0.14), ("M", 0.2), ("L", 0.3), ("XL", 0.45)];
+
+    pub fn new() -> Self {
+        Overlay { corner: 2, size: 0.2, visible: Vec::new() }
+    }
+
+    /// Se ve en `t`?
+    pub fn on(&self, t: i64) -> bool {
+        self.visible.iter().any(|&(a, b)| a <= t && t <= b)
+    }
+
+    /// Dónde cae en un lienzo de `canvas` px: cuadrada, con un 3 % del lado corto de aire contra los bordes.
+    pub fn place(&self, canvas: (f32, f32)) -> [f32; 4] {
+        let lado = self.size.clamp(0.05, 0.8) * canvas.0.min(canvas.1);
+        let m = 0.03 * canvas.0.min(canvas.1);
+        let (w, h) = canvas;
+        let (l, r, t, b) = (m, w - m - lado, m, h - m - lado);
+        match self.corner % 4 {
+            0 => [l, t, l + lado, t + lado],
+            1 => [r, t, r + lado, t + lado],
+            2 => [r, b, r + lado, b + lado],
+            _ => [l, b, l + lado, b + lado],
+        }
+    }
 }
 
 impl Edit {
@@ -597,6 +647,7 @@ pub fn export(edit: &Edit, out: &Path, opts: &ExportOpts, prog: &Progress) -> Re
             video: edit.video.clone(),
             audio: edit.audio.iter().map(|t| t.iter().filter(|c| probes[&c.path].audio.is_some()).cloned().collect()).collect(),
             ratio: edit.ratio,
+            cam: edit.cam.clone(),
         };
         let info = &probes[&first.path];
         let size = (info.width, info.height);
@@ -971,6 +1022,23 @@ struct Frames {
 }
 
 impl Frames {
+    /// Abre un archivo cualquiera para decodificar sus cuadros (la cámara del `.cam.mp4`, por ejemplo).
+    unsafe fn open_path(path: &Path, from: i64, (tw, th): (u32, u32), gpu: Option<&IMFDXGIDeviceManager>) -> Result<Frames> {
+        let r = reader(path, true, gpu, false)?;
+        r.SetStreamSelection(ANY, false)?;
+        r.SetStreamSelection(VIDEO, true)?;
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(tw, th))?;
+        r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| anyhow!("no se pudo decodificar {}", path.display()))?;
+        let cur = r.GetCurrentMediaType(VIDEO)?;
+        let alloc_h = unpack(cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(pack(tw, th))).1.max(th);
+        let mut f = Frames { r, cur: None, next: None, eos: false, size: (tw, th), alloc_h, stride: 0, written: None };
+        f.seek_to(from.max(0), 0)?;
+        Ok(f)
+    }
+
     unsafe fn open(c: &Clip, from: i64, (tw, th): (u32, u32), gpu: Option<&IMFDXGIDeviceManager>) -> Result<Frames> {
         let r = reader(&c.path, true, gpu, false)?;
         r.SetStreamSelection(ANY, false)?;
@@ -1311,6 +1379,64 @@ impl Fit {
     }
 }
 
+/// Qué cámara toca en `t`: el overlay (si hay), el tramo del video principal que cubre `t` y el instante del
+/// `.cam.mp4` que va con él. Nada de nada si no hay cámara, está oculta en `t` o el tramo no lleva cámara.
+pub fn cam_info(edit: &Edit, t: i64) -> Option<(&Overlay, &Clip, i64)> {
+    let ov = edit.cam.as_ref()?;
+    if !ov.on(t) {
+        return None;
+    }
+    let c = edit.video.iter().flatten().find(|c| c.cam_src.is_some() && c.covers(t))?;
+    Some((ov, c, c.cam_src_at(t)?.max(0)))
+}
+
+/// El cuadro de la cámara que toca en `t`, ya en el lienzo (por GPU): se decodifica del `.cam.mp4`, se mete en
+/// la caja del overlay y vuelve como muestra NV12 del tamaño de la salida. `reader` es su decodificador, que
+/// vive hasta el final de la exportación (una sola apertura para el video entero).
+/// Abre el lector del `.cam.mp4` del tramo si todavía no está (donde empieza: en `src`).
+unsafe fn open_cam(edit: &Edit, t: i64, _fdur: i64, reader: &mut Option<(Frames, (u32, u32))>, gpu: Option<&IMFDXGIDeviceManager>) -> Result<()> {
+    if reader.is_some() {
+        return Ok(());
+    }
+    let Some((_, c, src)) = cam_info(edit, t) else { return Ok(()) };
+    // El `.cam.mp4` vive al lado del clip principal del tramo (de ahí sale su nombre).
+    let Some(cam) = cam_path(&c.path) else { return Ok(()) };
+    let pr = probe(&cam)?;
+    let size = (pr.width.max(2) & !1, pr.height.max(2) & !1);
+    *reader = Some((Frames::open_path(&cam, src, size, gpu)?, size));
+    Ok(())
+}
+
+unsafe fn cam_layer(
+    edit: &Edit,
+    t: i64,
+    fdur: i64,
+    reader: &mut Option<(Frames, (u32, u32))>,
+    gpu: Option<&IMFDXGIDeviceManager>,
+    out: (u32, u32),
+    placers: &mut HashMap<(u32, u32), Vp>,
+) -> Result<Option<IMFSample>> {
+    let Some((ov, _, src)) = cam_info(edit, t) else { return Ok(None) };
+    open_cam(edit, t, fdur, reader, gpu)?;
+
+    let (f, size) = reader.as_mut().unwrap();
+    f.seek_to(src, fdur / 2)?;
+    let Some(s) = f.sample() else { return Ok(None) };
+    // La caja del overlay en px del lienzo: el cuadro cuadrado entra entero.
+    let dst = ov.place((out.0 as f32, out.1 as f32));
+    let placed = Placed { dst, uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
+    let Some(m) = gpu else { return Ok(None) };
+    let v = vp(placers, m, *size, out, 1)?;
+    Ok(Some(v.place(s, &placed, &Frame::default())?))
+}
+
+/// El `.cam.mp4` que acompaña a `p`, si está al lado.
+pub fn cam_path(p: &Path) -> Option<PathBuf> {
+    let stem = p.file_stem()?.to_string_lossy();
+    let cam = p.with_file_name(format!("{stem}.cam.mp4"));
+    cam.exists().then_some(cam)
+}
+
 /// El cuadro actual de `f` ya en el lienzo (por GPU).
 unsafe fn canvas_sample(f: &Frames, fit: &Fit, frame: &Frame, mgr: &IMFDXGIDeviceManager, placers: &mut HashMap<(u32, u32), Vp>, size: (u32, u32)) -> Result<IMFSample> {
     let s = f.sample().ok_or_else(|| anyhow!("sin cuadro"))?;
@@ -1399,6 +1525,8 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
         .collect();
     let mut blend_gpu: HashMap<(u32, u32), Vp> = HashMap::new();
     let mut placers: HashMap<(u32, u32), Vp> = HashMap::new();
+    // Decodificador de la cámara del .cam.mp4 (se abre la primera vez que toca y vive hasta el final).
+    let mut cam_reader: Option<(Frames, (u32, u32))> = None;
     // Lo que se está leyendo de cada pieza de video (se abre al llegar a ella y se cierra al pasarla).
     let mut open: Vec<Vec<Option<Frames>>> = edit.video.iter().map(|t| t.iter().map(|_| None).collect()).collect();
     let mut t = 0i64;
@@ -1456,15 +1584,32 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
                             Some(under) => b.blend(&under, &s, a)?,
                         });
                     }
-                    match acc {
+                    let mut acc = match acc {
                         Some(s) => s,
                         None => vp(&mut blend_gpu, m, size, size, 2)?.black()?,
+                    };
+                    // Encima de todo, la cámara de la segunda pantalla en su esquina, si toca.
+                    if let Some(cam) = cam_layer(edit, t, fdur, &mut cam_reader, gpu, size, &mut placers)? {
+                        let b = vp(&mut blend_gpu, m, size, size, 2)?;
+                        acc = b.blend(&acc, &cam, 1.0)?;
                     }
+                    acc
                 }
                 None => {
                     let mut acc = black_nv12(tw, th);
                     for &(ti, i, a) in &ready {
                         acc = mix_nv12(&acc, &canvas_bytes(open[ti][i].as_ref().unwrap(), &fits[ti][i], size)?, a);
+                    }
+                    // Sin GPU también se compone la cámara: se lee su cuadro por software y se pisa encima.
+                    if let Some((ov, _, src)) = cam_info(edit, t) {
+                        open_cam(edit, t, fdur, &mut cam_reader, gpu)?;
+                        if let Some((f, cs)) = cam_reader.as_mut() {
+                            f.seek_to(src, fdur / 2)?;
+                            let px = f.bytes()?;
+                            let dst = ov.place((size.0 as f32, size.1 as f32));
+                            let placed = Placed { dst, uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
+                            acc = mix_nv12(&acc, &place_nv12(&px, *cs, &placed, size), 1.0);
+                        }
                     }
                     mem_sample(&acc)?
                 }

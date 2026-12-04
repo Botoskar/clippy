@@ -915,7 +915,7 @@ fn save_clip(
             ));
         }
         let t = Instant::now();
-        let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio };
+        let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio, cam_src: None };
         match mux::write(job) {
             Ok(p) => {
                 let (held, mixed, written) = (ms(held), ms(mixed), ms(t.elapsed()));

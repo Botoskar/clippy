@@ -131,6 +131,14 @@ pub struct Config {
     /// Monitor que se graba ("\\.\DISPLAY2", como lo nombra Windows); vacío = automático (el del juego o el
     /// de la ventana activa). Si ese monitor no está conectado, también automático.
     pub monitor: String,
+    /// Segunda grabación en otro monitor (la "cámara" para editar encima), desactivada por defecto: apagada no
+    /// consume nada.
+    pub secondary_enabled: bool,
+    /// Monitor de la segunda grabación; vacío = otro monitor distinto al principal si hay 2 o más conectados.
+    pub secondary_monitor: String,
+    /// Cuadros por segundo de la segunda grabación (30 o 60): más bajos que los de la principal porque no es
+    /// la que se publica, y así la placa no lo nota.
+    pub secondary_fps: u32,
     /// Audio del juego (el proceso en pantalla completa que se detecta solo, ver `game`).
     pub game_audio: bool,
     pub game_volume: u32,
@@ -223,6 +231,9 @@ impl Default for Config {
             folder_mods: 0,
             language: Language::Auto,
             monitor: String::new(),
+            secondary_enabled: false,
+            secondary_monitor: String::new(),
+            secondary_fps: 30,
         }
     }
 }
@@ -240,6 +251,11 @@ pub fn fit_short(full: (u32, u32), short: u32) -> (u32, u32) {
 impl Config {
     /// Valores que obligan a reiniciar la captura de video si cambian (se pierde el buffer). El monitor también:
     /// así el video toma la resolución del monitor elegido (la captura lo sigue en la Fase 2).
+    ///
+    /// La grabación secundaria NO va acá: en la Fase 2 el hilo de grabación arranca y tira su propia captura,
+    /// así que los cambios de `secondary_*` se aplican reiniciando la grabación entera (mismo mecanismo que
+    /// `video_params`, con una comparación aparte sobre `secondary_enabled`, `secondary_monitor` y
+    /// `secondary_fps`).
     pub fn video_params(&self) -> (bool, u32, u32, u32, Codec, String) {
         (
             self.enabled,

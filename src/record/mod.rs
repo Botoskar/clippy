@@ -11,6 +11,7 @@ mod game;
 mod hdr;
 mod mux;
 pub mod screen;
+mod secondary;
 mod track;
 pub mod recorder;
 mod wgc;

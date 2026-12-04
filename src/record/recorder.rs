@@ -443,7 +443,7 @@ const FEED_EVERY: i64 = 20_000;
 const FEED_EVERY_ALTA: i64 = 10_000;
 
 /// El tamaño más grande que entra en `(w, h)` con los dos lados múltiplos de 16 (la imagen se encaja adentro).
-fn align16((w, h): (u32, u32)) -> (u32, u32) {
+pub(super) fn align16((w, h): (u32, u32)) -> (u32, u32) {
     ((w & !15).max(16), (h & !15).max(16))
 }
 
@@ -502,6 +502,10 @@ fn session(
     let mut conv: Option<Converter> = None;
     let timer = Timer::new();
     let t0 = now_100ns();
+    // Segunda pantalla: otro hilo con su propia captura a este mismo t0 (los pts de los dos videos quedan en la
+    // misma línea). Solo si está activada y hay otro monitor: apagada, cero costo. Al volver de una pausa o de un
+    // cambio que reinicia, se vuelve a crear desde acá con los ajustes nuevos.
+    let secondary = super::secondary::start(cfg, t0, cap.monitor());
     let mut au = AudioState {
         game_ch: Channel::default(),
         desktop: Channel::default(),
@@ -540,7 +544,7 @@ fn session(
                     let now = now_100ns() - t0;
                     // Lo último que llegó de cada captura, para completar la pista hasta el final del clip.
                     au.poll(t0);
-                    if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify) && cfg.sound_on_save {
+                    if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify, secondary.as_ref()) && cfg.sound_on_save {
                         sound::play_saved();
                         au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
                     }
@@ -549,6 +553,9 @@ fn session(
                     *cfg = c;
                     cap.set_cursor(cfg.cursor_on());
                     au.sync(cfg, now_100ns() - t0);
+                    if let Some(sec) = &secondary {
+                        sec.update(cfg.clone());
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
             }
@@ -791,7 +798,7 @@ fn feed(enc: &mut Encoder, conv: &mut Option<Converter>, cap: &Capture, frame_du
 
 /// Junta en un bloque cada GOP que se cerró con uno de los últimos `added` paquetes (un fotograma clave nuevo cierra
 /// el GOP anterior). Ver `Bytes`.
-fn seal_gops(p: &mut VecDeque<Packet>, added: usize) {
+pub(super) fn seal_gops(p: &mut VecDeque<Packet>, added: usize) {
     let n = p.len();
     for k in n - added..n {
         if !p[k].key {
@@ -804,7 +811,7 @@ fn seal_gops(p: &mut VecDeque<Packet>, added: usize) {
 }
 
 /// Descarta GOPs completos que ya quedaron fuera de la ventana.
-fn trim_video(p: &mut VecDeque<Packet>, min_pts: i64) {
+pub(super) fn trim_video(p: &mut VecDeque<Packet>, min_pts: i64) {
     while p.front().is_some_and(|f| !f.key) {
         p.pop_front();
     }
@@ -817,7 +824,20 @@ fn trim_video(p: &mut VecDeque<Packet>, min_pts: i64) {
 }
 
 /// Arma el trabajo de guardado y lo lanza en otro hilo. Devuelve false si no había nada que guardar.
-fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &AudioState, now: i64, frame_dur: i64, notify: &Notify) -> bool {
+/// `secondary`: la grabación de la segunda pantalla, si está activa; si el clip sale, se le avisa la ventana
+/// `[start, end]` y el archivo del clip para que escriba su compañero `*.cam.mp4`. Si no hay secundaria o su
+/// guardado falla, el clip principal no se entera.
+#[allow(clippy::too_many_arguments)]
+fn save_clip(
+    cfg: &Config,
+    packets: &VecDeque<Packet>,
+    enc: &Encoder,
+    au: &AudioState,
+    now: i64,
+    frame_dur: i64,
+    notify: &Notify,
+    secondary: Option<&super::secondary::Secondary>,
+) -> bool {
     let started = Instant::now();
     let keep = cfg.seconds as i64 * 10_000_000;
     let no_video = || tr!("todavía no hay video en el buffer", "there's no video in the buffer yet", "ainda não há vídeo no buffer").into();
@@ -867,6 +887,11 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
     let game_dir = game.as_deref().map(clean_name).filter(|g| !g.is_empty());
     let dir = game_dir.map_or_else(|| cfg.output_dir.clone(), |g| cfg.output_dir.join(g));
     let path = dir.join(format!("{}.mp4", next_stem(&dir, game.as_deref())));
+    // La cámara de la segunda pantalla sigue la misma ventana: mismo t0, mismo corte. Si después falla (sin
+    // cuadros, sin disco), el clip principal ya está en camino y no se toca.
+    if let Some(sec) = secondary {
+        sec.save(base, end, &path);
+    }
     let notify = notify.clone();
     // Cuánto se frenó el hilo de grabación, cuánto tardó comprimir la cola del audio ("mezcla") y cuánto escribir el MP4
     // (lo lee tools/medir.ps1).

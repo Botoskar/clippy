@@ -174,6 +174,15 @@ fn thread_main(rx: Receiver<Cmd>, t0: i64, hm: HMONITOR, fps: u32, seconds: u32)
                 };
             }
         }
+        // Junto lo que el encoder haya dejado (el primer NeedInput ya está en su cola: sin juntarlo acá, el
+        // encoder nunca pide el primer cuadro y la tubería no arranca; la principal junta todas las vueltas).
+        if cap.check(enc.poll(&mut out)).is_err() {
+            log("secundaria: se perdió el encoder, se corta la segunda pantalla");
+            return;
+        }
+        let added = out.len();
+        packets.extend(out.drain(..));
+        recorder::seal_gops(&mut packets, added);
         // Al encoder, en orden, las conversiones terminadas (mismo esquema que la principal, sin cuenta del juego).
         while enc.pending_input > 0 {
             let Some(r) = (match conv.as_mut().map(|c| c.ready()) {

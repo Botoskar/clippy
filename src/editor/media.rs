@@ -651,9 +651,12 @@ pub fn export(edit: &Edit, out: &Path, opts: &ExportOpts, prog: &Progress) -> Re
         };
         let info = &probes[&first.path];
         let size = (info.width, info.height);
+        // Con la cámara visible en algún tramo no hay copia directa: hay que componerla encima (recodificar).
+        let cam_on = edit.cam.as_ref().is_some_and(|ov| !ov.visible.is_empty());
         let mut keys = HashMap::new();
         let copy = edit.copy_parts(size).filter(|parts| {
-            opts.target.is_none()
+            !cam_on
+                && opts.target.is_none()
                 && parts.iter().all(|c| probes[&c.path].same_format(info))
                 && parts.iter().all(|c| on_keyframe(keys.entry(&c.path).or_insert_with(|| keyframes(&c.path).unwrap_or_default()), c.src_in))
         });
@@ -1564,9 +1567,28 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
                 } else {
                     f.written = Some((ts, t));
                     let (fit, frame) = (&fits[ti][i], &edit.video[ti][i].frame);
-                    Some(match gpu {
+                    let base = match gpu {
                         Some(m) => canvas_sample(f, fit, frame, m, &mut placers, size)?,
-                        None => mem_sample(&canvas_bytes(f, fit, size)?)?,
+                        None => {
+                            // Por CPU: la base en bytes y, si toca, la cámara encima antes de volver a muestra.
+                            let mut acc = canvas_bytes(f, fit, size)?;
+                            if let Some((ov, _, src)) = cam_info(edit, t) {
+                                open_cam(edit, t, fdur, &mut cam_reader, gpu)?;
+                                if let Some((cf, cs)) = cam_reader.as_mut() {
+                                    cf.seek_to(src, fdur / 2)?;
+                                    let px = cf.bytes()?;
+                                    let dst = ov.place((size.0 as f32, size.1 as f32));
+                                    let placed = Placed { dst, uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
+                                    acc = mix_nv12(&acc, &place_nv12(&px, *cs, &placed, size), 1.0);
+                                }
+                            }
+                            mem_sample(&acc)?
+                        }
+                    };
+                    // Encima, la cámara de la segunda pantalla si toca (por CPU ya se compuso arriba).
+                    Some(match cam_layer(edit, t, fdur, &mut cam_reader, gpu, size, &mut placers)? {
+                        Some(cam) => vp(&mut blend_gpu, gpu.unwrap(), size, size, 2)?.blend(&base, &cam, 1.0)?,
+                        None => base,
                     })
                 }
             }

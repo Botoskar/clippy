@@ -285,7 +285,7 @@ impl App {
         match &self.status.hidden {
             Some(why) => {
                 let title = tr!("Clip guardado sin el juego", "Clip saved without the game", "Clipe salvo sem o jogo");
-                self.notify(&title, &format!("{why} {open}"), NIIF_WARNING | NIIF_NOSOUND);
+                self.notify(title, &format!("{why} {open}"), NIIF_WARNING | NIIF_NOSOUND);
             }
             None => {
                 let title = tr!("Clip guardado", "Clip saved", "Clipe salvo");
@@ -293,7 +293,7 @@ impl App {
                     Some(g) => trf!("{g} · últimos {secs}", "{g} · last {secs}", "{g} · últimos {secs}"),
                     None => trf!("Últimos {secs}", "Last {secs}", "Últimos {secs}"),
                 };
-                self.notify(&title, &format!("{what}. {open}"), NIIF_INFO | NIIF_NOSOUND);
+                self.notify(title, &format!("{what}. {open}"), NIIF_INFO | NIIF_NOSOUND);
             }
         }
         self.balloon_clip = Some(clip);

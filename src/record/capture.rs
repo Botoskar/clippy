@@ -568,7 +568,7 @@ impl Capture {
                 }
                 // Un cuadro con contenido, con la marca en 100 ns del momento en que se presentó. Los cuadros solo
                 // con cursor llegan con `LastPresentTime` en 0.
-                let present = (info.LastPresentTime != 0).then(|| qpc_to_100ns(info.LastPresentTime as i64));
+                let present = (info.LastPresentTime != 0).then(|| qpc_to_100ns(info.LastPresentTime));
                 // La composición vieja que manda la duplicación recién abierta tiene una marca anterior a la
                 // reapertura, o a un cuadro ya aceptado: no copiarla (el cuadro anterior sigue en `latest`). Cuenta
                 // como actividad igual, para no tomar la sesión como trabada.

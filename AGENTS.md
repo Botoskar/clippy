@@ -119,6 +119,9 @@ corre aislada:
   `config.json` (los de fábrica) son solo de esa corrida.
 - **Editor**: primero sin ventana: `--test-ui` (maneja la línea de tiempo con mouse y teclado de egui),
   `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session` (ver `editor/devtools.rs`).
+- **Rendimiento y fugas**: `--test-soak` (ver la skill `rendimiento`). Mide procesador y placa: va de a uno por
+  vez. Para comparar la grabadora contra el grabador de otra app: `tools/versus.ps1` (ver la skill `versus`); abre
+  los dos programas y tapa la pantalla, así que de a uno por vez y solo si el usuario lo pide.
 - **Ventanas** (`--editor`, `--settings`), solo para capturas y siempre antes del merge si el cambio toca la
   interfaz: con `CLIPPY_INSTANCE` y `APPDATA` propios. La instancia suma un sufijo a los candados, a la clase
   de la bandeja y al título (`Editor de Clippy <instancia>`, `Clippy <instancia>`), así no chocan con otro

@@ -1,13 +1,8 @@
 //! Conversión BGRA -> NV12 con el procesador de video de la GPU (sin shaders ni CPU).
 //! También endereza monitores verticales, estira la resolución estirada y encaja un monitor de otra forma sin deformarlo.
-//!
-//! Las conversiones no se esperan: con la placa llena (un juego sin límite de FPS) cada una tarda en salir más que un
-//! cuadro, porque espera su turno detrás de los cuadros del juego. Se mandan una por cuadro y el encoder recibe cada
-//! imagen, en orden, recién cuando terminó de convertirse.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use windows::core::Interface;
@@ -16,17 +11,17 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::capture::Frame;
-use crate::log::log;
 
-/// Cuadros que pueden estar esperando su conversión o al encoder (a 60 fps, 133 ms): con un juego lento que llena la
-/// placa, cada conversión espera detrás de los cuadros que el juego ya tiene en cola. Si tarda más, se saltea el cuadro.
-const QUEUED: usize = 8;
-/// Texturas NV12: las de los cuadros que esperan, más 8 para las que el encoder todavía puede estar leyendo. Con la
-/// cola llena, una textura se reescribe recién 7 imágenes después de pasársela, como antes de la cola.
-const POOL: usize = QUEUED + 8;
-/// Si la placa no avisa en este tiempo que terminó una conversión, el cuadro pasa igual al encoder: mejor uno dudoso
-/// que el video congelado.
-const GIVE_UP: Duration = Duration::from_millis(500);
+/// Conversiones mandadas a la GPU que todavía no se le pasaron al encoder. Si se llena (la placa va atrasada con
+/// un juego al 100 %), ese cuadro no se convierte. El resto del pool queda para las que el encoder sigue leyendo.
+const IN_FLIGHT: usize = 8;
+
+/// Una imagen convertida del pool, con lo que avisa cuándo la GPU terminó de escribirla.
+struct Slot {
+    tex: ID3D11Texture2D,
+    view: ID3D11VideoProcessorOutputView,
+    done: ID3D11Query,
+}
 
 pub struct Converter {
     /// La imagen que convierte (si `Capture` cambia de textura, hace falta otro `Converter`).
@@ -38,30 +33,35 @@ pub struct Converter {
     input: ID3D11VideoProcessorInputView,
     pool: Vec<Slot>,
     next: usize,
-    /// Cuadros mandados a convertir (o en negro) que el encoder todavía no recibió, en orden.
-    queue: VecDeque<Queued>,
-    black: ID3D11Texture2D,
-    /// Ya se anotó en el log que la placa no avisa (para no repetirlo).
-    gave_up: bool,
+    /// La última conversión: de qué versión de la imagen (`Capture::version`) y en qué lugar del pool quedó.
+    last: Option<(u64, usize)>,
+    /// Tamaño del video (para crear el cuadro negro).
+    size: (u32, u32),
+    /// Cuadro negro del modo "Solo juegos": se crea la primera vez que hace falta.
+    black: Option<ID3D11Texture2D>,
+    /// Cuadros en orden para el encoder: (lugar del pool, o None si es el negro; tiempo).
+    queue: VecDeque<(Option<usize>, i64)>,
+    last_pts: Option<i64>,
 }
 
-/// Una textura NV12 del pool.
-struct Slot {
-    tex: ID3D11Texture2D,
-    view: ID3D11VideoProcessorOutputView,
-    /// Avisa cuándo la GPU terminó de convertir a esta textura.
-    done: ID3D11Query,
-}
-
-/// Un cuadro (`pts`) que espera al encoder: su textura del pool, o None si es negro, y cuándo se mandó.
-struct Queued {
-    pts: i64,
-    slot: Option<usize>,
-    at: Instant,
+/// Un cuadro listo para el encoder.
+pub struct Ready {
+    pub tex: ID3D11Texture2D,
+    pub pts: i64,
+    /// Es una imagen convertida (no el cuadro negro).
+    pub converted: bool,
 }
 
 impl Converter {
-    pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, frame: &Frame, w: u32, h: u32, fps: u32) -> Result<Self> {
+    pub fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &Frame,
+        w: u32,
+        h: u32,
+        fps: u32,
+        pool_size: usize,
+    ) -> Result<Self> {
         unsafe {
             let vdev: ID3D11VideoDevice = device.cast()?;
             let vctx: ID3D11VideoContext = context.cast()?;
@@ -99,8 +99,8 @@ impl Converter {
                     Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                 },
             };
-            let mut pool = Vec::with_capacity(POOL);
-            for _ in 0..POOL {
+            let mut pool = Vec::with_capacity(pool_size);
+            for _ in 0..pool_size {
                 let mut td = D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
@@ -152,26 +152,6 @@ impl Converter {
             let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
             vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
 
-            // Cuadro negro (Y=16, UV=128) para el modo "solo juegos" cuando no hay juego en pantalla.
-            let (bw, bh) = (w as usize, h as usize);
-            let mut px = vec![16u8; bw * bh];
-            px.resize(bw * bh * 3 / 2, 128);
-            let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: w, SysMemSlicePitch: 0 };
-            let bd = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut black = None;
-            device.CreateTexture2D(&bd, Some(&init), Some(&mut black))?;
-
             Ok(Self {
                 src: src.clone(),
                 device: device.clone(),
@@ -181,9 +161,11 @@ impl Converter {
                 input: input.unwrap(),
                 pool,
                 next: 0,
-                queue: VecDeque::with_capacity(QUEUED),
-                black: black.unwrap(),
-                gave_up: false,
+                last: None,
+                size: (w, h),
+                black: None,
+                queue: VecDeque::new(),
+                last_pts: None,
             })
         }
     }
@@ -192,25 +174,60 @@ impl Converter {
         self.src == frame.tex
     }
 
-    /// Hay cuadros que el encoder todavía no recibió.
-    pub fn waiting(&self) -> bool {
-        !self.queue.is_empty()
+    /// Pone en la fila el cuadro negro (modo "Solo juegos" sin el juego en pantalla).
+    pub fn black(&mut self, pts: i64) -> Result<()> {
+        if self.queue.len() >= IN_FLIGHT || self.last_enqueued().is_some_and(|last| last >= pts) {
+            return Ok(());
+        }
+        if self.black.is_none() {
+            self.black = Some(self.black_texture()?);
+        }
+        self.queue.push_back((None, pts));
+        self.last_pts = Some(pts);
+        Ok(())
     }
 
-    /// Un cuadro negro para `pts` (el modo "solo juegos" cuando no hay juego en pantalla).
-    pub fn black(&mut self, pts: i64) {
-        if self.queue.len() < QUEUED {
-            self.queue.push_back(Queued { pts, slot: None, at: Instant::now() });
-        }
+    /// Cuadro negro en NV12 (Y=16, UV=128).
+    fn black_texture(&self) -> Result<ID3D11Texture2D> {
+        let (w, h) = self.size;
+        let (bw, bh) = (w as usize, h as usize);
+        let mut px = vec![16u8; bw * bh];
+        px.resize(bw * bh * 3 / 2, 128);
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: w, SysMemSlicePitch: 0 };
+        let bd = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut black = None;
+        unsafe { self.device.CreateTexture2D(&bd, Some(&init), Some(&mut black))? };
+        black.ok_or_else(|| anyhow::anyhow!("sin cuadro negro"))
     }
 
-    /// Manda a convertir la imagen actual para el cuadro `pts`, sin esperar a la GPU, y devuelve la textura donde va a
-    /// quedar. None si ya hay `QUEUED` cuadros esperando: la placa no da abasto y ese cuadro se saltea.
-    pub fn convert(&mut self, pts: i64) -> Result<Option<ID3D11Texture2D>> {
-        if self.queue.len() >= QUEUED {
-            return Ok(None);
+    /// Manda a convertir la imagen actual a una textura del pool, sin esperar a la GPU: `ready` la entrega cuando
+    /// termina. Si la placa va atrasada (`IN_FLIGHT` sin terminar), ese cuadro se saltea.
+    /// Si la imagen no cambió desde la última conversión (`version`), vuelve a mandar esa sin convertirla: el escritorio
+    /// quieto o un juego a menos cuadros por segundo que el video no ocupan a la placa en cada cuadro.
+    pub fn convert(&mut self, pts: i64, version: u64) -> Result<()> {
+        if self.queue.len() >= IN_FLIGHT {
+            return Ok(());
         }
-        let slot = &self.pool[self.next];
+        // El pool avanza solo al convertir: esa imagen sigue intacta hasta que se convierta otra encima.
+        if let Some((_, i)) = self.last.filter(|&(v, _)| v == version) {
+            self.queue.push_back((Some(i), pts));
+            self.last_pts = Some(pts);
+            return Ok(());
+        }
+        let i = self.next;
+        self.next = (self.next + 1) % self.pool.len();
+        let slot = &self.pool[i];
         unsafe {
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -221,42 +238,49 @@ impl Converter {
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             r?;
             self.context.End(&slot.done);
-            // Que la GPU la reciba ya, y no cuando se llene el buffer de comandos.
+            // Que la GPU la empiece ya, no cuando se pregunte si terminó.
             self.context.Flush();
         }
-        self.queue.push_back(Queued { pts, slot: Some(self.next), at: Instant::now() });
-        self.next = (self.next + 1) % POOL;
-        Ok(Some(slot.tex.clone()))
+        self.queue.push_back((Some(i), pts));
+        self.last_pts = Some(pts);
+        self.last = Some((version, i));
+        Ok(())
     }
 
-    /// El cuadro más viejo de los que esperan (textura y `pts`), si ya está listo para el encoder: no uno a medio
-    /// convertir, porque hay encoders (sospecha con AMD) que lo leerían así y grabarían cuadros vacíos (verdes), salvo
-    /// que la placa no avise en `GIVE_UP`. Error si se perdió la placa.
-    pub fn take(&mut self) -> Result<Option<(ID3D11Texture2D, i64)>> {
-        let Some(q) = self.queue.front() else { return Ok(None) };
-        let tex = match q.slot {
-            None => self.black.clone(),
-            Some(i) => {
-                let slot = &self.pool[i];
-                let mut done = BOOL(0);
-                let size = std::mem::size_of::<BOOL>() as u32;
-                // Sin DONOTFLUSH: si no terminó, manda a la GPU lo que quedó en el buffer de comandos. Con DONOTFLUSH, en
-                // una RTX 2060 las conversiones figuraban terminadas recién unos 50 ms después.
-                unsafe { self.context.GetData(&slot.done, Some(&mut done as *mut BOOL as *mut _), size, 0)? };
-                if !done.as_bool() {
-                    if q.at.elapsed() < GIVE_UP {
-                        return Ok(None);
-                    }
-                    if !std::mem::replace(&mut self.gave_up, true) {
-                        log("la placa no avisa que terminó de convertir una imagen: pasa al encoder igual después de 500 ms");
-                    }
-                }
-                slot.tex.clone()
-            }
-        };
-        let pts = q.pts;
+    /// El cuadro más viejo de la fila, si ya está escrito. Nunca entrega una imagen a medio convertir: hay encoders
+    /// (sospecha con AMD) que la leen sin esperar a la conversión y graban cuadros vacíos (verdes).
+    pub fn ready(&self) -> Result<Option<Ready>> {
+        let Some(&(slot, pts)) = self.queue.front() else { return Ok(None) };
+        // El negro se crea antes de ponerlo en la fila.
+        let Some(i) = slot else { return Ok(self.black.clone().map(|tex| Ready { tex, pts, converted: false })) };
+        let s = &self.pool[i];
+        let mut done = BOOL(0);
+        let size = std::mem::size_of::<BOOL>() as u32;
+        unsafe { self.context.GetData(&s.done, Some(&mut done as *mut BOOL as *mut _), size, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)? };
+        Ok(done.as_bool().then(|| Ready { tex: s.tex.clone(), pts, converted: true }))
+    }
+
+    /// El pts del último cuadro encolado (aunque ya se haya entregado): quien convierte lo consulta para no
+    /// encolar dos veces el mismo cuadro (la conversión temprana del que sigue y la de su cuadro, por ejemplo).
+    pub fn last_enqueued(&self) -> Option<i64> {
+        self.last_pts
+    }
+
+    /// Cuadros en la fila (mandados a convertir y todavía sin pasar al encoder).
+    #[cfg(feature = "devtools")]
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// La fila está llena: el próximo `convert` o `black` saltea su cuadro.
+    #[cfg(feature = "devtools")]
+    pub fn full(&self) -> bool {
+        self.queue.len() >= IN_FLIGHT
+    }
+
+    /// Saca de la fila el cuadro que entregó `ready`.
+    pub fn pop(&mut self) {
         self.queue.pop_front();
-        Ok(Some((tex, pts)))
     }
 
     /// Brillo promedio de la imagen capturada y de la convertida, para el log: muestra en qué paso se

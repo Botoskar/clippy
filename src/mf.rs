@@ -11,7 +11,7 @@ pub const RATE: i64 = 48_000;
 /// Bytes de una muestra estéreo (dos canales de 16 bits).
 pub const FRAME_BYTES: usize = 4;
 /// AAC de los clips y las exportaciones: 192 kbps.
-const AAC_BYTES_PER_SECOND: u32 = 24_000;
+pub const AAC_BYTES_PER_SECOND: u32 = 24_000;
 
 /// El formato de audio de Clippy para WASAPI (Windows convierte el del dispositivo a este).
 pub const WAVE_FORMAT: WAVEFORMATEX = WAVEFORMATEX {
@@ -44,7 +44,8 @@ impl Mf {
     pub fn init() -> Mf {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+            // Sin los sockets (MFSTARTUP_FULL los inicia para fuentes de red): Clippy solo lee y escribe archivos.
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
             Mf { com }
         }
     }

@@ -41,6 +41,64 @@ impl From<CaptureMode> for &'static str {
     }
 }
 
+/// Con qué codificador se graba. En config.json se guarda como "h264" / "av1".
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[serde(from = "String", into = "&'static str")]
+pub enum Codec {
+    /// El de siempre: se reproduce en cualquier PC, celular, Discord o WhatsApp.
+    #[default]
+    H264,
+    /// HEVC por hardware: pesa menos que H.264 (para reproducirlo puede hacer falta su extensión).
+    Hevc,
+    /// AV1 por hardware: mismo video pesa bastante menos. Si la placa no tiene, graba H.264.
+    Av1,
+}
+
+impl From<String> for Codec {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "av1" => Codec::Av1,
+            "hevc" => Codec::Hevc,
+            _ => Codec::H264,
+        }
+    }
+}
+
+impl From<Codec> for &'static str {
+    fn from(c: Codec) -> Self {
+        match c {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+            Codec::Av1 => "av1",
+        }
+    }
+}
+
+/// Con H.265 se codifica a este porcentaje de los Mbps de la calidad elegida: la misma imagen que H.264.
+const HEVC_PERCENT: u32 = 65;
+/// Con AV1 igual (de fábrica la eficiencia de AV1 es algo mejor que la de HEVC; validar con tools/medir.ps1).
+const AV1_PERCENT: u32 = 60;
+
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+            Codec::Av1 => "AV1",
+        }
+    }
+
+    /// Bitrate (bits por segundo) para la calidad elegida en Mbps.
+    pub fn bitrate(self, quality_mbps: u32) -> u32 {
+        let percent = match self {
+            Codec::H264 => 100,
+            Codec::Hevc => HEVC_PERCENT,
+            Codec::Av1 => AV1_PERCENT,
+        };
+        quality_mbps * percent * 10_000
+    }
+}
+
 /// Duración del clip que se puede elegir. El máximo real de cada PC sale de su RAM (`max_seconds`).
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 600;
@@ -65,9 +123,14 @@ pub struct Config {
     pub hotkey_mods: u32,
     pub fps: u32,
     pub bitrate_mbps: u32,
+    /// Codificador de video: H.264 (el de siempre) o AV1 por hardware (clips más livianos).
+    pub codec: Codec,
     /// Lado corto del video en px (720, 1080, 1440), con la forma del monitor y sin pasar de su resolución; 0 = la del
     /// monitor.
     pub resolution: u32,
+    /// Monitor que se graba ("\\.\DISPLAY2", como lo nombra Windows); vacío = automático (el del juego o el
+    /// de la ventana activa). Si ese monitor no está conectado, también automático.
+    pub monitor: String,
     /// Audio del juego (el proceso en pantalla completa que se detecta solo, ver `game`).
     pub game_audio: bool,
     pub game_volume: u32,
@@ -82,6 +145,8 @@ pub struct Config {
     /// Dibujar el cursor del mouse en el video (apagado por defecto; ver `cursor_on`).
     pub cursor: bool,
     pub sound_on_save: bool,
+    /// Notificación de Windows con cada clip guardado (un clic la abre en el editor).
+    pub notify_on_save: bool,
     /// Atajo global para pausar/reanudar la grabación (vk 0 = sin asignar).
     pub toggle_vk: u32,
     pub toggle_mods: u32,
@@ -137,6 +202,7 @@ impl Default for Config {
             hotkey_mods: 0,
             fps: 60,
             bitrate_mbps: 30, // "Media"
+            codec: Codec::H264,
             resolution: 0,
             game_audio: true,
             game_volume: 100,
@@ -148,6 +214,7 @@ impl Default for Config {
             capture_mode: CaptureMode::Screen,
             cursor: false,
             sound_on_save: true,
+            notify_on_save: true,
             toggle_vk: 0,
             toggle_mods: 0,
             editor_vk: 0,
@@ -155,6 +222,7 @@ impl Default for Config {
             folder_vk: 0,
             folder_mods: 0,
             language: Language::Auto,
+            monitor: String::new(),
         }
     }
 }
@@ -170,9 +238,17 @@ pub fn fit_short(full: (u32, u32), short: u32) -> (u32, u32) {
 }
 
 impl Config {
-    /// Valores que obligan a reiniciar la captura de video si cambian (se pierde el buffer).
-    pub fn video_params(&self) -> (bool, u32, u32, u32) {
-        (self.enabled, self.fps, self.bitrate_mbps, self.resolution)
+    /// Valores que obligan a reiniciar la captura de video si cambian (se pierde el buffer). El monitor también:
+    /// así el video toma la resolución del monitor elegido (la captura lo sigue en la Fase 2).
+    pub fn video_params(&self) -> (bool, u32, u32, u32, Codec, String) {
+        (
+            self.enabled,
+            self.fps,
+            self.bitrate_mbps,
+            self.resolution,
+            self.codec,
+            self.monitor.clone(),
+        )
     }
 
     /// Tamaño del video (pares) para un monitor que se grabaría a `full`, con la resolución elegida.
@@ -194,7 +270,7 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        if !matches!(self.fps, 30 | 60 | 120) {
+        if !matches!(self.fps, 30 | 60 | 120 | 240) {
             self.fps = 60;
         }
         self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_MBPS, MAX_MBPS);
@@ -241,7 +317,13 @@ impl Config {
     pub fn typical_ram_mb(&self) -> u32 {
         let channels = self.game_audio as u32 + self.desktop_audio as u32 + self.mic_audio as u32;
         let audio = channels * self.seconds * (AUDIO_BYTES_PER_SEC / 1000) as u32 / 1000;
-        let video = self.bitrate_mbps * self.seconds / 80;
+        // A más cuadros por segundo, más se acerca el encoder al bitrate elegido (menos margen se descuenta).
+        let frac = match self.fps {
+            240 => 5,
+            120 => 7,
+            _ => 10,
+        };
+        let video = self.bitrate_mbps * self.seconds / 8 / frac;
         (40 + audio + video).div_ceil(10) * 10
     }
 

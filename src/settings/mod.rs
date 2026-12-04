@@ -67,6 +67,8 @@ struct SettingsApp {
     main_running: bool,
     /// Con qué graba la grabadora y por qué no puede.
     recorder: Status,
+    /// Monitores conectados (nombre de Windows, cómo se muestra), para elegir cuál grabar.
+    monitors: Vec<(String, String)>,
     /// Avisa cuando cambia algo afuera (config, clips, la grabadora): no se sondea.
     watcher: Watcher,
     mtime: Option<SystemTime>,
@@ -117,6 +119,7 @@ impl SettingsApp {
             autostart: autostart::enabled(),
             main_running: false,
             recorder: Status::default(),
+            monitors: crate::record::screen::monitors().into_iter().map(|m| (m.name, m.label)).collect(),
             watcher,
             mtime: config::config_mtime(),
             clips: (0, None),

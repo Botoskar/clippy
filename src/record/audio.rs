@@ -5,14 +5,14 @@
 //!
 //! Se captura en el formato del dispositivo (float, con sus canales) y Clippy lo baja a estéreo:
 //! la conversión de Windows de 5.1/7.1 a estéreo atenúa el sonido 10 dB o más.
-//! Se guarda en RAM como PCM 48 kHz estéreo y se mezcla/comprime a AAC recién al guardar.
+//! Cada canal queda como PCM 48 kHz estéreo solo hasta que se mezcla (`track`, un cuarto de segundo detrás del
+//! presente): lo que guarda el buffer del clip ya es AAC.
 //!
 //! Cada captura lee sus paquetes en un hilo propio apenas llegan (cada 10 ms). La captura por proceso guarda
 //! muy poco audio: leída desde el hilo de video, a 30 fps (cada 33 ms) Windows tiraba paquetes sin avisar y
 //! el clip salía entrecortado.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -22,10 +22,10 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_TIME_CRITICAL,
+    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForMultipleObjects, THREAD_PRIORITY_TIME_CRITICAL,
 };
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 
-use crate::i18n::tr;
 use crate::mf::{frames_at, RATE};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -45,14 +45,30 @@ pub struct Audio {
     pub source: Source,
     pub device_id: String,
     shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Lo que comparten la captura y su hilo.
-#[derive(Default)]
 struct Shared {
     /// Paquetes leídos que todavía no pasaron al buffer, y el error si la lectura se cortó.
     read: Mutex<(Vec<Packet>, Option<anyhow::Error>)>,
-    stop: AtomicBool,
+    /// Despierta al hilo para que cierre (sin esperar a su próxima vuelta).
+    stop: Event,
+}
+
+/// Un evento de Windows, cerrado al soltarlo.
+struct Event(HANDLE);
+
+// Un HANDLE de evento se puede usar desde cualquier hilo.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 /// Un paquete de WASAPI ya en estéreo (None = silencio), con su marca QPC (0 si no trae).
@@ -118,19 +134,22 @@ impl Audio {
     pub fn open(source: Source) -> Result<Self> {
         let client = unsafe { Client::open(&source)? };
         let device_id = client.device_id.clone();
-        let shared = Arc::new(Shared::default());
+        let stop = Event(unsafe { CreateEventW(None, false, false, PCWSTR::null())? });
+        let shared = Arc::new(Shared { read: Mutex::default(), stop });
         let s = shared.clone();
-        std::thread::Builder::new().name("audio".into()).spawn(move || unsafe {
+        let thread = std::thread::Builder::new().name("audio".into()).spawn(move || unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             // Solo espera eventos y baja cada paquete a estéreo: la prioridad no le suma CPU, solo
             // hace que llegue a tiempo aunque el juego ocupe el procesador.
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-            #[cfg(feature = "devtools")]
-            crate::devtools::crash_at("audio");
             let mut got = Vec::new();
-            while !s.stop.load(Ordering::Relaxed) {
+            loop {
+                #[cfg(feature = "devtools")]
+                crate::devtools::crash_at("audio");
                 // Con tope: la captura por proceso no avisa nada mientras el juego está callado.
-                WaitForSingleObject(client.event, 100);
+                if WaitForMultipleObjects(&[client.event, s.stop.0], false, 100).0 == WAIT_OBJECT_0.0 + 1 {
+                    break;
+                }
                 let r = client.read(&mut got);
                 let mut read = s.read.lock().unwrap();
                 read.0.append(&mut got);
@@ -144,7 +163,7 @@ impl Audio {
                 CoUninitialize();
             }
         })?;
-        Ok(Self { source, device_id, shared })
+        Ok(Self { source, device_id, shared, thread: Some(thread) })
     }
 
     /// Pasa al buffer los paquetes que leyó el hilo, ubicados en la línea de tiempo según su marca QPC.
@@ -162,9 +181,15 @@ impl Audio {
 }
 
 impl Drop for Audio {
+    /// Despierta al hilo y espera a que cierre el cliente: así no quedan hilos ni handles de WASAPI vivos después de
+    /// cerrar la grabadora o de cambiar de fuente. Tarda lo que tarda `IAudioClient::Stop` (no la vuelta de 100 ms).
     fn drop(&mut self) {
-        // El hilo lo ve en su próxima vuelta (10 ms, o 100 ms si no suena nada) y cierra el cliente.
-        self.shared.stop.store(true, Ordering::Relaxed);
+        unsafe {
+            let _ = SetEvent(self.shared.stop.0);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -325,7 +350,7 @@ unsafe fn activate_process(pid: u32, include: bool) -> Result<IAudioClient> {
     )?;
     // Esto corre en el hilo de video: si Windows no contesta enseguida, se sigue sin este audio
     // (se reintenta en unos segundos) en vez de congelar la grabación.
-    rx.recv_timeout(Duration::from_secs(1)).map_err(|_| anyhow!(tr!(
+    rx.recv_timeout(Duration::from_secs(1)).map_err(|_| anyhow!(crate::i18n::tr!(
         "la captura de audio por proceso no respondió",
         "per-process audio capture didn't respond",
         "a captura de áudio por processo não respondeu"
@@ -368,74 +393,173 @@ pub fn capture_devices() -> Vec<(String, String)> {
                 .OpenPropertyStore(STGM_READ)
                 .and_then(|ps| ps.GetValue(&PKEY_Device_FriendlyName))
                 .map(|p| p.to_string())
-                .unwrap_or_else(|_| tr!("Micrófono", "Microphone", "Microfone").into());
+                .unwrap_or_else(|_| crate::i18n::tr!("Micrófono", "Microphone", "Microfone").into());
             v.push((id, name));
         }
     }
     v
 }
 
-/// Id del dispositivo de salida por defecto (para detectar si el usuario cambió de auriculares).
-pub fn current_default_id() -> String {
-    unsafe { default_device().map(|d| device_id(&d)).unwrap_or_default() }
+/// El dispositivo de salida por defecto, para ver cada tanto si el usuario cambió de auriculares (sin crear el
+/// enumerador de Windows en cada consulta).
+pub struct DefaultOutput(Option<IMMDeviceEnumerator>);
+
+impl DefaultOutput {
+    pub fn new() -> Self {
+        Self(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() })
+    }
+
+    /// Id del dispositivo de ahora (vacío si no se sabe).
+    pub fn id(&self) -> String {
+        let Some(en) = &self.0 else { return String::new() };
+        unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole).map(|d| device_id(&d)).unwrap_or_default() }
+    }
 }
 
-/// Buffer circular de PCM estéreo intercalado. `start` = índice de frame (desde t0) de data[0].
+/// Frames por bloque de sonido: se cierran de a un segundo.
+const BLOCK: usize = RATE as usize;
+
+/// Un tramo del buffer: silencio (solo cuánto dura) o sonido (PCM estéreo intercalado, que no se modifica más).
+enum Block {
+    Silence(usize),
+    Sound(Arc<[i16]>),
+}
+
+impl Block {
+    fn frames(&self) -> usize {
+        match self {
+            Block::Silence(n) => *n,
+            Block::Sound(s) => s.len() / 2,
+        }
+    }
+}
+
+/// Buffer de audio de un canal (PCM estéreo de 48 kHz) en bloques, hasta que se mezcla: el silencio no ocupa memoria y
+/// descartar lo viejo suelta bloques enteros. Las posiciones son frames desde t0.
 #[derive(Default)]
 pub struct AudioBuf {
-    pub start: i64,
-    pub data: VecDeque<i16>,
+    /// Dónde empieza lo guardado.
+    start: i64,
+    /// Bloques cerrados, con el frame donde empieza cada uno.
+    blocks: VecDeque<(i64, Block)>,
+    /// El sonido que todavía no completa un bloque: va a continuación del último.
+    tail: Vec<i16>,
 }
 
 impl AudioBuf {
+    /// Dónde termina el último bloque cerrado (y empieza `tail`).
+    fn closed_end(&self) -> i64 {
+        self.blocks.back().map_or(self.start, |(at, b)| at + b.frames() as i64)
+    }
+
     pub fn end(&self) -> i64 {
-        self.start + (self.data.len() / 2) as i64
+        self.closed_end() + (self.tail.len() / 2) as i64
+    }
+
+    /// Cierra `tail` como bloque de sonido.
+    fn close(&mut self) {
+        if !self.tail.is_empty() {
+            let at = self.closed_end();
+            self.blocks.push_back((at, Block::Sound(std::mem::take(&mut self.tail).into())));
+        }
+    }
+
+    fn silence(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        self.close();
+        match self.blocks.back_mut() {
+            Some((_, Block::Silence(n))) => *n += frames,
+            _ => {
+                let at = self.closed_end();
+                self.blocks.push_back((at, Block::Silence(frames)));
+            }
+        }
+    }
+
+    fn sound(&mut self, samples: &[i16]) {
+        if self.tail.is_empty() {
+            self.tail.reserve_exact(BLOCK * 2);
+        }
+        self.tail.extend_from_slice(samples);
+        if self.tail.len() >= BLOCK * 2 {
+            self.close();
+        }
     }
 
     pub fn push_at(&mut self, pos: i64, samples: Option<&[i16]>, frames: usize) {
-        if self.data.is_empty() {
+        if self.blocks.is_empty() && self.tail.is_empty() {
             self.start = pos;
         }
         let end = self.end();
         let mut skip = 0usize;
         if pos > end + RATE / 100 {
-            // Hueco (no sonaba nada): rellenar con silencio para mantener la sincronía.
-            let gap = (pos - end) as usize;
-            self.data.extend(std::iter::repeat_n(0, gap * 2));
+            // Hueco (no sonaba nada): silencio para mantener la sincronía.
+            self.silence((pos - end) as usize);
         } else if pos < end - RATE / 50 {
             // Vamos adelantados: descartar la parte superpuesta.
             skip = ((end - pos) as usize).min(frames);
         }
         match samples {
-            Some(s) => self.data.extend(s[skip * 2..].iter().copied()),
-            None => self.data.extend(std::iter::repeat_n(0, (frames - skip) * 2)),
+            Some(s) => self.sound(&s[skip * 2..]),
+            None => self.silence(frames - skip),
         }
     }
 
+    /// Descarta los bloques que terminan antes de `frame` (el que lo contiene queda entero).
     pub fn trim_before(&mut self, frame: i64) {
-        if frame > self.start {
-            let n = ((frame - self.start) as usize).min(self.data.len() / 2);
-            self.data.drain(..n * 2);
-            self.start += n as i64;
+        while let Some((at, b)) = self.blocks.front() {
+            let end = at + b.frames() as i64;
+            if end > frame {
+                break;
+            }
+            self.start = end;
+            self.blocks.pop_front();
         }
     }
 
     /// Suma en `out` (estéreo intercalado, que empieza en el frame `from`) lo grabado en ese tramo,
-    /// multiplicado por `gain`. Recorre las dos mitades del buffer circular de corrido.
-    #[inline(never)] // se llama por tramo: copiarlo en cada llamada agranda el exe 3 KB sin ganar nada
+    /// multiplicado por `gain`. El silencio no suma nada.
+    #[inline(never)] // se llama por tramo: copiarlo en cada llamada agranda el exe sin ganar nada
     pub fn mix_into(&self, out: &mut [f32], from: i64, gain: f32) {
-        let skip = (((self.start - from).max(0) * 2) as usize).min(out.len());
-        let mut out = &mut out[skip..];
-        let mut first = ((from - self.start).max(0) * 2) as usize;
-        let (a, b) = self.data.as_slices();
-        for part in [a, b] {
-            let src = part.get(first..).unwrap_or(&[]);
-            first = first.saturating_sub(part.len());
-            let n = src.len().min(out.len());
-            for (o, &s) in out[..n].iter_mut().zip(src) {
-                *o += s as f32 * gain;
+        let to = from + (out.len() / 2) as i64;
+        let first = self.blocks.partition_point(|(at, b)| at + b.frames() as i64 <= from);
+        let sound = self.blocks.range(first..).filter_map(|(at, b)| match b {
+            Block::Sound(s) => Some((*at, &s[..])),
+            Block::Silence(_) => None,
+        });
+        for (at, data) in sound.chain([(self.closed_end(), &self.tail[..])]) {
+            if at >= to {
+                break;
             }
-            out = &mut std::mem::take(&mut out)[n..];
+            let (a, b) = (at.max(from), (at + (data.len() / 2) as i64).min(to));
+            if a >= b {
+                continue;
+            }
+            let src = &data[((a - at) * 2) as usize..((b - at) * 2) as usize];
+            let dst = &mut out[((a - from) * 2) as usize..((b - from) * 2) as usize];
+            for (o, &x) in dst.iter_mut().zip(src) {
+                *o += x as f32 * gain;
+            }
         }
+    }
+
+    /// Memoria que ocupa el sonido guardado (bytes), para medir el rendimiento.
+    #[cfg(feature = "devtools")]
+    pub fn bytes(&self) -> usize {
+        let sound: usize = self.blocks.iter().map(|(_, b)| if let Block::Sound(s) = b { s.len() } else { 0 }).sum();
+        (sound + self.tail.capacity()) * 2
+    }
+
+    /// Frames guardados y el pico (para la prueba de micrófonos).
+    #[cfg(feature = "devtools")]
+    pub fn stats(&self) -> (i64, u16) {
+        let sound = self.blocks.iter().filter_map(|(_, b)| match b {
+            Block::Sound(s) => Some(&s[..]),
+            Block::Silence(_) => None,
+        });
+        let peak = sound.chain([&self.tail[..]]).flatten().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+        (self.end() - self.start, peak)
     }
 }

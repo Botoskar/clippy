@@ -763,6 +763,69 @@ pub fn hint_label(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.add(egui::Label::new(RichText::new(text.into()).size(12.5).color(MUTED)).wrap());
 }
 
+/// Ancho desde el que una fila de ajuste pone la explicación y el control lado a lado (si no, uno arriba del otro).
+const SETTING_SIDE_BY_SIDE: f32 = 600.0;
+
+/// Fila de ajuste: el nombre y qué hace a la izquierda, el control a la derecha. Si no hay ancho, el control va abajo.
+/// El control ocupa una columna fija: los selectores y deslizadores la llenan, los interruptores van a su derecha.
+// La usa la sección «Right now» y el nuevo layout de ajustes (Fase 5, con `pages.rs` de 0.4.11).
+#[allow(dead_code)]
+pub fn setting(ui: &mut egui::Ui, title: &str, about: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
+    let about = about.into();
+    let text = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(title).family(bold()).size(14.5).color(TEXT));
+        if !about.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&about).size(12.5).color(MUTED)).wrap());
+        }
+    };
+    let total = ui.available_width();
+    if total < SETTING_SIDE_BY_SIDE {
+        ui.vertical(|ui| {
+            ui.set_width(total);
+            text(ui);
+            ui.add_space(4.0);
+            add(ui);
+        });
+        return;
+    }
+    let control_w = (total * 0.48).min(440.0);
+    let gap = 28.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(egui::vec2(total - control_w - gap, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(total - control_w - gap);
+            ui.add_space(2.0);
+            text(ui);
+        });
+        ui.add_space(gap);
+        ui.allocate_ui_with_layout(egui::vec2(control_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(control_w);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            add(ui);
+        });
+    });
+}
+
+/// Etiqueta chica con borde (la versión, "Recommended").
+// Para la sección de versión nueva (Fase 5).
+#[allow(dead_code)]
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::none()
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(20.0)
+        .inner_margin(Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| ui.label(RichText::new(text).size(11.5).color(color)))
+        .response
+}
+
+/// Punto de estado (grabando, en pausa, error), con un halo del mismo color: se ve de lejos sin moverse.
+pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 6.5, color.gamma_multiply(0.22));
+    ui.painter().circle_filled(r.center(), 4.0, color);
+}
+
 pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), Sense::click());
     if resp.clicked() {

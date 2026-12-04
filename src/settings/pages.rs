@@ -8,13 +8,27 @@ use crate::app::autostart;
 use crate::app::keys::hotkey_name;
 use crate::app::mode::Mode;
 use crate::app::update;
-use crate::config::{CaptureMode, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS, MIN_SECONDS, RESOLUTIONS};
+use crate::config::{CaptureMode, Codec, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS, MIN_SECONDS, RESOLUTIONS};
 use crate::i18n::{tr, trf, Lang, Language};
 
 /// Calidades de video de un toque (Mbps): baja, media y alta.
 const QUALITY: [u32; 3] = [15, 30, 60];
+
+/// Los códecs que la placa codifica por hardware, preguntados a Windows una sola vez.
+fn codec_options() -> Vec<Codec> {
+    static CODECS: std::sync::OnceLock<Vec<Codec>> = std::sync::OnceLock::new();
+    CODECS
+        .get_or_init(|| {
+            let mut v = supported_codecs();
+            if v.is_empty() {
+                v.push(Codec::H264);
+            }
+            v
+        })
+        .clone()
+}
 use crate::log::app_dir;
-use crate::record::{audio, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
+use crate::record::{audio, screen, supported_codecs, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
 use crate::ui_kit::sound;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::open_folder;
@@ -52,16 +66,19 @@ impl SettingsApp {
             if self.main_running {
                 // Si no puede grabar se ve acá, en todas las páginas, con el motivo (la bandeja avisa una sola vez).
                 let error = self.recorder.error.clone().filter(|_| self.cfg.enabled);
+                // El juego oculto para la captura también es un problema: los clips salen con el escritorio.
+                let hidden = self.recorder.hidden.clone().filter(|_| self.cfg.enabled && error.is_none());
                 ui.horizontal(|ui| {
                     let (txt, col) = if error.is_some() {
                         (tr!("No puede grabar", "Can't record", "Não consegue gravar"), DANGER)
+                    } else if hidden.is_some() {
+                        (tr!("No ve el juego", "Can't see the game", "Não vê o jogo"), DANGER)
                     } else if self.cfg.enabled {
                         (tr!("Grabando", "Recording", "Gravando"), TEXT)
                     } else {
                         (tr!("En pausa", "Paused", "Pausado"), MUTED)
                     };
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, col);
+                    status_dot(ui, col);
                     ui.label(RichText::new(txt).family(bold()).color(col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         toggle(ui, &mut self.cfg.enabled).on_hover_text(if self.cfg.enabled { tr!("Pausar", "Pause", "Pausar") } else { tr!("Reanudar", "Resume", "Retomar") });
@@ -69,6 +86,8 @@ impl SettingsApp {
                 });
                 let sub = if let Some(e) = error {
                     trf!("{e} Clippy vuelve a intentar solo.", "{e} Clippy keeps trying by itself.", "{e} O Clippy tenta de novo sozinho.")
+                } else if let Some(h) = hidden {
+                    h
                 } else if self.cfg.enabled {
                     let (key, secs) = (hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods), fmt_secs(self.cfg.seconds));
                     trf!("{key} guarda los últimos {secs}", "{key} saves the last {secs}", "{key} salva os últimos {secs}")
@@ -160,6 +179,11 @@ impl SettingsApp {
     }
 
     /// Tarjeta principal: la tecla para guardar clips, dibujada como una tecla que se toca para cambiar.
+    /// El juego que se está grabando ahora (solo con la grabadora andando y sin pausa).
+    fn recording_game(&self) -> Option<&str> {
+        self.recorder.game.as_deref().filter(|_| self.main_running && self.cfg.enabled && self.recorder.error.is_none())
+    }
+
     fn clip_key_hero(&mut self, ui: &mut egui::Ui) {
         let a = GlobalAction::SaveClip;
         let (vk, mods) = self.cfg.hotkey(a);
@@ -182,11 +206,18 @@ impl SettingsApp {
                             trf!("Apretá la tecla nueva. {hint}", "Press the new key. {hint}", "Aperte a tecla nova. {hint}")
                         } else {
                             let (key, secs) = (hotkey_name(vk, mods), fmt_secs(self.cfg.seconds));
-                            trf!(
-                                "Apretá {key} en cualquier momento, incluso en el juego, y se guardan los últimos {secs}.",
-                                "Press {key} at any time, even in game, and the last {secs} are saved.",
-                                "Aperte {key} a qualquer momento, até no jogo, e os últimos {secs} são salvos."
-                            )
+                            match self.recording_game() {
+                                Some(g) => trf!(
+                                    "Grabando {g}: apretá {key} en cualquier momento y se guardan los últimos {secs}.",
+                                    "Recording {g}: press {key} at any time and the last {secs} are saved.",
+                                    "Gravando {g}: aperte {key} a qualquer momento e os últimos {secs} são salvos."
+                                ),
+                                None => trf!(
+                                    "Apretá {key} en cualquier momento, incluso en el juego, y se guardan los últimos {secs}.",
+                                    "Press {key} at any time, even in game, and the last {secs} are saved.",
+                                    "Aperte {key} a qualquer momento, até no jogo, e os últimos {secs} são salvos."
+                                ),
+                            }
                         };
                         ui.add(egui::Label::new(RichText::new(sub).color(MUTED)).wrap());
                         let note = match &self.global_note {
@@ -389,16 +420,51 @@ impl SettingsApp {
                 ),
             );
             row(ui, tr!("Cuadros por segundo", "Frames per second", "Quadros por segundo"), LABEL_W, |ui| {
-                seg(ui, &mut self.cfg.fps, &[(30, "30"), (60, "60"), (120, "120")]);
+                seg(ui, &mut self.cfg.fps, &[(30, "30"), (60, "60"), (120, "120"), (240, "240")]);
+            });
+            let codec = if self.cfg.codec == Codec::Av1 { "AV1" } else if self.cfg.codec == Codec::Hevc { "HEVC" } else { "H.264" };
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                trf!(
+                    "Video MP4 ({codec}): se reproduce en cualquier PC, celular, Discord o WhatsApp. A más cuadros, conviene más Mbps.",
+                    "MP4 video ({codec}): plays on any PC, phone, Discord or WhatsApp. More frames, more Mbps recommended.",
+                    "Vídeo MP4 ({codec}): roda em qualquer PC, celular, Discord ou WhatsApp. Mais quadros, mais Mbps recomendados."
+                ),
+            );
+            // Solo se ofrecen los códecs que alguna placa de la PC codifica por hardware.
+            let supported = codec_options();
+            if !supported.contains(&self.cfg.codec) {
+                self.cfg.codec = Codec::H264;
+            }
+            let opts: Vec<(Codec, &str)> = supported.iter().map(|&c| (c, c.label())).collect();
+            row(ui, tr!("Códec", "Codec", "Codec"), LABEL_W, |ui| {
+                if opts.len() > 1 {
+                    seg(ui, &mut self.cfg.codec, &opts);
+                } else {
+                    ui.add(egui::Label::new(RichText::new("H.264").color(TEXT)).truncate());
+                }
             });
             hint(
                 ui,
                 LABEL_W + 8.0,
-                tr!(
-                    "Video MP4 (H.264): se reproduce en cualquier PC, celular, Discord o WhatsApp.",
-                    "MP4 video (H.264): plays on any PC, phone, Discord or WhatsApp.",
-                    "Vídeo MP4 (H.264): roda em qualquer PC, celular, Discord ou WhatsApp."
-                ),
+                match self.cfg.codec {
+                    Codec::Av1 => tr!(
+                        "AV1 pesa bastante menos para la misma imagen, pero necesita una placa con AV1 por hardware (RTX 40 o superior, RX 7000 o superior, Arc) y aparatos nuevos para reproducirlo.",
+                        "AV1 is a lot lighter for the same picture, but needs a card with hardware AV1 (RTX 40 or newer, RX 7000 or newer, Arc) and newer devices to play it back.",
+                        "AV1 pesa bem menos para a mesma imagem, mas precisa de uma placa com AV1 por hardware (RTX 40 ou superior, RX 7000 ou superior, Arc) e aparelhos novos para reproduzir."
+                    ),
+                    Codec::Hevc => tr!(
+                        "HEVC pesa bastante menos que H.264 y casi toda placa moderna lo codifica. Para reproducirlo, Windows o el celular pueden pedir su extensión o app.",
+                        "HEVC is a lot lighter than H.264 and almost every modern card encodes it. To play it back, Windows or the phone may need its extension or app.",
+                        "HEVC pesa bem menos que H.264 e quase toda placa moderna o codifica. Para reproduzir, o Windows ou o celular podem pedir a extensão ou app."
+                    ),
+                    Codec::H264 => tr!(
+                        "El códec de siempre: se reproduce en cualquier lado y la placa lo codifica sin esfuerzo.",
+                        "The long-standing codec: plays everywhere and the card encodes it effortlessly.",
+                        "O codec de sempre: reproduz em qualquer lugar e a placa o codifica sem esforço."
+                    ),
+                },
             );
             self.encoder_row(ui);
             divider(ui);
@@ -423,6 +489,25 @@ impl SettingsApp {
                         "Graba todo lo que se ve en el monitor del juego (sin juego, el de la ventana activa): juegos, escritorio y otras ventanas.",
                         "Records everything on the game's monitor (with no game, the active window's): games, desktop and other windows.",
                         "Grava tudo o que aparece no monitor do jogo (sem jogo, o da janela ativa): jogos, área de trabalho e outras janelas."
+                    )
+                },
+            );
+            divider(ui);
+            row(ui, tr!("Monitor", "Monitor", "Monitor"), LABEL_W, |ui| self.monitor_picker(ui));
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                if self.cfg.monitor.is_empty() {
+                    tr!(
+                        "Automático graba el monitor donde esté el juego y, sin juego, el de la ventana que uses. Elegí uno para grabar siempre ese.",
+                        "Automatic records the monitor your game is on, and with no game, the one with the window you're using. Pick one to always record that monitor.",
+                        "O automático grava o monitor onde estiver o jogo e, sem jogo, o da janela em uso. Escolha um para gravar sempre esse."
+                    )
+                } else {
+                    tr!(
+                        "Graba siempre este monitor, aunque el juego esté en otro. Cambiarlo reinicia la grabación.",
+                        "Always records this monitor, even if the game is on another one. Changing it restarts the recording.",
+                        "Grava sempre este monitor, mesmo que o jogo esteja em outro. Mudá-lo reinicia a gravação."
                     )
                 },
             );
@@ -472,6 +557,41 @@ impl SettingsApp {
                     });
                 });
             });
+        });
+    }
+
+    /// Elegir qué monitor se graba: automático (el del juego) o uno fijo de la lista.
+    fn monitor_picker(&mut self, ui: &mut egui::Ui) {
+        let auto: String = tr!("Automático (monitor del juego)", "Automatic (game's monitor)", "Automático (monitor do jogo)").into();
+        let off: String = tr!("Monitor desconectado (graba automáticamente)", "Disconnected monitor (records automatically)", "Monitor desconectado (grava automaticamente)").into();
+        let current = if self.cfg.monitor.is_empty() {
+            auto.clone()
+        } else {
+            self.monitors
+                .iter()
+                .find(|(n, _)| *n == self.cfg.monitor)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| off.clone())
+        };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, tr!("Actualizar", "Refresh", "Atualizar"), Kind::Secondary)
+                .on_hover_text(tr!("Buscar monitores conectados", "Look for connected monitors", "Procurar monitores conectados"))
+                .clicked()
+            {
+                self.monitors = screen::monitors().into_iter().map(|m| (m.name, m.label)).collect();
+            }
+            egui::ComboBox::from_id_salt("monitor")
+                .width(220.0)
+                .truncate()
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cfg.monitor, String::new(), auto);
+                    for (name, label) in self.monitors.clone() {
+                        ui.selectable_value(&mut self.cfg.monitor, name, label);
+                    }
+                })
+                .response
+                .on_hover_text(current);
         });
     }
 
@@ -638,6 +758,19 @@ impl SettingsApp {
                     }
                 });
             });
+            divider(ui);
+            row(ui, tr!("Aviso al guardar", "Notification on save", "Aviso ao salvar"), LABEL_W, |ui| {
+                toggle(ui, &mut self.cfg.notify_on_save);
+            });
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "Muestra una notificación de Windows con cada clip guardado: la tocás y se abre en el editor. Jugando en pantalla completa, Windows puede dejarla en el centro de notificaciones.",
+                    "Shows a Windows notification with each saved clip: click it to open the editor. While you play in full screen, Windows may keep it in the notification center.",
+                    "Mostra uma notificação do Windows com cada clipe salvo: clique nela para abrir no editor. Jogando em tela cheia, o Windows pode deixá-la na central de notificações."
+                ),
+            );
             divider(ui);
             row(ui, tr!("Iniciar con Windows", "Start with Windows", "Iniciar com o Windows"), LABEL_W, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

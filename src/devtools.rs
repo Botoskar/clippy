@@ -6,6 +6,10 @@
 //!   Con `CLIPPY_TEST_STALL=<segundos>`, pasado ese tiempo la captura se traba (la duplicación se pierde apenas se abre).
 //! - `--test-mic`: cuánto audio entrega cada micrófono en 3 s.
 //! - `--test-download`: descarga la versión publicada como el botón "Actualizar".
+//! - `--test-soak <minutos> <carpeta> [escenario] [segundos entre clips]`: graba un rato largo midiéndose a sí mismo y
+//!   escribe un informe de rendimiento y fugas (ver `perf`).
+//! - `--test-restart [vueltas] <carpeta>`: arranca y cierra la grabadora varias veces en el mismo proceso y cuenta los
+//!   hilos y handles que quedan después de cada vuelta (ver `perf::restart`).
 //! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session`, `--test-ui`, `--test-copy`, `--test-drop`: ver `editor::devtools`.
 //! - `--test-fullscreen <ancho>x<alto> <segundos> [alttab] [carga[=<pasadas>]]`: un juego de mentira en pantalla
 //!   completa exclusiva (D3D11, cambia el modo de video como una resolución estirada) que cambia de color en cada
@@ -33,6 +37,12 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     if let Some(i) = at(crate::app::devtools::TEST_HOTKEYS) {
         return Some(crate::app::devtools::test_hotkeys(&args[i + 1..]));
+    }
+    if let Some(i) = at("--test-soak") {
+        return Some(crate::perf::soak(&args[i + 1..]));
+    }
+    if let Some(i) = at("--test-restart") {
+        return Some(crate::perf::restart(&args[i + 1..]));
     }
     if at("--test-mic").is_some() {
         return Some(test_mic());
@@ -87,8 +97,8 @@ fn test_mic() -> i32 {
                     std::thread::sleep(Duration::from_millis(50));
                     let _ = a.poll(&mut buf, t0);
                 }
-                let peak = buf.data.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-                println!("{name}: {} muestras, pico {peak}", buf.data.len() / 2);
+                let (frames, peak) = buf.stats();
+                println!("{name}: {} muestras, pico {}", frames, peak as i16 as i32);
             }
             Err(e) => println!("{name}: error {e}"),
         }
@@ -110,6 +120,28 @@ fn set_mode(size: Option<(u32, u32)>) -> windows::Win32::Graphics::Gdi::DISP_CHA
     unsafe { ChangeDisplaySettingsW(dm.as_ref().map(|d| d as *const _), CDS_FULLSCREEN) }
 }
 
+/// La configuración de una prueba de grabación: la de `config.json`, guardando en `dir`, sin el sonido de guardado
+/// y con lo que cambie `scenario` (game|desktop|mic|juegos|cursor|hevc|av1 o una resolución).
+pub fn test_config(dir: std::path::PathBuf, scenario: Option<&str>) -> crate::config::Config {
+    let mut cfg = crate::config::load();
+    cfg.output_dir = dir;
+    cfg.sound_on_save = false;
+    match scenario {
+        Some("game") => (cfg.game_audio, cfg.desktop_audio) = (true, false),
+        Some("desktop") => (cfg.game_audio, cfg.desktop_audio) = (false, true),
+        Some("mic") => (cfg.game_audio, cfg.desktop_audio, cfg.mic_audio) = (false, false, true),
+        Some("juegos") => cfg.capture_mode = crate::config::CaptureMode::GamesOnly,
+        Some("cursor") => cfg.cursor = true,
+        Some("hevc") => cfg.codec = crate::config::Codec::Hevc,
+        Some("h264") => cfg.codec = crate::config::Codec::H264,
+        Some("av1") => cfg.codec = crate::config::Codec::Av1,
+        // Un número: la resolución del clip (lado corto en px).
+        Some(r) if r.parse::<u32>().is_ok() => cfg.resolution = r.parse().unwrap(),
+        _ => {}
+    }
+    cfg
+}
+
 fn test_mode(args: &[String]) -> i32 {
     // Como la bandeja: la captura en 16 bits de un monitor en HDR lo pide.
     unsafe {
@@ -117,19 +149,7 @@ fn test_mode(args: &[String]) -> i32 {
     }
     let wait: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(8);
     let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let mut cfg = crate::config::load();
-    cfg.output_dir = dir;
-    cfg.sound_on_save = false;
-    match args.get(2).map(|s| s.as_str()) {
-        Some("game") => (cfg.game_audio, cfg.desktop_audio) = (true, false),
-        Some("desktop") => (cfg.game_audio, cfg.desktop_audio) = (false, true),
-        Some("mic") => (cfg.game_audio, cfg.desktop_audio, cfg.mic_audio) = (false, false, true),
-        Some("juegos") => cfg.capture_mode = crate::config::CaptureMode::GamesOnly,
-        Some("cursor") => cfg.cursor = true,
-        // Un número: la resolución del clip (lado corto en px).
-        Some(r) if r.parse::<u32>().is_ok() => cfg.resolution = r.parse().unwrap(),
-        _ => {}
-    }
+    let cfg = test_config(dir, args.get(2).map(|s| s.as_str()));
     let (tx, rx) = std::sync::mpsc::channel();
     let notify: crate::record::recorder::Notify = Arc::new(move |e| {
         let _ = tx.send(e);
@@ -152,6 +172,8 @@ fn test_mode(args: &[String]) -> i32 {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(crate::record::recorder::Event::Started(d)) => println!("encoder: {d:?}"),
             Ok(crate::record::recorder::Event::Game(g)) => println!("juego: {}", g.as_deref().unwrap_or("ninguno")),
+            // En las pruebas no importa: si el juego quedó tapado para la captura, el clip sale vacío y avisa.
+            Ok(crate::record::recorder::Event::GameHidden(_)) => {}
             Ok(crate::record::recorder::Event::Saved(p)) => {
                 println!("OK {}", p.display());
                 return 0;

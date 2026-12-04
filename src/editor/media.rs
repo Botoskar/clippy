@@ -120,6 +120,8 @@ impl Probe {
             "H.264"
         } else if self.subtype == MFVideoFormat_HEVC {
             "HEVC"
+        } else if self.subtype == MFVideoFormat_AV1 {
+            "AV1"
         } else {
             tr!("otro", "other", "outro")
         }
@@ -978,11 +980,19 @@ impl Frames {
         t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, pack(tw, th))?;
         if r.SetCurrentMediaType(VIDEO, None, &t).is_err() {
-            if r.GetNativeMediaType(VIDEO, 0).and_then(|t| t.GetGUID(&MF_MT_SUBTYPE)).ok() == Some(MFVideoFormat_HEVC) {
+            let native = r.GetNativeMediaType(VIDEO, 0).and_then(|t| t.GetGUID(&MF_MT_SUBTYPE)).ok();
+            if native == Some(MFVideoFormat_HEVC) {
                 bail!(tr!(
                     "para recodificar clips HEVC hace falta instalar \"Extensiones de video HEVC\" (Microsoft Store)",
                     "re-encoding HEVC clips needs \"HEVC Video Extensions\" (Microsoft Store)",
                     "para recodificar clipes HEVC é preciso instalar \"Extensões de Vídeo HEVC\" (Microsoft Store)"
+                ));
+            }
+            if native == Some(MFVideoFormat_AV1) {
+                bail!(tr!(
+                    "para recodificar clips AV1 hace falta el decodificador AV1: en Windows 10, instalá \"Extensiones de video AV1\" (Microsoft Store)",
+                    "re-encoding AV1 clips needs the AV1 decoder: on Windows 10, install \"AV1 Video Extension\" (Microsoft Store)",
+                    "para recodificar clipes AV1 é preciso o decodificador AV1: no Windows 10, instale \"Extensões de Vídeo AV1\" (Microsoft Store)"
                 ));
             }
             let name = c.name();

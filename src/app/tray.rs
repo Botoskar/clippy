@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::*;
@@ -17,7 +18,7 @@ use super::autostart;
 use super::hotkeys::Hotkeys;
 use super::keys::hotkey_name;
 use super::status::{self, Status};
-use super::mode::{tray_class, tray_mutex, Mode, Window, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE};
+use super::mode::{tray_class, tray_mutex, tray_running, Mode, Window, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE, WM_VERSION};
 use super::update;
 use crate::config::{self, Config, GlobalAction};
 use crate::i18n::{tr, trf};
@@ -49,17 +50,24 @@ struct App {
     icon_on: HICON,
     icon_off: HICON,
     hotkeys: Hotkeys,
-    /// Con qué graba y por qué no puede (lo muestra también la ventana principal).
+    /// Con qué graba, qué juego y por qué no puede (lo muestra también la ventana principal).
     status: Status,
-    /// Juego detectado por la grabadora (para el tooltip).
-    game: Option<String>,
+    /// Clip de la última notificación: un clic en ella lo abre en el editor (None: las otras abren Clippy).
+    balloon_clip: Option<std::path::PathBuf>,
 }
 
 /// `background`: arrancar sin abrir la ventana (inicio automático con Windows).
 pub fn run(background: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // Una sola instancia: si ya está corriendo, abrir sus ajustes.
+        // Una sola instancia: si ya está corriendo una versión anterior desde otro .exe, este la reemplaza; si no,
+        // se abren sus ajustes. Se mira antes de tomar el candado: tenerlo abierto haría creer que la vieja sigue.
+        if tray_running() {
+            if !update::replace_running() {
+                open_settings();
+            }
+            return;
+        }
         let _mutex = CreateMutexW(None, true, &tray_mutex());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             open_settings();
@@ -106,7 +114,7 @@ pub fn run(background: bool) {
             icon_off: icon::hicon(size, false),
             hotkeys: Hotkeys::new(hwnd),
             status: Status::default(),
-            game: None,
+            balloon_clip: None,
         };
         app.tray(NIM_ADD);
         status::save(&app.status);
@@ -174,8 +182,7 @@ impl App {
             // La nueva casi siempre graba con la misma placa: dejarla escrita evita que Ajustes esconda «Codifica con»
             // y la vuelva a mostrar (si arranca con otra, `Started` lo corrige). En pausa no graba con nada.
             let device = self.status.device.clone().filter(|_| self.cfg.enabled);
-            self.set_status(Status { device, error: None });
-            self.game = None;
+            self.set_status(Status { device, error: None, ..self.status.clone() });
             if self.cfg.enabled {
                 self.rec = Some(Recorder::start(self.cfg.clone(), notifier(self.hwnd)));
             }
@@ -220,8 +227,11 @@ impl App {
         if self.cfg.enabled {
             let (key, secs) = (hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods), fmt_secs(self.cfg.seconds));
             let mut t = trf!("Clippy · grabando · {key} guarda {secs}", "Clippy · recording · {key} saves {secs}", "Clippy · gravando · {key} salva {secs}");
-            if let Some(g) = &self.game {
+            if let Some(g) = &self.status.game {
                 t.push_str(&trf!(" · juego: {g}", " · game: {g}", " · jogo: {g}"));
+            }
+            if self.status.hidden.is_some() {
+                t.push_str(tr!(" · no se ve el juego", " · can't see the game", " · não se vê o jogo"));
             }
             t
         } else {
@@ -249,15 +259,44 @@ impl App {
         }
     }
 
-    fn balloon(&self, title: &str, text: &str, warn: bool) {
+    fn balloon(&mut self, title: &str, text: &str, warn: bool) {
+        self.balloon_clip = None;
+        self.notify(title, text, if warn { NIIF_WARNING } else { NIIF_INFO });
+    }
+
+    fn notify(&self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
         let mut n = self.nid();
         n.uFlags = NIF_INFO;
         set_wstr(&mut n.szInfoTitle, title);
         set_wstr(&mut n.szInfo, text);
-        n.dwInfoFlags = if warn { NIIF_WARNING } else { NIIF_INFO };
+        n.dwInfoFlags = flags;
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
         }
+    }
+
+    /// Avisa que se guardó `clip`. Sin el sonido de Windows: el de Clippy ya sonó (si está prendido).
+    fn saved(&mut self, clip: std::path::PathBuf) {
+        if !self.cfg.notify_on_save {
+            return;
+        }
+        let secs = fmt_secs(self.cfg.seconds);
+        let open = tr!("Tocá acá para abrirlo en el editor.", "Click here to open it in the editor.", "Clique aqui para abri-lo no editor.");
+        match &self.status.hidden {
+            Some(why) => {
+                let title = tr!("Clip guardado sin el juego", "Clip saved without the game", "Clipe salvo sem o jogo");
+                self.notify(&title, &format!("{why} {open}"), NIIF_WARNING | NIIF_NOSOUND);
+            }
+            None => {
+                let title = tr!("Clip guardado", "Clip saved", "Clipe salvo");
+                let what = match &self.status.game {
+                    Some(g) => trf!("{g} · últimos {secs}", "{g} · last {secs}", "{g} · últimos {secs}"),
+                    None => trf!("Últimos {secs}", "Last {secs}", "Últimos {secs}"),
+                };
+                self.notify(&title, &format!("{what}. {open}"), NIIF_INFO | NIIF_NOSOUND);
+            }
+        }
+        self.balloon_clip = Some(clip);
     }
 
     fn save_clip(&self) {
@@ -284,19 +323,29 @@ impl App {
     fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::Started(d) => {
-                self.set_status(Status { device: Some(d), error: None });
+                self.set_status(Status { device: Some(d), error: None, ..self.status.clone() });
                 self.tray(NIM_MODIFY);
             }
-            Event::Game(g) => {
-                self.game = g;
+            Event::Game(game) => {
+                self.set_status(Status { game, ..self.status.clone() });
                 self.tray(NIM_MODIFY);
             }
-            Event::Saved(_) => {} // el sonido lo reproduce la grabadora al instante
+            // El sonido lo reproduce la grabadora al instante; acá, la notificación.
+            Event::Saved(p) => self.saved(p),
+            Event::GameHidden(hidden) => {
+                // El globo sale al dejar de verse el juego, no si cambia el motivo ni en cada reintento.
+                let new = self.status.hidden.is_none() && hidden.is_some();
+                self.set_status(Status { hidden: hidden.clone(), ..self.status.clone() });
+                self.tray(NIM_MODIFY);
+                if let Some(why) = hidden.filter(|_| new) {
+                    self.balloon(tr!("Clippy no ve el juego", "Clippy can't see the game", "O Clippy não vê o jogo"), &why, true);
+                }
+            }
             Event::SaveFailed(e) => self.balloon(tr!("No se pudo guardar el clip", "Couldn't save the clip", "Não foi possível salvar o clipe"), &e, true),
             Event::Error(e) => {
                 // El globo sale al pasar de grabar a error, no si cambia el motivo mientras se reintenta.
                 let new = self.status.error.is_none();
-                self.set_status(Status { device: None, error: Some(e.clone()) });
+                self.set_status(Status { device: None, error: Some(e.clone()), ..self.status.clone() });
                 self.tray(NIM_MODIFY);
                 if new {
                     self.balloon(
@@ -398,6 +447,11 @@ fn run_command(id: usize) {
 fn run_action(action: GlobalAction) {
     match action {
         GlobalAction::SaveClip => {
+            // Cuánto esperó el atajo en la cola: si es mucho, el bucle de la bandeja estuvo trabado.
+            unsafe {
+                let queued = GetTickCount().wrapping_sub(GetMessageTime() as u32);
+                log(&format!("guardar: llegó el atajo (esperó {queued} ms en la cola de la bandeja)"));
+            }
             with_app(|a| a.save_clip());
         }
         GlobalAction::ToggleRecording => {
@@ -426,7 +480,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_TRAY => {
             match (lp.0 & 0xFFFF) as u32 {
-                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => open_settings(),
+                WM_LBUTTONUP => open_settings(),
+                // Un clic en la notificación abre el clip que avisó en el editor; las otras, los ajustes.
+                NIN_BALLOONUSERCLICK => match with_app(|a| a.balloon_clip.take()).flatten() {
+                    Some(clip) => Mode::Editor(Some(clip)).launch(),
+                    None => open_settings(),
+                },
                 WM_RBUTTONUP => show_menu(hwnd),
                 _ => {}
             }
@@ -455,6 +514,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        // La versión de esta grabadora (la pregunta un .exe más nuevo antes de reemplazarla; ver `replace_running`).
+        WM_VERSION => LRESULT(update::version_code(update::current()) as isize),
         WM_RELOAD => {
             let cfg = config::load();
             with_app(|a| a.apply(cfg, false));

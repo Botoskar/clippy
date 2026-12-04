@@ -29,9 +29,10 @@ pub fn write_file(name: &str, contents: &str) -> std::io::Result<()> {
 
 fn timestamp() -> String {
     let t = unsafe { GetLocalTime() };
+    // Con milisegundos: así se mide cuánto tarda cada paso (atajo -> grabadora -> clip guardado, ver `perf`).
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
     )
 }
 
@@ -56,8 +57,12 @@ fn open() -> Option<File> {
 }
 
 pub fn log(msg: &str) {
-    if let Some(mut f) = open() {
-        let _ = writeln!(f, "[{}] {}", timestamp(), msg);
+    match open() {
+        Some(mut f) => {
+            let _ = writeln!(f, "[{}] {}", timestamp(), msg);
+        }
+        // Si otro programa tiene el registro tomado (antivirus, indexador), la línea no se pierde del todo.
+        None => eprintln!("[{}] {msg}", timestamp()),
     }
     #[cfg(debug_assertions)]
     eprintln!("{msg}");

@@ -12,9 +12,11 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MO
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 
+use super::clock::{now_100ns, qpc_to_100ns};
 use super::cursor::Cursor;
 use super::hdr::{self, ToSdr};
 use super::screen::{self, wide};
+use super::wgc::Wgc;
 use crate::i18n::tr;
 use crate::log::log;
 
@@ -115,6 +117,22 @@ pub struct Capture {
     to_sdr: Option<ToSdr>,
     /// Ya se anotó que no se pudo capturar en 16 bits (para no repetirlo en cada reapertura).
     hdr_failed: bool,
+    /// Cuántas veces la captura volvió a dibujar algo en la imagen (el cursor cambia de lugar, se dibuja o se borra):
+    /// si cambió, la última imagen que ya convirtió el encoder no es la más nueva y la imagen nueva hay que
+    /// volver a convertirla, aunque lo que capturó Windows sea la misma imagen de antes.
+    pub version: u64,
+    /// Marca (en 100 ns) del último cuadro nuevo aceptado. La duplicación recién abierta puede mandar de nuevo la
+    /// última composición que Windows hizo del escritorio (por ejemplo, el menú de un juego que ya pasó a pantalla
+    /// completa): es un cuadro viejo que en el clip se ve como un parpadeo a una ventana que ya no está. Con la marca
+    /// anterior a la última aceptada, o a la reapertura, se lo rechaza.
+    last_present: i64,
+    /// Cuándo se abrió la duplicación actual (0 = se acepta cualquier marca, como al cambiar de monitor: su último
+    /// cuadro puede ser anterior a la apertura).
+    opened_at: i64,
+    /// La captura de Windows (WGC), el camino primario sin duplicación: None si se usa la duplicación.
+    wgc: Option<Wgc>,
+    /// Ya se anotó que la captura de Windows no se pudo abrir (para no repetirlo en cada reapertura).
+    wgc_failed: bool,
 }
 
 impl Capture {
@@ -196,6 +214,11 @@ impl Capture {
                 white_at: 0,
                 to_sdr: None,
                 hdr_failed: false,
+                version: 0,
+                last_present: 0,
+                opened_at: 0,
+                wgc: None,
+                wgc_failed: false,
             };
             cap.open()?;
             Ok(cap)
@@ -221,6 +244,18 @@ impl Capture {
     /// La sesión llegó a capturar (si después se traba, es que algo la trabó, no que nunca anduvo).
     pub fn worked(&self) -> bool {
         self.new_frames >= WORKED
+    }
+
+    /// El modo de video del monitor cambió desde que se abrió la captura (pantalla completa exclusiva).
+    pub fn mode_changed(&self) -> bool {
+        screen::desktop(&self.out.name).is_some_and(|d| d != (self.width, self.height) && d != (self.height, self.width))
+    }
+
+    /// Llegan imágenes nuevas después de `since` y el modo de video del monitor es el del escritorio: la del
+    /// juego. En la versión anterior se contaba cuántas imágenes cambian casi todo el monitor; acá alcanza
+    /// con ver que la captura manda imágenes frescas y que el modo no cambió.
+    pub fn flowing(&self, now: i64, since: i64) -> bool {
+        now - since > STALL && self.got_frame_after(now - STALL) && !self.mode_changed()
     }
 
     /// "\\.\DISPLAY2 (NVIDIA GeForce RTX 2060)", para el log.
@@ -258,19 +293,57 @@ impl Capture {
 
     fn open(&mut self) -> Result<()> {
         self.dup = None;
+        self.wgc = None;
+        // El filtro de marcas viejas arranca de cero con cada apertura: la marca de cada backend no se
+        // compara con la del otro.
+        self.last_present = 0;
+        // Con HDR va derecho a la duplicación: su captura en 16 bits ya pasa a SDR; la de Windows va en 8 bits.
+        // Prueba (CLIPPY_NO_WGC=1): siempre por duplicación, para comparar caminos de captura.
+        if screen::hdr_white(&self.out.name).is_none() && std::env::var_os("CLIPPY_NO_WGC").is_none() {
+            match self.open_wgc() {
+                Ok(w) => {
+                    // Con la captura de Windows el filtro es solo de monotonicidad: acepta cualquier marca.
+                    self.opened_at = 0;
+                    self.rotation = DXGI_MODE_ROTATION::default();
+                    // El compositor manda el modo de video (1440x960 en un juego estirado): si Windows estira
+                    // la imagen hasta llenar el panel, el video toma la forma del panel, como con la duplicación.
+                    self.stretch = screen::all().into_iter().find(|s| s.name == self.out.name && !s.keeps_shape).map(|s| s.panel);
+                    self.wgc = Some(w);
+                    return Ok(());
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut self.wgc_failed, true) {
+                        log(&format!("{}: sin captura de Windows ({e}): se usa la duplicación", self.out.name));
+                    }
+                }
+            }
+        }
         let (dup, white) = match self.duplicate_hdr() {
-            Some((dup, white)) => (dup, Some(white)),
-            None => (unsafe { self.out.output.DuplicateOutput(&self.device)? }, None),
+            Some((dup, white)) => (Some(dup), Some(white)),
+            None => (Some(unsafe { self.out.output.DuplicateOutput(&self.device)? }), None),
         };
+        let dup = dup.unwrap();
         self.set_white(white);
         self.rotation = unsafe { dup.GetDesc() }.Rotation;
         self.dup = Some(dup);
+        // Los cuadros de antes de la apertura pueden ser una composición vieja del escritorio: no aceptarlos.
+        self.opened_at = now_100ns();
         if let Some(c) = &mut self.cursor {
             c.reset();
         }
         // Se vuelve a abrir cada vez que un juego cambia el modo de video: ahí se ve si se estira.
         self.stretch = screen::all().into_iter().find(|s| s.name == self.out.name && !s.keeps_shape).map(|s| s.panel);
         Ok(())
+    }
+
+    /// Abre la captura de Windows del monitor actual. El cursor lo compone Windows: se prueba con el estado
+    /// que corresponde ahora, y si no se puede, no hay captura WGC.
+    fn open_wgc(&mut self) -> Result<Wgc> {
+        if screen::rotated(&self.out.name) {
+            anyhow::bail!("el monitor está girado y la duplicación lo endereza");
+        }
+        let on = self.cursor_on;
+        Wgc::open(self.out.monitor, &self.device, Some(on))
     }
 
     /// Si el monitor está en HDR, la duplicación en 16 bits y el blanco de lo SDR. None si no está en HDR o si no se pudo
@@ -331,6 +404,8 @@ impl Capture {
                 log(&format!("grabando {}", self.describe()));
                 (self.failing, self.failing_since) = (false, None);
                 self.skipped = None;
+                // El último cuadro del monitor nuevo puede ser anterior a la apertura: aceptarlo igual.
+                (self.opened_at, self.last_present) = (0, 0);
                 Aim::Switched
             }
             Err(e) => {
@@ -351,9 +426,15 @@ impl Capture {
     }
 
     /// Prende o apaga el seguimiento del cursor. Apagado no se pide ni su forma. Al prenderlo se vuelve a abrir la
-    /// duplicación: Desktop Duplication manda la forma solo cuando cambia, y al abrirse manda la de ahora.
+    /// duplicación: Desktop Duplication manda la forma solo cuando cambia, y al abrirse manda la de ahora. Con la
+    /// captura de Windows el cursor lo compone Windows: es una propiedad de la sesión, no abre nada.
     pub fn set_cursor(&mut self, on: bool) {
         if on == std::mem::replace(&mut self.cursor_on, on) {
+            return;
+        }
+        if let Some(w) = &mut self.wgc {
+            w.set_cursor(on);
+            log(if on { "cursor del mouse: compuesto por Windows" } else { "cursor del mouse: apagado" });
             return;
         }
         if !on {
@@ -373,13 +454,29 @@ impl Capture {
     }
 
     /// Deja la imagen con el cursor si `show` (y se pidió con `set_cursor`), o sin él. Si no se puede dibujar, se
-    /// sigue grabando sin cursor.
+    /// sigue grabando sin cursor. Con la captura de Windows, el cursor compuesto se prende y apaga.
     pub fn draw_cursor(&mut self, show: bool) {
-        let (Some(c), Some(f)) = (&mut self.cursor, &self.latest) else { return };
-        if let Err(e) = c.draw(&self.context, f, show) {
-            log(&format!("cursor del mouse: no se puede dibujar ({e})"));
-            self.cursor = None;
+        if let Some(w) = &mut self.wgc {
+            w.set_cursor(show);
+            return;
         }
+        let (Some(c), Some(f)) = (&mut self.cursor, &self.latest) else { return };
+        match c.draw(&self.context, f, show) {
+            Ok(false) => {}
+            Ok(true) => self.version += 1,
+            Err(e) => {
+                log(&format!("cursor del mouse: no se puede dibujar ({e})"));
+                self.cursor = None;
+            }
+        }
+    }
+
+    /// Si la captura volvió a dibujar algo en la imagen desde la última vez (paso el cursor, se dibujó o se
+    /// borró), la imagen nueva hay que volver a convertirla aunque sea la misma que la última.
+    // Se consume en la Fase 4 (`editor/`), cuando el editor muestre el video que va quedando.
+    #[allow(dead_code)]
+    pub fn changed(&self, version: u64) -> bool {
+        version != self.version
     }
 
     fn skip(&mut self, monitor: HMONITOR, native: bool, why: &str) -> Aim {
@@ -400,7 +497,7 @@ impl Capture {
         if test_lost(now) {
             return Err(self.lost("prueba CLIPPY_TEST_LOST", &"sin error"));
         }
-        if self.dup.is_none() {
+        if self.dup.is_none() && self.wgc.is_none() {
             if now < self.retry_at {
                 return Ok(());
             }
@@ -431,6 +528,33 @@ impl Capture {
                 self.set_white(Some(w));
             }
         }
+        // Con la captura de Windows (sin HDR): cuadros nuevos del compositor, sin duplicación ni marcas viejas.
+        // La marca del cuadro va siempre creciendo: un cuadro repetido no se copia.
+        if self.wgc.as_ref().is_some_and(Wgc::closed) {
+            self.wgc = None;
+            self.retry_at = now;
+        }
+        let got_wgc = self.wgc.as_mut().map(|w| w.poll());
+        if let Some(got) = got_wgc {
+            match got {
+                Ok(Some((tex, t))) => {
+                    if t > self.last_present {
+                        let r = self.copy(&tex);
+                        self.check(r)?;
+                        self.last_present = t;
+                    }
+                    self.new_frames = (self.new_frames + 1).min(WORKED);
+                    (self.last_new, self.dup_lost) = (now, 0);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log(&format!("captura de Windows: {e}"));
+                    self.wgc = None;
+                    self.retry_at = now;
+                }
+            }
+            return Ok(());
+        }
         let dup = self.dup.clone().unwrap();
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
@@ -442,7 +566,14 @@ impl Capture {
                 if let Some(c) = &mut self.cursor {
                     c.update(&dup, &info);
                 }
-                let r = if info.LastPresentTime != 0 {
+                // Un cuadro con contenido, con la marca en 100 ns del momento en que se presentó. Los cuadros solo
+                // con cursor llegan con `LastPresentTime` en 0.
+                let present = (info.LastPresentTime != 0).then(|| qpc_to_100ns(info.LastPresentTime as i64));
+                // La composición vieja que manda la duplicación recién abierta tiene una marca anterior a la
+                // reapertura, o a un cuadro ya aceptado: no copiarla (el cuadro anterior sigue en `latest`). Cuenta
+                // como actividad igual, para no tomar la sesión como trabada.
+                let fresh = present.is_some_and(|t| t > self.last_present && t >= self.opened_at);
+                let r = if fresh {
                     match res {
                         Some(res) => res.cast::<ID3D11Texture2D>().map_err(Into::into).and_then(|t| self.copy(&t)),
                         None => Ok(()),
@@ -455,6 +586,9 @@ impl Capture {
                 }
                 self.check(r)?;
                 if info.LastPresentTime != 0 {
+                    if fresh {
+                        self.last_present = present.unwrap();
+                    }
                     self.new_frames = (self.new_frames + 1).min(WORKED);
                     (self.last_new, self.dup_lost) = (now, 0);
                 }
@@ -519,6 +653,7 @@ impl Capture {
                 } else {
                     self.context.CopyResource(&f.tex, frame);
                 }
+                self.version += 1;
                 if let Some(c) = &mut self.cursor {
                     c.forget();
                 }

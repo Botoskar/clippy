@@ -565,33 +565,85 @@ pub fn rename_folder(from: &Path, to: &Path) -> std::io::Result<Vec<(PathBuf, Pa
         .collect())
 }
 
-/// Un nombre de carpeta que Windows acepta: sin caracteres prohibidos ni puntos o espacios al final.
+/// Un nombre de carpeta que Windows acepta: sin caracteres prohibidos, puntos o espacios al final ni nombres
+/// reservados.
 pub fn folder_name_ok(name: &str) -> bool {
     let n = name.trim();
-    !n.is_empty() && !n.ends_with('.') && !n.chars().any(|c| BAD_NAME.contains(c) || c.is_control())
+    !n.is_empty() && !n.ends_with('.') && !n.chars().any(|c| BAD_NAME.contains(c) || c.is_control()) && !reserved(n)
 }
 
-/// `name` como nombre de archivo o carpeta que Windows acepta: los caracteres prohibidos pasan a "_" y se
-/// sacan los espacios y puntos de los bordes. Puede quedar vacío.
+/// `name` como nombre de archivo o carpeta que Windows acepta: los caracteres prohibidos pasan a "_", se sacan
+/// los espacios y puntos de los bordes, se corta en `NAME_MAX` caracteres y a los nombres reservados ("CON",
+/// "NUL.mp4") se les suma "_" antes del primer punto. Puede quedar vacío.
 pub fn clean_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if BAD_NAME.contains(c) || c.is_control() { '_' } else { c }).collect();
-    s.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string()
+    let edge = |c: char| c == '.' || c.is_whitespace();
+    let mut s: String = s.trim_matches(edge).chars().take(NAME_MAX).collect();
+    s.truncate(s.trim_end_matches(edge).len());
+    if reserved(&s) {
+        // Antes de la extensión: "NUL_.mp4" ya no es reservado, "NUL.mp4_" sí.
+        s.insert(s.find('.').unwrap_or(s.len()), '_');
+    }
+    s
 }
+
+/// Windows reserva estos nombres para dispositivos, con o sin extensión: "CON", "nul.mp4", "COM1".
+fn reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
+/// Largo máximo de un nombre: deja lugar a la carpeta de clips, " (2).mp4" y los 260 caracteres de una ruta.
+const NAME_MAX: usize = 80;
 
 /// Caracteres que Windows no deja usar en un nombre de archivo o carpeta.
 const BAD_NAME: &str = "<>:\"/\\|?*";
 
-/// "Clippy_2026-11-15_23-38-30" -> "15/11 · 23:38:30" (en inglés, "11/15 · 23:38:30")
+/// Nombre (sin extensión) del próximo clip de `game` en `dir`: el juego y un número que sigue al más alto que ya
+/// hay ahí, "VALORANT 4" después de "VALORANT 3". Sin juego, "Clippy 4".
+pub fn next_stem(dir: &Path, game: Option<&str>) -> String {
+    let who = game.map(clean_name).filter(|g| !g.is_empty()).unwrap_or_else(|| NO_GAME.into());
+    let prefix = format!("{} ", who.to_lowercase());
+    let last = videos_in(dir)
+        .filter_map(|p| {
+            let stem = p.file_stem()?.to_string_lossy().to_lowercase();
+            stem.strip_prefix(&prefix)?.parse::<u32>().ok()
+        })
+        .max()
+        .unwrap_or(0);
+    format!("{who} {}", last + 1)
+}
+
+/// Los clips sin juego se llaman "Clippy N".
+const NO_GAME: &str = "Clippy";
+
+/// Título de un clip a partir de su nombre: "VALORANT_2026-11-15_23-38-30" -> "VALORANT · 15/11 · 23:38:30"
+/// (en inglés, "VALORANT · 11/15 · 23:38:30"). El juego no se repite si el clip está en la carpeta con su
+/// nombre, ni sale en los clips sin juego ("Clippy_..."). Otros nombres quedan como están, como "VALORANT 4".
 pub fn pretty_name(p: &Path) -> String {
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if let Some(rest) = stem.strip_prefix("Clippy_") {
-        let parts: Vec<&str> = rest.split(['_', '-']).collect();
-        if parts.len() >= 6 && parts[..6].iter().all(|x| x.chars().all(|c| c.is_ascii_digit())) {
-            let extra = if parts.len() > 6 { format!(" ({})", parts[6..].join(" ")) } else { String::new() };
-            // Día y mes en el orden de cada idioma (en inglés, mes/día).
-            let (a, b) = tr!((parts[2], parts[1]), (parts[1], parts[2]), (parts[2], parts[1]));
-            return format!("{a}/{b} · {}:{}:{}{extra}", parts[3], parts[4], parts[5]);
-        }
+    let parts: Vec<&str> = stem.split('_').collect();
+    let digits = |x: &str, groups: usize| {
+        let g: Vec<&str> = x.split('-').collect();
+        g.len() == groups && g.iter().all(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+    };
+    // La fecha y la hora van juntas ("2026-11-15", "23-38-30"); lo de antes es el juego y lo de después, el número.
+    let Some(at) = (1..parts.len().saturating_sub(1)).rev().find(|&i| digits(parts[i], 3) && digits(parts[i + 1], 3)) else {
+        return stem;
+    };
+    let (date, time): (Vec<&str>, Vec<&str>) = (parts[at].split('-').collect(), parts[at + 1].split('-').collect());
+    // Día y mes en el orden de cada idioma (en inglés, mes/día).
+    let (a, b) = tr!((date[2], date[1]), (date[1], date[2]), (date[2], date[1]));
+    let mut title = format!("{a}/{b} · {}:{}:{}", time[0], time[1], time[2]);
+    let who = parts[..at].join(" ");
+    let folder = p.parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().replace('_', " "));
+    if who != NO_GAME && folder.as_deref() != Some(who.as_str()) {
+        title = format!("{who} · {title}");
     }
-    stem
+    let extra = &parts[at + 2..];
+    if !extra.is_empty() {
+        title = format!("{title} ({})", extra.join(" "));
+    }
+    title
 }

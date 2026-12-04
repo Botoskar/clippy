@@ -56,6 +56,38 @@ fn save(s: &State) {
     let _ = std::fs::write(state_file(), serde_json::to_string_pretty(s).unwrap_or_default());
 }
 
+/// "0.4.8" → un número que se compara como la versión (lo contesta la grabadora a `WM_VERSION`).
+pub fn version_code(v: &str) -> u32 {
+    let (a, b, c) = parse(v);
+    (a.min(255) << 16) | (b.min(255) << 8) | c.min(255)
+}
+
+/// El .exe desde el que corre la grabadora abierta.
+pub fn tray_exe() -> Option<std::path::PathBuf> {
+    crate::ui_kit::window::process_path(crate::app::mode::tray_pid()?)
+}
+
+/// Se abrió este .exe con una grabadora más vieja andando desde otro: la cierra, se copia encima de su .exe y la
+/// vuelve a abrir desde ahí (como "Actualizar"; así el inicio con Windows sigue apuntando al mismo lugar).
+/// false si no había nada que reemplazar (misma versión o más nueva, o el mismo .exe).
+pub fn replace_running() -> bool {
+    let (Some(old), Ok(me)) = (tray_exe(), std::env::current_exe()) else { return false };
+    if crate::ui_kit::window::same_file(&old, &me) {
+        return false;
+    }
+    let running = crate::app::mode::tray_version().unwrap_or(0);
+    if running >= version_code(current()) {
+        return false;
+    }
+    log(&format!("se abrió la {} con una versión anterior abierta en {}: se cierra y se reemplaza", current(), old.display()));
+    crate::ui_kit::window::close_windows_of(&old);
+    // Si no se pudo reemplazar (la carpeta no deja escribir), la vieja ya se cerró: queda abierta esta, desde donde está.
+    if apply(&old) != 0 {
+        Mode::Tray { background: false }.launch();
+    }
+    true
+}
+
 pub fn current() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

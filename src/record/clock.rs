@@ -27,6 +27,20 @@ pub fn now_100ns() -> i64 {
     ((c as i128 * 10_000_000) / f as i128) as i64
 }
 
+/// Un valor de QPC (como `DXGI_OUTDUPL_FRAME_INFO::LastPresentTime`) en unidades de 100 ns, para compararlo
+/// con `now_100ns`.
+pub fn qpc_to_100ns(ticks: i64) -> i64 {
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    let f = *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut f);
+        }
+        f.max(1)
+    });
+    ((ticks as i128 * 10_000_000) / f as i128) as i64
+}
+
 /// Temporizador de alta resolución: duerme el hilo sin girar la CPU.
 pub struct Timer(Option<HANDLE>);
 

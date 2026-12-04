@@ -1,31 +1,42 @@
 //! Hilo de grabación: captura -> NV12 -> encoder -> buffer en RAM. Guarda clips a pedido.
 //! Se despierta exactamente `fps` veces por segundo con un temporizador de alta resolución (y cada 2 ms mientras haya
-//! cuadros esperando al encoder).
+//! cuadros esperando al encoder). El video se guarda en GOPs con la memoria compactada; el audio se va comprimiendo a
+//! AAC en una pista aparte (y si algo falla, PCM mezclado al vuelo).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
+use super::aac::AAC_FRAME;
 use super::audio::{self, Audio, AudioBuf, Source};
 use super::capture::{Aim, Capture, DeviceLost};
 use super::clock::{now_100ns, Timer};
 use super::convert::Converter;
-use super::encoder::{Device, Encoder, Packet};
-use super::{game, mux};
-use crate::i18n::tr;
+use super::encoder::{Bytes, Device, Encoder, Packet};
+use super::track::{self, Input, Track};
+use super::{game, mux, screen};
 use crate::config::{CaptureMode, Config};
-use crate::editor::library::clean_name;
-use crate::log::{file_stamp, log};
-use crate::mf::{frames_at, Mf};
+use crate::editor::library::{clean_name, next_stem};
+use crate::i18n::tr;
+use crate::log::log;
+use crate::mf::{frames_at, time_of, Mf};
 use crate::ui_kit::sound;
 
 pub enum Cmd {
-    Save,
+    /// Guardar un clip; lleva cuándo se pidió (para anotar cuánto tardó en llegar).
+    Save(Instant),
     /// Cambios que no necesitan reiniciar el video (duración, audio, sonido, carpeta).
     Update(Config),
     Stop,
@@ -41,17 +52,28 @@ pub enum Event {
     Error(String),
     /// Cambió el juego detectado (nombre del ejecutable sin ".exe").
     Game(Option<String>),
+    /// El juego está adelante y Windows no le pasa sus imágenes a Clippy: los clips solo tienen el escritorio. Lleva
+    /// el motivo, o None cuando se ve de nuevo o cambia el juego.
+    GameHidden(Option<String>),
 }
 
 pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
 
 pub struct Recorder {
     tx: mpsc::Sender<Cmd>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl Recorder {
     pub fn start(cfg: Config, notify: Notify) -> Self {
+        // Lo que se usó para guardar el clip (las muestras y la cola del Sink Writer, el MP4 a medio escribir) ya se
+        // soltó cuando el hilo que guarda avisa que terminó.
+        let notify: Notify = Arc::new(move |ev| {
+            if matches!(ev, Event::Saved(_)) {
+                give_back_memory();
+            }
+            notify(ev)
+        });
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("clippy-rec".into())
@@ -61,7 +83,9 @@ impl Recorder {
     }
 
     pub fn save(&self) {
-        let _ = self.tx.send(Cmd::Save);
+        if self.tx.send(Cmd::Save(Instant::now())).is_err() {
+            log("guardar: se descarta, el hilo de grabación ya terminó");
+        }
     }
 
     pub fn update(&self, cfg: Config) {
@@ -94,6 +118,72 @@ struct Target {
     monitor: Option<HMONITOR>,
     /// Los que hicieron perder la placa al pasar a ellos: no se vuelven a probar.
     lost_on: Vec<HMONITOR>,
+    /// El juego está adelante y no llegan sus imágenes (ya se avisó). Sigue entre sesiones: reiniciar no lo arregla
+    /// enseguida, así que se reintenta cada vez más espaciado.
+    hidden: Option<Hidden>,
+}
+
+struct Hidden {
+    /// El juego del aviso: si cambia, el aviso ya no vale.
+    game: Option<String>,
+    retry_at: Instant,
+    wait: Duration,
+}
+
+/// Con el juego oculto, cuánto se espera hasta el primer reintento y hasta cuánto se va duplicando la espera.
+const HIDDEN_RETRY: Duration = Duration::from_secs(30);
+const HIDDEN_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Avisa que no se ve `game` en `on` (para el log) y por qué. Se reintenta en `HIDDEN_RETRY`.
+fn hide(target: &mut Target, notify: &Notify, game: Option<String>, why: Why, on: &str) {
+    log(&format!("el juego está adelante y no llegan sus imágenes de {on} ({}): se avisa", why.log()));
+    notify(Event::GameHidden(Some(why.reason(game.as_deref()))));
+    target.hidden = Some(Hidden { game, retry_at: Instant::now() + HIDDEN_RETRY, wait: HIDDEN_RETRY });
+}
+
+/// Deja de avisar que no se ve el juego (`why` va al log).
+fn unhide(target: &mut Target, notify: &Notify, why: &str) {
+    if target.hidden.take().is_some() {
+        log(&format!("{why}: se deja de avisar que no se ve el juego"));
+        notify(Event::GameHidden(None));
+    }
+}
+
+/// Por qué no se ve el juego.
+#[derive(Clone, Copy)]
+enum Why {
+    /// El juego pidió que no se capture su ventana (`game::Detector::blocks_capture`).
+    Blocked,
+    /// El modo de video del monitor no es el del escritorio: pantalla completa exclusiva.
+    Exclusive,
+    /// No llegan sus imágenes y no se sabe por qué.
+    Unknown,
+}
+
+impl Why {
+    /// Para el log.
+    fn log(self) -> &'static str {
+        match self {
+            Why::Blocked => "el juego pidió que no se capture su ventana",
+            Why::Exclusive => "el modo de video no es el del escritorio, pantalla completa exclusiva",
+            Why::Unknown => "el modo de video es el del escritorio",
+        }
+    }
+
+    /// Para la pantalla.
+    fn reason(self, game: Option<&str>) -> String {
+        // Al principio de la frase, "The game".
+        let (g, first) = game.map_or(("the game", "The game"), |g| (g, g));
+        match self {
+            Why::Blocked => format!(
+                "{first} is keeping its window out of screen capture, so clips only have what's behind it. Restarting {g} usually fixes it."
+            ),
+            Why::Exclusive => format!(
+                "{first} is in exclusive full screen, so Windows doesn't show it to Clippy and clips only have the desktop. Set {g}'s display mode to borderless or windowed fullscreen."
+            ),
+            Why::Unknown => format!("Windows isn't showing {g} to Clippy, so clips only have the desktop. Clippy keeps trying by itself."),
+        }
+    }
 }
 
 /// Cada cuánto se vuelve a intentar grabar después de un error.
@@ -113,7 +203,7 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     let mut align = false;
     loop {
         let mut untested = None;
-        match session(&mut cfg, &rx, &notify, &target, &mut failing, align, &mut untested) {
+        match session(&mut cfg, &rx, &notify, &mut target, &mut failing, align, &mut untested) {
             Ok(End::Stop) => break,
             Ok(End::Restart(m)) => target.monitor = Some(m),
             Ok(End::Lost { on, back }) => {
@@ -142,12 +232,50 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
                 match rx.recv_timeout(RETRY) {
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(Cmd::Update(c)) => cfg = c,
-                    Ok(Cmd::Save) => notify(Event::SaveFailed(tr!("Clippy no está grabando en este momento", "Clippy isn't recording right now", "O Clippy não está gravando agora").into())),
+                    Ok(Cmd::Save(_)) => {
+                        let m = tr!("Clippy no está grabando en este momento", "Clippy isn't recording right now", "O Clippy não está gravando agora");
+                        log(&format!("guardar: se descarta, {m}"));
+                        notify(Event::SaveFailed(m.into()));
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
         }
     }
+    // En pausa (o antes de volver a empezar con otros ajustes) los buffers ya se soltaron.
+    give_back_memory();
+}
+
+/// Le devuelve a Windows la memoria que los heaps del proceso tienen libre. El heap se queda con lo que se suelta para
+/// volver a usarlo, así que después de un pico (guardar un clip) o de soltar los buffers (dejar de grabar) seguiría
+/// contando como RAM privada aunque nadie lo use. Windows 8.1 o más nuevo; en los anteriores no hace nada.
+fn give_back_memory() {
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 }; sin heap: todos los del proceso.
+    let info = [1u32, 0];
+    unsafe {
+        let _ = HeapSetInformation(HANDLE::default(), HeapOptimizeResources, Some(info.as_ptr().cast()), size_of_val(&info));
+    }
+}
+
+/// Milisegundos desde que se abrió este proceso, para el log del arranque.
+fn since_launch_ms() -> i64 {
+    let t = |f: FILETIME| ((f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64) / 10_000;
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut created, &mut exit, &mut kernel, &mut user).is_err() {
+            return -1;
+        }
+        t(GetSystemTimeAsFileTime()) - t(created)
+    }
+}
+
+/// RAM privada del proceso (la del Administrador de tareas), en MB.
+fn private_mb() -> usize {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe {
+        let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, m.cb);
+    }
+    m.PrivateUsage >> 20
 }
 
 /// Lo que tarda el aviso de "clip guardado" en empezar a sonar y llegar a la captura (100 ns):
@@ -220,9 +348,24 @@ struct AudioState {
     desktop: Channel,
     mic: Channel,
     game: game::Detector,
+    output: audio::DefaultOutput,
     next_check: i64,
     /// Ventanas (100 ns) donde sonó el aviso de "clip guardado": se silencian en el canal escritorio.
     masks: Vec<(i64, i64)>,
+    /// La pista de los clips, mezclada y comprimida mientras se graba (None con el audio apagado).
+    track: Option<Track>,
+    /// Si no se pudo abrir el encoder de audio, desde cuándo se reintenta.
+    track_retry: i64,
+}
+
+/// Los canales prendidos, con su volumen, para la mezcla.
+fn inputs<'a>(cfg: &Config, game: &'a Channel, mic: &'a Channel, desktop: &'a Channel) -> [Option<Input<'a>>; 3] {
+    let input = |on: bool, c: &'a Channel, volume: u32, masked: bool| on.then(|| Input { buf: &c.buf, gain: volume as f32 / 100.0, masked });
+    [
+        input(cfg.game_audio, game, cfg.game_volume, false),
+        input(cfg.mic_audio, mic, cfg.mic_volume, false),
+        input(cfg.desktop_audio, desktop, cfg.desktop_volume, true),
+    ]
 }
 
 impl AudioState {
@@ -231,7 +374,7 @@ impl AudioState {
             self.next_check = now + 30_000_000;
             // Si cambió el dispositivo de salida por defecto, reabrir la captura del sistema.
             if let Some(a) = &self.desktop.audio {
-                if a.source == Source::System && a.device_id != audio::current_default_id() {
+                if a.source == Source::System && a.device_id != self.output.id() {
                     self.desktop.audio = None;
                 }
             }
@@ -248,6 +391,43 @@ impl AudioState {
         let on = cfg.desktop_audio;
         self.desktop.sync(on.then_some(desk), fallback.filter(|_| on), now, "escritorio");
     }
+
+    /// Pasa a cada canal lo que llegó de su captura.
+    fn poll(&mut self, t0: i64) {
+        self.game_ch.poll(t0);
+        self.desktop.poll(t0);
+        self.mic.poll(t0);
+    }
+
+    /// Mezcla y comprime la pista de los clips hasta el frame `to` y suelta de los canales lo que ya se mezcló.
+    fn advance(&mut self, cfg: &Config, to: i64, now: i64) {
+        // Si el hilo estuvo frenado más que el buffer entero (la PC se suspendió), no se comprime ese silencio: se
+        // empieza una pista nueva.
+        let stalled = frames_at(cfg.seconds as i64 * 10_000_000 + 20_000_000);
+        if !cfg.audio_on() || self.track.as_ref().is_some_and(|t| to - t.pos() > stalled) {
+            self.track = None;
+        } else if self.track.is_none() && now >= self.track_retry {
+            match Track::new(to.max(0)) {
+                Ok(t) => self.track = Some(t),
+                Err(e) => {
+                    log(&format!("no se pudo abrir el encoder de audio: {e:?}"));
+                    self.track_retry = now + AUDIO_RETRY;
+                }
+            }
+        }
+        if let Some(t) = &mut self.track {
+            if let Err(e) = t.advance(to, &inputs(cfg, &self.game_ch, &self.mic, &self.desktop), &self.masks) {
+                log(&format!("no se pudo comprimir el audio: {e:?}"));
+                self.track = None;
+                self.track_retry = now + AUDIO_RETRY;
+            }
+        }
+        let done = self.track.as_ref().map_or(to, |t| t.pos());
+        for c in [&mut self.game_ch, &mut self.desktop, &mut self.mic] {
+            c.buf.trim_before(done);
+        }
+        self.masks.retain(|m| m.1 > time_of(done));
+    }
 }
 
 /// Cada cuánto se revisa qué monitor grabar (100 ns).
@@ -256,8 +436,11 @@ const AIM_EVERY: i64 = 2_500_000;
 /// Cuánto después de empezar a convertir un monitor se controla la imagen para el log (100 ns).
 const PROBE_AFTER: i64 = 20_000_000;
 
-/// Mientras haya cuadros esperando al encoder, cada cuánto se le pregunta si quiere otro (100 ns).
+/// Mientras haya cuadros esperando al encoder, cada cuánto se le pregunta si quiere otro (100 ns). A 240 fps el
+/// cuadro dura 4,17 ms: dormir 2 ms es perder medio cuadro entre pregunta y pregunta.
 const FEED_EVERY: i64 = 20_000;
+/// Igual, para fps altos (120 o más): 1 ms deja lugar a varias preguntas dentro de un cuadro.
+const FEED_EVERY_ALTA: i64 = 10_000;
 
 /// El tamaño más grande que entra en `(w, h)` con los dos lados múltiplos de 16 (la imagen se encaja adentro).
 fn align16((w, h): (u32, u32)) -> (u32, u32) {
@@ -271,34 +454,44 @@ fn session(
     cfg: &mut Config,
     rx: &Receiver<Cmd>,
     notify: &Notify,
-    target: &Target,
+    target: &mut Target,
     failing: &mut Option<String>,
     align: bool,
     untested: &mut Option<(u32, u32)>,
 ) -> Result<End> {
+    let begun = Instant::now();
     let mut game = game::Detector::default();
     game.poll(0);
-    // Qué monitor grabar: el del juego; si no hay juego, el de la ventana activa; si no, el principal.
-    let mut cap = Capture::new(target.monitor.or_else(|| game.monitor()).or_else(game::active_monitor), &target.lost_on)?;
+    // Qué monitor grabar: el elegido en los ajustes; en automático, el del juego; si no hay juego, el de la ventana
+    // activa; si no, el principal.
+    let chosen = screen::find(&cfg.monitor);
+    let mut cap = Capture::new(chosen.or(target.monitor).or_else(|| game.monitor()).or_else(game::active_monitor), &target.lost_on)?;
     cap.set_cursor(cfg.cursor_on());
     let mut size = cfg.video_size((cap.width, cap.height));
     if align {
         size = align16(size);
     }
     // Si ni se pudo configurar (no hay encoder, otra placa), no es por el tamaño: se avisa como siempre.
-    let mut enc = Encoder::new(&cap.device, cap.luid, size.0, size.1, cfg.fps.max(1), cfg.bitrate_mbps * 1_000_000)?;
+    let mut enc = Encoder::new(&cap.device, cap.luid, size.0, size.1, cfg.fps.max(1), cfg.codec, cfg.bitrate_mbps)?;
     // El encoder por procesador puede pedir menos que lo elegido.
     let (w, h, fps) = (enc.width, enc.height, enc.fps);
     let frame_dur = 10_000_000i64 / fps as i64;
+    // Cada cuánto se le pregunta al encoder si ya quiere otro cuadro: a fps altos el cuadro es corto (4,17 ms a
+    // 240) y preguntar cada 2 ms cuesta medio cuadro de latencia en cada entrega.
+    let feed_every = if fps >= 120 { FEED_EVERY_ALTA } else { FEED_EVERY };
+    // Imágenes convertidas que se reservan en la placa. El encoder de la placa retiene algunas en su cola y necesita
+    // margen; el de procesador copia cada una al recibirla, así que alcanza con las que esperan en la fila.
+    let pool = if enc.device() == Device::Cpu { 4 } else { 12 };
     *untested = Some((w, h));
     // Prueba (CLIPPY_TEST_ALIGN16): un encoder que, como Quick Sync, falla en el primer cuadro si el tamaño no
     // es múltiplo de 16.
     #[cfg(feature = "devtools")]
     let reject = std::env::var_os("CLIPPY_TEST_ALIGN16").is_some() && align16((w, h)) != (w, h);
     log(&format!(
-        "grabando {} a {w}x{h} @ {fps} fps, H.264 {} Mbps, buffer {} s (máximo en esta PC: {} s), encoder: {}",
+        "grabando {} a {w}x{h} @ {fps} fps, {} {} Mbps, buffer {} s (máximo en esta PC: {} s), encoder: {}",
         cap.describe(),
-        cfg.bitrate_mbps,
+        enc.codec.label(),
+        enc.codec.bitrate(cfg.bitrate_mbps) / 1_000_000,
         cfg.seconds,
         cfg.max_seconds(),
         enc.name
@@ -314,30 +507,39 @@ fn session(
         desktop: Channel::default(),
         mic: Channel::default(),
         game,
+        output: audio::DefaultOutput::new(),
         next_check: 0,
         masks: Vec::new(),
+        track: None,
+        track_retry: 0,
     };
     notify(Event::Game(au.game.name()));
     let mut game_monitor = target.monitor;
     let mut next_aim = 0i64;
+    // El juego está en el monitor que se graba (se revisa con `next_aim`): con un monitor elegido puede estar en otro.
+    let mut game_on_cap = false;
     // Cuándo controlar la imagen del monitor actual (una vez por cada `Converter`).
     let mut probe_at: Option<i64> = None;
     au.sync(cfg, 0);
     let mut next_frame = 0i64;
     let mut packets: VecDeque<Packet> = VecDeque::new();
     let mut out = Vec::new();
-    // Desde cuándo el juego está adelante en el monitor que se graba, y si ya se avisó que ahí no llegan imágenes.
+    // Desde cuándo el juego está adelante en el monitor que se graba.
     let mut front_since: Option<i64> = None;
-    let mut stall_told = false;
-    // "Solo juegos": desde cuándo el juego se ve en el monitor que se graba.
-    let mut seen_since: Option<i64> = None;
+    #[cfg(feature = "devtools")]
+    let mut perf = crate::perf::Loop::default();
 
     loop {
+        #[cfg(feature = "devtools")]
+        let woke = now_100ns();
         loop {
             match rx.try_recv() {
                 Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Ok(End::Stop),
-                Ok(Cmd::Save) => {
+                Ok(Cmd::Save(asked)) => {
+                    log(&format!("guardar: la grabadora tomó la orden {} ms después del pedido", asked.elapsed().as_millis()));
                     let now = now_100ns() - t0;
+                    // Lo último que llegó de cada captura, para completar la pista hasta el final del clip.
+                    au.poll(t0);
                     if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify) && cfg.sound_on_save {
                         sound::play_saved();
                         au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
@@ -362,120 +564,243 @@ fn session(
         if now >= next_aim {
             next_aim = now + AIM_EVERY;
             // Cuando el juego aparece o se muda de monitor, el video toma la resolución de ese monitor.
-            let gm = au.game.monitor();
+            // Con un monitor elegido se graba siempre ese, y el juego cuenta solo si está ahí.
+            let chosen = screen::find(&cfg.monitor);
+            let game_at = au.game.monitor();
+            let gm = game_at.filter(|m| chosen.is_none_or(|c| c == *m));
             let native = gm.is_some() && gm != game_monitor;
             game_monitor = gm;
-            if let Some(m) = gm.or_else(game::active_monitor) {
+            if let Some(m) = chosen.or(gm).or_else(game::active_monitor) {
                 match cap.aim(m, native) {
                     Aim::Restart => return Ok(End::Restart(m)),
                     Aim::Lost(back) => return Ok(End::Lost { on: m, back }),
                     Aim::Same | Aim::Switched => {}
                 }
             }
-            // Un juego adelante manda imágenes todo el tiempo. Si no llega ninguna, la captura quedó trabada (puede
-            // pasar al volver de un Alt+Tab con resolución estirada): reabrirla con el mismo dispositivo no alcanza y
-            // el video repetiría la última imagen para siempre. Se empieza de nuevo, como al cambiar un ajuste de video.
-            if au.game.in_front() && gm == Some(cap.monitor()) {
+            game_on_cap = game_at == Some(cap.monitor());
+            if target.hidden.as_ref().is_some_and(|h| h.game != au.game.name()) {
+                unhide(target, notify, "cambió el juego");
+            }
+            let front = au.game.in_front() && gm == Some(cap.monitor());
+            // Si el juego pidió que no se capture su ventana, llega lo que hay detrás: se avisa enseguida y no se
+            // reintenta (reiniciar la captura no lo cambia). Si no, un juego adelante manda imágenes todo el tiempo y
+            // cada una cambia el monitor entero. Si no llegan, la captura quedó trabada (puede pasar al volver de un
+            // Alt+Tab con resolución estirada): reabrirla con el mismo dispositivo no alcanza y el video repetiría la
+            // última imagen para siempre. Se empieza de nuevo, como al cambiar un ajuste de video. Si nunca anduvo, o
+            // ya se reinició y sigue igual, Windows no le pasa el juego a Clippy: se avisa y se reintenta cada vez más
+            // espaciado, sin perder el buffer en cada traba.
+            if front {
                 let since = *front_since.get_or_insert(now);
-                if let Some(lost) = cap.stalled(now, since) {
-                    if cap.worked() {
+                if au.game.blocks_capture() {
+                    if target.hidden.is_none() {
+                        hide(target, notify, au.game.name(), Why::Blocked, &cap.describe());
+                    }
+                } else if cap.flowing(now, since) {
+                    unhide(target, notify, &format!("llegan imágenes del juego otra vez en {}", cap.describe()));
+                } else if let Some(lost) = cap.stalled(now, since) {
+                    if cap.worked() && target.hidden.is_none() {
                         log(&format!(
-                            "el juego está adelante y no llegan imágenes nuevas de {} (se perdió {lost} veces): se reinicia la captura",
+                            "el juego está adelante y no llegan sus imágenes de {} (se perdió {lost} veces): se reinicia la captura",
                             cap.describe()
                         ));
                         return Ok(End::Restart(cap.monitor()));
                     }
-                    // Nunca llegó a capturar: reiniciar una y otra vez no lo arreglaría. Queda en el log.
-                    if !std::mem::replace(&mut stall_told, true) {
-                        log(&format!("el juego está adelante y no llegan imágenes nuevas de {} (se perdió {lost} veces)", cap.describe()));
+                    match &mut target.hidden {
+                        None => {
+                            let why = if cap.mode_changed() { Why::Exclusive } else { Why::Unknown };
+                            hide(target, notify, au.game.name(), why, &format!("{} (se perdió {lost} veces)", cap.describe()));
+                        }
+                        Some(h) if Instant::now() >= h.retry_at => {
+                            h.wait = (h.wait * 2).min(HIDDEN_RETRY_MAX);
+                            h.retry_at = Instant::now() + h.wait;
+                            log(&format!(
+                                "sigue sin verse el juego en {}: se reinicia la captura (próximo intento en {} s)",
+                                cap.describe(),
+                                h.wait.as_secs()
+                            ));
+                            return Ok(End::Restart(cap.monitor()));
+                        }
+                        Some(_) => {}
                     }
                 }
             } else {
                 front_since = None;
             }
         }
-        cap.poll(now)?;
+        let visible = cfg.capture_mode == CaptureMode::Screen || (au.game.visible() && game_on_cap);
+        // En "Solo juegos" sin el juego a la vista el video va en negro: no se copia una pantalla que se descartaría.
+        // La primera imagen sí hace falta, para preparar la conversión.
+        if visible || conv.is_none() {
+            cap.poll(now)?;
+        }
         if let Some(f) = &cap.latest {
             if !conv.as_ref().is_some_and(|c| c.is_for(f)) {
-                conv = Some(cap.check(Converter::new(&cap.device, &cap.context, f, w, h, fps))?);
+                conv = Some(cap.check(Converter::new(&cap.device, &cap.context, f, w, h, fps, pool))?);
                 probe_at = Some(now + PROBE_AFTER);
             }
         }
         au.sync(cfg, now);
-        au.game_ch.poll(t0);
-        au.desktop.poll(t0);
-        au.mic.poll(t0);
+        au.poll(t0);
 
         cap.check(enc.poll(&mut out))?;
+        #[cfg(feature = "devtools")]
+        {
+            let got_at = now_100ns() - t0;
+            for p in &out {
+                perf.encoded(p.pts, p.data.len(), p.key, got_at);
+            }
+        }
+        let added = out.len();
         packets.extend(out.drain(..));
-        if !packets.is_empty() {
-            *untested = None;
+        seal_gops(&mut packets, added);
+        if !packets.is_empty() && untested.take().is_some() {
+            log(&format!(
+                "primer cuadro codificado: {} ms después de empezar la sesión, {} ms después de abrir Clippy, RAM privada {} MB",
+                begun.elapsed().as_millis(),
+                since_launch_ms(),
+                private_mb()
+            ));
         }
 
         if now >= next_frame {
-            let pts = (now / frame_dur) * frame_dur;
-            // "Solo juegos" graba la imagen solo si llegó después de que el juego quedó a la vista en el monitor que se
-            // graba; mientras tanto, negro. La de antes puede ser otra ventana (la que estaba adelante antes de volver al
-            // juego) u otro monitor, y si la captura no manda una nueva (se trabó) quedaría en el clip en vez del juego.
-            let games_only = cfg.capture_mode == CaptureMode::GamesOnly;
-            seen_since = (games_only && au.game.visible_on(cap.monitor())).then(|| seen_since.unwrap_or(now));
-            let visible = !games_only || seen_since.is_some_and(|t| cap.got_frame_after(t));
+            // La marca exacta del cuadro `n`: a 240 fps el intervalo no entra entero en 100 ns (41,666.67),
+            // así que la marca alterna intervalos largos y cortos: el video no se corre contra el audio por
+            // más que grabe.
+            let n = (now * fps as i64 + 5_000_000) / 10_000_000;
+            let pts = (n * 10_000_000 + fps as i64 / 2) / fps as i64;
+            #[cfg(feature = "devtools")]
+            if next_frame > 0 {
+                perf.missed((pts - next_frame) / frame_dur);
+            }
             if let Some(c) = conv.as_mut() {
-                #[cfg(feature = "devtools")]
-                if reject {
-                    anyhow::bail!("encoder de prueba: {w}x{h} no es múltiplo de 16 (0x80004005)");
-                }
-                if visible {
-                    // Con un juego, nunca: muchos dibujan su propio cursor y el de Windows queda quieto en el medio.
-                    cap.draw_cursor(au.game.pid().is_none());
-                    let tex = cap.check(c.convert(pts))?;
-                    if let Some(tex) = tex.filter(|_| probe_at.is_some_and(|t| now >= t)) {
+                // Al encoder, en orden, los cuadros que la GPU ya terminó de convertir (sin esperarla: con el juego al
+                // 100 % la conversión queda en la cola detrás de sus cuadros). Si el encoder está ocupado, esperan.
+                while enc.pending_input > 0 {
+                    let Some(r) = cap.check(c.ready())? else {
+                        #[cfg(feature = "devtools")]
+                        if c.queued() > 0 {
+                            perf.gpu_late();
+                        }
+                        break;
+                    };
+                    if r.converted && probe_at.is_some_and(|t| now >= t) {
                         probe_at = None;
-                        log(&c.probe(&tex));
+                        log(&c.probe(&r.tex));
                     }
-                } else {
-                    c.black(pts);
+                    #[cfg(feature = "devtools")]
+                    if reject {
+                        anyhow::bail!("encoder de prueba: {w}x{h} no es múltiplo de 16 (0x80004005)");
+                    }
+                    #[cfg(feature = "devtools")]
+                    let fed_at = now_100ns() - t0;
+                    cap.check(enc.feed(&r.tex, r.pts, frame_dur))?;
+                    #[cfg(feature = "devtools")]
+                    perf.fed(r.pts, fed_at);
+                    c.pop();
+                }
+                #[cfg(feature = "devtools")]
+                {
+                    if enc.pending_input == 0 && c.queued() > 0 {
+                        perf.encoder_busy();
+                    }
+                    if c.full() {
+                        perf.dropped();
+                    }
+                }
+                // "Solo juegos" graba la imagen solo si llegó después de que el juego quedó a la vista en el monitor
+                // que se graba; mientras tanto, negro. La de antes puede ser otra ventana (la que estaba adelante
+                // antes de volver al juego) u otro monitor, y si la captura no manda una nueva (se trabó) quedaría en
+                // el clip en vez del juego.
+                if c.last_enqueued().is_none_or(|last| last < pts) {
+                    if visible {
+                        // Con un juego, nunca: muchos dibujan su propio cursor y el de Windows queda quieto en el medio.
+                        cap.draw_cursor(au.game.pid().is_none());
+                        cap.check(c.convert(pts, cap.version))?;
+                    } else {
+                        cap.check(c.black(pts))?;
+                    }
                 }
             }
-            next_frame = pts + frame_dur;
+            next_frame = ((n + 1) * 10_000_000 + fps as i64 / 2) / fps as i64;
         }
-        if let Some(c) = conv.as_mut() {
-            feed(&mut enc, c, &cap, frame_dur)?;
-        }
-
-        trim_video(&mut packets, now - keep);
-        let a_min = frames_at(now - keep - 20_000_000);
-        au.game_ch.buf.trim_before(a_min);
-        au.desktop.buf.trim_before(a_min);
-        au.mic.buf.trim_before(a_min);
-        au.masks.retain(|m| m.1 > now - keep - 20_000_000);
-
-        // Mientras haya cuadros esperando, se le vuelve a preguntar al encoder cada `FEED_EVERY` en vez de esperar al
-        // cuadro siguiente: el de NVIDIA pide las imágenes de a una, un rato después de recibir la anterior (con la placa
-        // llena, a veces más de un cuadro), y las conversiones terminan en cualquier momento.
+        // Hasta el cuadro siguiente: mientras el encoder pida cuadros, seguirle entregando las conversiones
+        // terminadas (el de NVIDIA pide de a una, un rato después de recibir la anterior, y las conversiones
+        // terminan en cualquier momento). Si no pide más, no hay nada que hacer: dormir hasta el cuadro siguiente
+        // y no girar al vatio, porque cada `cap.poll` y cada `CopyResource` compiten con la conversión y el
+        // encoder por el contexto inmediato de la placa.
         loop {
             let left = next_frame - (now_100ns() - t0);
-            if left <= FEED_EVERY || !conv.as_ref().is_some_and(|c| c.waiting()) {
+            if left <= 0 {
+                break;
+            }
+            if enc.pending_input > 0 {
+                timer.sleep(left.min(feed_every));
+            } else {
                 timer.sleep(left);
                 break;
             }
-            timer.sleep(FEED_EVERY);
             cap.check(enc.poll(&mut out))?;
+            let added = out.len();
             packets.extend(out.drain(..));
-            if let Some(c) = conv.as_mut() {
-                feed(&mut enc, c, &cap, frame_dur)?;
+            seal_gops(&mut packets, added);
+            feed(&mut enc, &mut conv, &cap, frame_dur)?;
+            // Conversión temprana: si el encoder sigue pidiendo y ya se le entregó todo, el cuadro que va a pedir
+            // es el del cuadro que viene, que hoy se convertiría recién en su cuadro: la GPU tarda en terminar y el
+            // encoder se queda esperando (era el techo de ~210 fps). Se convierte ahora con la última imagen
+            // capturada, y a esa altura su cuadro ya está listo. `last_enqueued` evita encolarlo dos veces.
+            if enc.pending_input > 0 {
+                if let Some(c) = conv.as_mut() {
+                    if c.last_enqueued().is_none_or(|last| last < next_frame) {
+                        if visible {
+                            cap.draw_cursor(au.game.pid().is_none());
+                            cap.check(c.convert(next_frame, cap.version))?;
+                        } else {
+                            cap.check(c.black(next_frame))?;
+                        }
+                    }
+                }
             }
         }
+
+        trim_video(&mut packets, now - keep);
+        au.advance(cfg, frames_at(now) - track::LAG, now);
+        if let Some(t) = &mut au.track {
+            t.trim_before(now - keep - 20_000_000);
+        }
+
+        #[cfg(feature = "devtools")]
+        perf.end(now, now_100ns() - woke, fps, || {
+            let mb = |b: usize| b as f64 / 1_048_576.0;
+            let video = packets.iter().map(|p| p.data.len()).sum();
+            let audio = au.game_ch.buf.bytes() + au.desktop.buf.bytes() + au.mic.buf.bytes() + au.track.as_ref().map_or(0, |t| t.bytes());
+            (mb(video), packets.len(), mb(audio))
+        });
     }
 }
 
 /// Le pasa al encoder, en orden, los cuadros que ya terminaron de convertirse, mientras pida más.
-fn feed(enc: &mut Encoder, conv: &mut Converter, cap: &Capture, frame_dur: i64) -> Result<()> {
+fn feed(enc: &mut Encoder, conv: &mut Option<Converter>, cap: &Capture, frame_dur: i64) -> Result<()> {
+    let Some(c) = conv else { return Ok(()) };
     while enc.pending_input > 0 {
-        let Some((tex, pts)) = cap.check(conv.take())? else { break };
-        cap.check(enc.feed(&tex, pts, frame_dur))?;
+        let Some(r) = cap.check(c.ready())? else { break };
+        cap.check(enc.feed(&r.tex, r.pts, frame_dur))?;
+        c.pop();
     }
     Ok(())
+}
+
+/// Junta en un bloque cada GOP que se cerró con uno de los últimos `added` paquetes (un fotograma clave nuevo cierra
+/// el GOP anterior). Ver `Bytes`.
+fn seal_gops(p: &mut VecDeque<Packet>, added: usize) {
+    let n = p.len();
+    for k in n - added..n {
+        if !p[k].key {
+            continue;
+        }
+        if let Some(j) = (0..k).rev().find(|&i| p[i].key) {
+            Bytes::seal(p.range_mut(j..k).collect());
+        }
+    }
 }
 
 /// Descarta GOPs completos que ya quedaron fuera de la ventana.
@@ -491,57 +816,24 @@ fn trim_video(p: &mut VecDeque<Packet>, min_pts: i64) {
     }
 }
 
-/// Mezcla juego, micrófono y escritorio con sus volúmenes (el aviso de guardado se silencia en escritorio).
-/// Corre en el hilo de grabación al apretar la tecla: va por tramos cortos para no frenar la captura
-/// ni pedir otra copia del audio entero.
-fn mixed_audio(cfg: &Config, au: &AudioState, from: i64, to: i64) -> Vec<i16> {
-    const CHUNK: usize = 4096; // frames por tramo
-    let n = (to - from).max(0) as usize;
-    // Partes del canal escritorio donde no sonó el aviso de guardado (los avisos ya están en orden).
-    let frame = |t: i64| ((frames_at(t) - from).max(0) as usize).min(n);
-    let mut desktop = Vec::new();
-    let mut at = 0;
-    for (a, b) in au.masks.iter().map(|&(a, b)| (frame(a), frame(b))).chain([(n, n)]) {
-        if a > at {
-            desktop.push((at, a));
-        }
-        at = at.max(b);
-    }
-
-    let mut out = Vec::with_capacity(n * 2);
-    let mut buf = [0f32; CHUNK * 2];
-    for c0 in (0..n).step_by(CHUNK) {
-        let c1 = (c0 + CHUNK).min(n);
-        let mix = &mut buf[..(c1 - c0) * 2];
-        mix.fill(0.0);
-        let f = from + c0 as i64;
-        if cfg.game_audio {
-            au.game_ch.buf.mix_into(mix, f, cfg.game_volume as f32 / 100.0);
-        }
-        if cfg.mic_audio {
-            au.mic.buf.mix_into(mix, f, cfg.mic_volume as f32 / 100.0);
-        }
-        if cfg.desktop_audio {
-            for &(a, b) in &desktop {
-                let (a, b) = (a.max(c0), b.min(c1));
-                if a < b {
-                    au.desktop.buf.mix_into(&mut mix[(a - c0) * 2..(b - c0) * 2], from + a as i64, cfg.desktop_volume as f32 / 100.0);
-                }
-            }
-        }
-        out.extend(mix.iter().map(|x| x.clamp(i16::MIN as f32, i16::MAX as f32) as i16));
-    }
-    out
-}
-
 /// Arma el trabajo de guardado y lo lanza en otro hilo. Devuelve false si no había nada que guardar.
 fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &AudioState, now: i64, frame_dur: i64, notify: &Notify) -> bool {
+    let started = Instant::now();
     let keep = cfg.seconds as i64 * 10_000_000;
-    let no_video = || tr!("todavía no hay video en el buffer", "there's no video in the buffer yet", "ainda não há vídeo no buffer");
-    let fail = |m: &str| {
-        notify(Event::SaveFailed(m.into()));
+    let no_video = || tr!("todavía no hay video en el buffer", "there's no video in the buffer yet", "ainda não há vídeo no buffer").into();
+    let fail = |m: String| {
+        log(&format!("guardar: se descarta, {m}"));
+        notify(Event::SaveFailed(m));
         false
     };
+    // En "Solo juegos" sin un juego abierto, todo el buffer es negro: no se guarda un clip vacío.
+    if cfg.capture_mode == CaptureMode::GamesOnly && au.game.pid().is_none() {
+        return fail(tr!(
+            "No se detectó ningún juego. En el modo «Solo juegos» solo se graba un juego en pantalla completa.",
+            "No game detected. In \"Games only\" mode, only a game in full screen is recorded",
+            "Nenhum jogo detectado. No modo \"Somente jogos\", só se grava um jogo em tela cheia"
+        ).into());
+    }
     let Some(video_type) = enc.type_blob() else { return fail(no_video()) };
     let min = now - keep;
     let start = packets
@@ -549,49 +841,68 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
         .rposition(|p| p.key && p.pts <= min)
         .or_else(|| packets.iter().position(|p| p.key));
     let Some(start) = start else { return fail(no_video()) };
+    // Comparte los bytes con el buffer (cada paquete apunta a su bloque): no copia el video.
     let pk: Vec<Packet> = packets.iter().skip(start).cloned().collect();
     let base = pk[0].pts;
     let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
     let secs = (end - base) as f64 / 10_000_000.0;
+    // La pista va un poco detrás del presente: lo que le falta hasta el final del video se mezcla ahora con el audio
+    // que ya llegó (sin moverla) y se comprime en el hilo que guarda.
+    let audio = au.track.as_ref().and_then(|t| t.clip(base, end, &inputs(cfg, &au.game_ch, &au.mic, &au.desktop), &au.masks));
     log(&format!(
         "clip: {} cuadros en {secs:.1} s ({:.1} por segundo), {} fotogramas clave",
         pk.len(),
         pk.len() as f64 / secs,
         pk.iter().filter(|p| p.key).count()
     ));
-    let audio = cfg.audio_on().then(|| mixed_audio(cfg, au, frames_at(base), frames_at(end)));
-    if au.game.pid().is_none() {
-        if cfg.game_audio {
-            log("clip sin canal de juego: no se detectó ningún juego");
-        }
-        if cfg.capture_mode == CaptureMode::GamesOnly {
-            log("clip en negro: el modo \"Solo juegos\" no detectó ningún juego en pantalla completa");
-        }
+    if au.game.pid().is_none() && cfg.game_audio {
+        log("clip sin canal de juego: no se detectó ningún juego");
     }
 
-    // En "Solo juegos" el clip es del juego: va a una carpeta con su nombre. Lo demás, a la de los clips.
-    let game_dir = au.game.name().map(|g| clean_name(&g)).filter(|g| !g.is_empty());
-    let dir = match game_dir {
-        Some(g) if cfg.capture_mode == CaptureMode::GamesOnly => cfg.output_dir.join(g),
-        _ => cfg.output_dir.clone(),
-    };
-    let stamp = file_stamp();
-    let mut path = dir.join(format!("Clippy_{stamp}.mp4"));
-    let mut i = 2;
-    while path.exists() {
-        path = dir.join(format!("Clippy_{stamp}_{i}.mp4"));
-        i += 1;
-    }
-    let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio };
+    // Mientras el juego esté abierto, sus clips van a una carpeta con su nombre adentro de la de los clips (aunque se
+    // guarde con Alt+Tab en el escritorio). Sin juego, a la de los clips.
+    // El nombre del archivo también lleva el juego y un número que sigue al del último clip, para que se sepa de dónde
+    // es aunque se mueva de carpeta ("VALORANT 4").
+    let game = au.game.name();
+    let game_dir = game.as_deref().map(clean_name).filter(|g| !g.is_empty());
+    let dir = game_dir.map_or_else(|| cfg.output_dir.clone(), |g| cfg.output_dir.join(g));
+    let path = dir.join(format!("{}.mp4", next_stem(&dir, game.as_deref())));
     let notify = notify.clone();
-    std::thread::spawn(move || match mux::write(job) {
-        Ok(p) => {
-            log(&format!("clip guardado: {}", p.display()));
-            notify(Event::Saved(p));
+    // Cuánto se frenó el hilo de grabación, cuánto tardó comprimir la cola del audio ("mezcla") y cuánto escribir el MP4
+    // (lo lee tools/medir.ps1).
+    let held = started.elapsed();
+    std::thread::spawn(move || {
+        let ms = |d: Duration| d.as_millis();
+        let t = Instant::now();
+        let audio = audio.and_then(|a| {
+            let _mf = Mf::init();
+            a.complete()
+        });
+        let mixed = t.elapsed();
+        if let Some(a) = &audio {
+            let (first, last) = (&a.packets[0], &a.packets[a.packets.len() - 1]);
+            let ms = |t: i64| t as f64 / 10_000.0;
+            log(&format!(
+                "audio del clip: {} paquetes AAC, de {:+.1} ms a {:+.1} ms del video",
+                a.packets.len(),
+                ms(first.pts - base),
+                ms(last.pts + time_of(AAC_FRAME as i64) - end)
+            ));
         }
-        Err(e) => {
-            log(&format!("no se pudo guardar el clip: {e:?}"));
-            notify(Event::SaveFailed(e.to_string()));
+        let t = Instant::now();
+        let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio };
+        match mux::write(job) {
+            Ok(p) => {
+                let (held, mixed, written) = (ms(held), ms(mixed), ms(t.elapsed()));
+                log(&format!("clip guardado: {} (grabación frenada {held} ms, mezcla {mixed} ms, MP4 {written} ms)", p.display()));
+                #[cfg(feature = "devtools")]
+                crate::perf::saved(held as u64, mixed as u64, written as u64);
+                notify(Event::Saved(p));
+            }
+            Err(e) => {
+                log(&format!("no se pudo guardar el clip: {e:?}"));
+                notify(Event::SaveFailed(e.to_string()));
+            }
         }
     });
     true

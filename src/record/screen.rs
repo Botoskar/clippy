@@ -4,14 +4,22 @@
 
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_REGISTRY_SETTINGS};
+use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, LPARAM, RECT};
+use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_REGISTRY_SETTINGS, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW,
+};
 
 pub struct Screen {
     /// "\\.\DISPLAY1", el mismo nombre que da DXGI.
     pub name: String,
     /// Resolución nativa del panel, ya girada como el escritorio.
     pub panel: (u32, u32),
+    /// Nombre del monitor que informa él mismo ("DELL S2721DGF"); vacío si no lo dice.
+    // Se muestra en la Fase 3 (`settings/`), en la lista de monitores.
+    #[allow(dead_code)]
+    pub model: String,
     /// La GPU encaja con bandas negras una imagen de otra forma en vez de estirarla.
     pub keeps_shape: bool,
 }
@@ -22,6 +30,13 @@ pub fn all() -> Vec<Screen> {
         .into_iter()
         .filter_map(|(name, p)| {
             let t = &p.targetInfo;
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, size_of_val(&target), t.adapterId, t.id);
+            let model = if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0 {
+                wide(&target.monitorFriendlyDeviceName)
+            } else {
+                String::new()
+            };
             let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
             pref.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, size_of_val(&pref), t.adapterId, t.id);
             if unsafe { DisplayConfigGetDeviceInfo(&mut pref.header) } != 0 || pref.width == 0 || pref.height == 0 {
@@ -33,6 +48,7 @@ pub fn all() -> Vec<Screen> {
                 panel: if turned { (pref.height, pref.width) } else { (pref.width, pref.height) },
                 // Sin escalado de la GPU (IDENTITY) escala el monitor, que casi siempre estira.
                 keeps_shape: matches!(t.scaling, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX | DISPLAYCONFIG_SCALING_CENTERED),
+                model,
             })
         })
         .collect()
@@ -82,6 +98,14 @@ fn paths() -> Vec<(String, DISPLAYCONFIG_PATH_INFO)> {
     }
 }
 
+/// Si el monitor `name` está girado 90° o 270°: la captura de Windows manda la imagen girada, así que ahí
+/// se usa la duplicación de DXGI, que la endereza. Si no se puede leer, se asume que no.
+pub fn rotated(name: &str) -> bool {
+    paths().into_iter().find(|(n, _)| n == name).is_some_and(|(_, p)| {
+        matches!(p.targetInfo.rotation, DISPLAYCONFIG_ROTATION_ROTATE90 | DISPLAYCONFIG_ROTATION_ROTATE270)
+    })
+}
+
 /// Resolución del escritorio que eligió el usuario en Windows (la guardada, no la que puso un juego
 /// en pantalla completa). None si no se puede leer.
 pub fn desktop(name: &str) -> Option<(u32, u32)> {
@@ -100,4 +124,75 @@ fn header(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, size: usize, adapter: windows::W
 pub fn wide(s: &[u16]) -> String {
     let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
     String::from_utf16_lossy(&s[..n])
+}
+
+/// Un monitor del escritorio, para elegir cuál grabar.
+// Se consume en la Fase 3 (`settings/`).
+#[allow(dead_code)]
+pub struct Monitor {
+    /// "\\.\DISPLAY1": lo que se guarda en config.json.
+    pub name: String,
+    /// "Monitor 1 · DELL S2721DGF · 2560×1440 (principal)", para mostrar.
+    pub label: String,
+}
+
+/// Los monitores del escritorio, del 1 en adelante (el número de "Pantalla" en la Configuración de Windows).
+// Se consume en la Fase 3 (`settings/`).
+#[allow(dead_code)]
+pub fn monitors() -> Vec<Monitor> {
+    let screens = all();
+    let mut v: Vec<(u32, Monitor)> = desktop_monitors()
+        .into_iter()
+        .map(|(_, mi)| {
+            let name = wide(&mi.szDevice);
+            let r = mi.monitorInfo.rcMonitor;
+            let (w, h) = desktop(&name).unwrap_or(((r.right - r.left) as u32, (r.bottom - r.top) as u32));
+            let number = display_number(&name);
+            let mut label = format!("Monitor {number}");
+            if let Some(m) = screens.iter().find(|s| s.name == name).map(|s| &s.model).filter(|m| !m.is_empty()) {
+                label += &format!(" · {m}");
+            }
+            label += &format!(" · {w}×{h}");
+            if mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
+                label += " (principal)";
+            }
+            (number, Monitor { name, label })
+        })
+        .collect();
+    v.sort_by_key(|(n, _)| *n);
+    v.into_iter().map(|(_, m)| m).collect()
+}
+
+/// El monitor que se llama así ahora mismo (None si no está conectado o `name` está vacío). Liviano: lo
+/// consulta la grabadora cada vez que revisa qué monitor grabar.
+pub fn find(name: &str) -> Option<HMONITOR> {
+    if name.is_empty() {
+        return None;
+    }
+    desktop_monitors().into_iter().find(|(_, mi)| wide(&mi.szDevice) == name).map(|(h, _)| h)
+}
+
+/// "\.\DISPLAY2" → 2.
+#[allow(dead_code)]
+fn display_number(name: &str) -> u32 {
+    name.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(u32::MAX)
+}
+
+fn desktop_monitors() -> Vec<(HMONITOR, MONITORINFOEXW)> {
+    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        (*(lp.0 as *mut Vec<HMONITOR>)).push(m);
+        true.into()
+    }
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(add), LPARAM(&mut handles as *mut _ as isize));
+    }
+    handles
+        .into_iter()
+        .filter_map(|h| {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            unsafe { GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO) }.as_bool().then_some((h, mi))
+        })
+        .collect()
 }

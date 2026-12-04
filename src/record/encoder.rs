@@ -1,7 +1,7 @@
-//! Codificador H.264 de Media Foundation. Primero el de la placa de video (NVENC / AMF / QuickSync), que
-//! recibe texturas NV12 de la GPU directo, sin copias a la CPU. Si la placa no tiene (RX 6400, máquinas
-//! virtuales, controladores viejos), el de Windows por procesador: la conversión a NV12 sigue en la GPU
-//! y solo la imagen ya convertida pasa a la memoria.
+//! Codificador H.264, HEVC o AV1 de Media Foundation. Primero el de la placa de video (NVENC / AMF / QuickSync),
+//! que recibe texturas NV12 de la GPU directo, sin copias a la CPU; si la placa no tiene el códec pedido, H.264 de
+//! la misma placa. Si no tiene ninguno (RX 6400, máquinas virtuales, controladores viejos), el H.264 de Windows por
+//! procesador: la conversión a NV12 sigue en la GPU y solo la imagen ya convertida pasa a la memoria.
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -15,15 +15,56 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 
-use crate::config::fit_short;
+use crate::config::{fit_short, Codec};
 use crate::i18n::tr;
 use crate::log::log;
 
 #[derive(Clone)]
 pub struct Packet {
-    pub data: Arc<[u8]>,
+    pub data: Bytes,
     pub pts: i64,
     pub key: bool,
+}
+
+/// Los bytes de un paquete de video. Recién salido del encoder es un bloque propio; cuando su GOP se cierra (llega el
+/// fotograma clave siguiente), `seal` junta todo el GOP en un solo bloque grande y cada paquete pasa a ser un tramo.
+/// Como el buffer se recorta de a GOPs enteros, cada bloque se suelta entero: la memoria vuelve a Windows en vez de
+/// quedar en el heap como miles de pedazos de 60 KB cuando el buffer se achica.
+#[derive(Clone)]
+pub struct Bytes {
+    block: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+
+impl Bytes {
+    pub(super) fn own(data: Vec<u8>) -> Bytes {
+        let end = data.len();
+        Bytes { block: Arc::new(data), start: 0, end }
+    }
+
+    /// Junta los paquetes de un GOP cerrado en un solo bloque, sin cambiar sus bytes.
+    pub fn seal(gop: Vec<&mut Packet>) {
+        let mut block = Vec::with_capacity(gop.iter().map(|p| p.data.len()).sum());
+        let mut ranges = Vec::with_capacity(gop.len());
+        for p in &gop {
+            let start = block.len();
+            block.extend_from_slice(&p.data);
+            ranges.push((start, block.len()));
+        }
+        let block = Arc::new(block);
+        for (p, (start, end)) in gop.into_iter().zip(ranges) {
+            p.data = Bytes { block: block.clone(), start, end };
+        }
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.block[self.start..self.end]
+    }
 }
 
 /// Con qué se codifica el video (lo muestra la ventana principal).
@@ -58,13 +99,16 @@ pub struct Encoder {
     pub pending_input: u32,
     /// SPS y PPS del último fotograma clave: los que de verdad usa el video.
     seq_header: Option<Vec<u8>>,
-    provides_samples: bool,
-    out_size: u32,
+    /// Donde escribe sus paquetes un encoder que no trae muestras propias (el de procesador): se crea una vez y se
+    /// reusa, en vez de pedir 4 MB de memoria en cada consulta.
+    out_sample: Option<IMFSample>,
     pub name: String,
     /// Tamaño y cuadros por segundo con que codifica (el de procesador puede usar menos que lo pedido).
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Con qué formato codifica (el pedido, o H.264 si la placa no tiene el otro).
+    pub codec: Codec,
 }
 
 /// Cómo le llegan las imágenes al encoder.
@@ -76,22 +120,35 @@ enum Path {
 }
 
 impl Encoder {
-    /// Usa el encoder de la placa que captura; si no hay o no arranca, el de Windows por procesador.
-    pub fn new(device: &ID3D11Device, luid: LUID, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Self> {
+    /// Usa el encoder `codec` de la placa que captura (si no lo tiene, el H.264); si no hay o no arranca, el H.264
+    /// de Windows por procesador. `quality_mbps`: la calidad elegida (ver `Codec::bitrate`).
+    pub fn new(device: &ID3D11Device, luid: LUID, w: u32, h: u32, fps: u32, codec: Codec, quality_mbps: u32) -> Result<Self> {
         unsafe {
-            // Si ni se pueden buscar (máquinas virtuales, el adaptador básico de Windows), también va el procesador.
-            let gpu_encoders = gpu_encoders(luid).unwrap_or_else(|e| {
-                log(&format!("no se pudieron buscar encoders en la placa: {e}"));
-                Vec::new()
-            });
-            for (act, name, vendor) in gpu_encoders {
-                let gpu = act.ActivateObject::<IMFTransform>().map_err(Into::into).and_then(|mft| {
-                    let path = gpu_path(&mft, device, &name, vendor)?;
-                    Self::open(mft, path, name.clone(), w, h, fps, bitrate)
+            // AV1, HEVC y H.264 son transforms distintos: se buscan por separado, y con un códec sin encoder propio
+            // se cae al H.264 de la misma placa (no al procesador).
+            let wanted: &[Codec] = match codec {
+                Codec::Av1 => &[Codec::Av1, Codec::H264],
+                Codec::Hevc => &[Codec::Hevc, Codec::H264],
+                Codec::H264 => &[Codec::H264],
+            };
+            for &c in wanted {
+                if c != codec {
+                    log(&format!("la placa no tiene encoder {}: se graba con {}", codec.label(), c.label()));
+                }
+                // Si ni se pueden buscar (máquinas virtuales, el adaptador básico de Windows), también va el procesador.
+                let gpu_encoders = gpu_encoders(luid, c).unwrap_or_else(|e| {
+                    log(&format!("no se pudieron buscar encoders {} en la placa: {e}", c.label()));
+                    Vec::new()
                 });
-                match gpu {
-                    Ok(e) => return Ok(e),
-                    Err(e) => log(&format!("no se pudo usar {name}: {e}")),
+                for (act, name, vendor) in gpu_encoders {
+                    let gpu = act.ActivateObject::<IMFTransform>().map_err(Into::into).and_then(|mft| {
+                        let path = gpu_path(&mft, device, &name, vendor)?;
+                        Self::open(mft, path, name.clone(), c, w, h, fps, c.bitrate(quality_mbps))
+                    });
+                    match gpu {
+                        Ok(e) => return Ok(e),
+                        Err(e) => log(&format!("no se pudo usar {name}: {e}")),
+                    }
                 }
             }
             log("sin encoder de video en la placa: se codifica con el procesador");
@@ -105,35 +162,52 @@ impl Encoder {
             })?;
             let (w, h) = fit_short((w, h), CPU_MAX_SHORT);
             let path = Path::Cpu(Readback::new(device, w, h)?);
-            Self::open(mft, path, "H.264 de Windows (procesador)".into(), w, h, fps.min(CPU_MAX_FPS), bitrate)
+            let bitrate = Codec::H264.bitrate(quality_mbps);
+            Self::open(mft, path, "H.264 de Windows (procesador)".into(), Codec::H264, w, h, fps.min(CPU_MAX_FPS), bitrate)
         }
     }
 
-    unsafe fn open(mft: IMFTransform, path: Path, name: String, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn open(mft: IMFTransform, path: Path, name: String, codec: Codec, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Self> {
         let cpu = matches!(path, Path::Cpu(_));
         let api = mft.cast::<ICodecAPI>().ok();
         if let Some(api) = &api {
             let set = |g: &GUID, v: VARIANT| {
-                let _ = api.SetValue(g, &v);
+                if let Err(e) = api.SetValue(g, &v) {
+                    log(&format!("encoder {}: el ajuste {g:?} no se pudo aplicar ({e})", codec.label()));
+                }
             };
             set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32));
             set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate));
+            // Preset máximo de velocidad: a 240 fps la placa no da para más calidad que 0, y con contenido
+            // real cualquier valor mayor cuesta fps (con 60 se cae a ~180). Los MFT de NVIDIA lo rechazan, pero
+            // los de AMD/Intel sí lo toman.
+            set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
             // Un fotograma clave por segundo (si no aparecen, `feed` los pide a mano: hay encoders que ignoran esto).
+            // Hint de tiempo real: una grabadora produce cuadros a ritmo constante y consume la salida al toque.
+            // Los MFT de NVIDIA no aceptan QualityVsSpeed (lo rechazan con E_INVALIDARG, se anota en el log si
+            // cambia): el preset que usan es el de fábrica, pensado para grabar en vivo.
+            set(&CODECAPI_AVEncCommonRealTime, VARIANT::from(true));
             set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps));
             set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
             set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
-            if cpu {
-                // Lo más rápido: el procesador también lo usa el juego.
-                set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
-            }
         }
 
         let ot = MFCreateMediaType()?;
         ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        ot.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        ot.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
         ot.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         set_video_common(&ot, w, h, fps)?;
-        ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        match codec {
+            // 1080p240 roza el tope de cuadros del nivel 5.1: se pide 5.2 explícito (si el MFT lo acepta).
+            Codec::H264 => {
+                ot.SetUINT32(&MF_MT_MPEG2_LEVEL, eAVEncH264VLevel5_2.0 as u32)?;
+                ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            }
+            Codec::Hevc => ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)?,
+            // AV1 no lleva perfil en el tipo de salida.
+            Codec::Av1 => {}
+        }
         mft.SetOutputType(0, &ot, 0)?;
 
         let it = MFCreateMediaType()?;
@@ -149,6 +223,13 @@ impl Encoder {
         let provides = info.dwFlags
             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
             != 0;
+        let out_sample = if provides {
+            None
+        } else {
+            let s = MFCreateSample()?;
+            s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(4 * 1024 * 1024))?)?;
+            Some(s)
+        };
 
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -162,12 +243,12 @@ impl Encoder {
             path,
             pending_input: 0,
             seq_header: None,
-            provides_samples: provides,
-            out_size: info.cbSize.max(4 * 1024 * 1024),
+            out_sample,
             name,
             width: w,
             height: h,
             fps,
+            codec,
         })
     }
 
@@ -209,12 +290,14 @@ impl Encoder {
     /// Saca un paquete del encoder, si tiene uno listo.
     fn pull(&mut self, out: &mut Vec<Packet>) -> Result<bool> {
         unsafe {
-            let own = if self.provides_samples {
-                None
-            } else {
-                let s = MFCreateSample()?;
-                s.AddBuffer(&MFCreateMemoryBuffer(self.out_size)?)?;
-                Some(s)
+            let own = match &self.out_sample {
+                Some(s) => {
+                    // Sin las marcas del paquete anterior (ej. fotograma clave) y vacía.
+                    s.DeleteAllItems()?;
+                    s.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                    Some(s.clone())
+                }
+                None => None,
             };
             let mut buf = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -244,13 +327,13 @@ impl Encoder {
             let mut p = std::ptr::null_mut();
             let mut len = 0u32;
             mb.Lock(&mut p, None, Some(&mut len))?;
-            let data: Arc<[u8]> = std::slice::from_raw_parts(p, len as usize).into();
+            let data = Bytes::own(std::slice::from_raw_parts(p, len as usize).to_vec());
             mb.Unlock()?;
 
             // Un clip tiene que empezar en una imagen IDR: con otra imagen "limpia" (I sin IDR, que algunos
             // encoders marcan igual) los reproductores muestran negro o verde hasta el próximo IDR.
             // Si la salida no es Annex B no se puede mirar adentro y vale la marca del encoder.
-            let key = if is_annex_b(&data) { is_keyframe(&data) } else { clean };
+            let key = if is_annex_b(&data) { is_keyframe(&data, self.codec) } else { clean };
             if key {
                 self.last_key = pts;
             } else if pts - self.last_key > KEY_LATE && !self.warned_keys {
@@ -258,12 +341,20 @@ impl Encoder {
                 log(&format!("el encoder {} no genera fotogramas clave: los clips pueden salir negros o verdes", self.name));
             }
             if key {
-                let ps = Some(param_sets(&data)).filter(|ps| !ps.is_empty());
+                // En H.264 el encabezado se lee del video (hay encoders que publican uno que no coincide con
+                // lo que codifican, como el de AMD); en HEVC, VPS/SPS/PPS del video. En AV1 no hay: el que
+                // publica el encoder es el válido.
+                let ps = (self.codec != Codec::Av1)
+                    .then(|| param_sets(&data, self.codec))
+                    .filter(|ps| !ps.is_empty());
                 if self.seq_header.is_none() {
                     let published = self.published_header();
                     let hex = |h: &Option<Vec<u8>>| h.as_ref().map_or("no".into(), |h| h.iter().map(|b| format!("{b:02x}")).collect::<String>());
                     let same = if ps.is_some() && ps == published { " (iguales)" } else { "" };
-                    log(&format!("encabezado H.264{same}: en el video {}, publicado por el encoder {}", hex(&ps), hex(&published)));
+                    log(&format!("encabezado {}{same}: en el video {}, publicado por el encoder {}", self.codec.label(), hex(&ps), hex(&published)));
+                    if self.codec == Codec::Av1 {
+                        self.seq_header = published;
+                    }
                 }
                 if ps.is_some() {
                     self.seq_header = ps;
@@ -283,7 +374,7 @@ impl Encoder {
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
                 }
             }
-            let buf = match &self.path {
+            let (buf, pts) = match &mut self.path {
                 Path::Gpu { .. } => {
                     let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
                     if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
@@ -291,9 +382,16 @@ impl Encoder {
                             let _ = buf.SetCurrentLength(len);
                         }
                     }
-                    buf
+                    (buf, pts)
                 }
-                Path::Cpu(r) => r.read(tex)?,
+                // Sale la imagen anterior (la de esta queda copiándose): la primera vez, ninguna.
+                Path::Cpu(r) => match r.read(tex, pts)? {
+                    Some(prev) => prev,
+                    None => {
+                        self.pending_input -= 1;
+                        return Ok(());
+                    }
+                },
             };
             let s = MFCreateSample()?;
             s.AddBuffer(&buf)?;
@@ -376,12 +474,20 @@ unsafe fn gpu_path(mft: &IMFTransform, device: &ID3D11Device, name: &str, vendor
     Ok(Path::Gpu { events: mft.cast()?, _mgr: mgr, vendor })
 }
 
-/// Encoders H.264 de la placa que captura (importa en notebooks con dos GPUs), con nombre y fabricante.
-unsafe fn gpu_encoders(luid: LUID) -> Result<Vec<(IMFActivate, String, Option<String>)>> {
+fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Encoders `codec` de la placa que captura (importa en notebooks con dos GPUs), con nombre y fabricante.
+unsafe fn gpu_encoders(luid: LUID, codec: Codec) -> Result<Vec<(IMFActivate, String, Option<String>)>> {
     // Prueba: en una placa que no existe la búsqueda falla, y se tiene que seguir con el procesador.
     let luid = if skip_gpu() { LUID { LowPart: u32::MAX, HighPart: i32::MAX } } else { luid };
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1)?;
     let attrs = attrs.unwrap();
@@ -421,6 +527,44 @@ fn skip_gpu() -> bool {
     std::env::var_os("CLIPPY_CPU_ENCODER").is_some()
 }
 
+/// Qué códecs tiene alguna placa de la PC por hardware (para la UI: no ofrece los que no hay).
+/// Sin el filtro por placa: si hay más de una GPU alcanza con que alguna lo sepa hacer.
+pub fn supported_codecs() -> Vec<Codec> {
+    let all = [(MFVideoFormat_H264, Codec::H264), (MFVideoFormat_HEVC, Codec::Hevc), (MFVideoFormat_AV1, Codec::Av1)];
+    let mut v = Vec::new();
+    for (format, codec) in all {
+        let has = unsafe {
+            gpu_encoders_any(&format).map(|v| !v.is_empty()).unwrap_or(false)
+        };
+        if has {
+            v.push(codec);
+        }
+    }
+    v
+}
+
+/// Encoders de hardware de toda la PC que sacan `output`, sin importar en qué placa.
+unsafe fn gpu_encoders_any(output: &GUID) -> Result<Vec<IMFActivate>> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *output };
+    let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&input),
+        Some(&output),
+        &mut ptr,
+        &mut count,
+    )?;
+    if ptr.is_null() {
+        return Ok(Vec::new());
+    }
+    let v = std::slice::from_raw_parts_mut(ptr, count as usize).iter_mut().filter_map(|a| a.take()).collect();
+    CoTaskMemFree(Some(ptr as *const _));
+    Ok(v)
+}
+
 #[cfg(not(feature = "devtools"))]
 fn skip_gpu() -> bool {
     false
@@ -449,7 +593,9 @@ unsafe fn string_attr(act: &IMFActivate, key: &GUID) -> Option<String> {
 
 /// Copia las imágenes NV12 ya convertidas en la GPU a la memoria, para el encoder por procesador.
 struct Readback {
-    staging: ID3D11Texture2D,
+    staging: [ID3D11Texture2D; 2],
+    /// La copia que se está escribiendo y el tiempo de su imagen (se lee en la próxima).
+    pending: Option<(usize, i64)>,
     context: ID3D11DeviceContext,
     w: usize,
     h: usize,
@@ -469,16 +615,25 @@ impl Readback {
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             MiscFlags: 0,
         };
-        let mut staging = None;
-        device.CreateTexture2D(&d, None, Some(&mut staging))?;
-        Ok(Self { staging: staging.unwrap(), context: device.GetImmediateContext()?, w: w as usize, h: h as usize })
+        let one = || -> Result<ID3D11Texture2D> {
+            let mut t = None;
+            device.CreateTexture2D(&d, None, Some(&mut t))?;
+            t.ok_or_else(|| anyhow!("sin textura de lectura"))
+        };
+        Ok(Self { staging: [one()?, one()?], pending: None, context: device.GetImmediateContext()?, w: w as usize, h: h as usize })
     }
 
-    /// La imagen en un buffer de memoria con las filas juntas: el plano Y y después el UV intercalado.
-    unsafe fn read(&self, tex: &ID3D11Texture2D) -> Result<IMFMediaBuffer> {
-        self.context.CopyResource(&self.staging, tex);
+    /// Manda a copiar `tex` (de tiempo `pts`) y devuelve la imagen anterior con su tiempo, en un buffer de memoria
+    /// con las filas juntas: el plano Y y después el UV intercalado. Usa dos copias que se turnan: mientras la placa
+    /// copia una imagen, se lee la anterior, que ya terminó. Leer la recién copiada frenaría el hilo de grabación
+    /// hasta que la placa, ocupada con el juego, llegue a copiarla.
+    unsafe fn read(&mut self, tex: &ID3D11Texture2D, pts: i64) -> Result<Option<(IMFMediaBuffer, i64)>> {
+        let i = self.pending.map_or(0, |(j, _)| 1 - j);
+        self.context.CopyResource(&self.staging[i], tex);
+        let Some((prev, prev_pts)) = self.pending.replace((i, pts)) else { return Ok(None) };
+        let staging = &self.staging[prev];
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
         let len = self.w * self.h * 3 / 2;
         let copy = || -> Result<IMFMediaBuffer> {
             let buf = MFCreateMemoryBuffer(len as u32)?;
@@ -493,8 +648,8 @@ impl Readback {
             Ok(buf)
         };
         let r = copy();
-        self.context.Unmap(&self.staging, 0);
-        r
+        self.context.Unmap(staging, 0);
+        r.map(|buf| Some((buf, prev_pts)))
     }
 }
 
@@ -524,8 +679,22 @@ fn nals(d: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn nal_type(n: &[u8]) -> u8 {
-    n[0] & 0x1f
+/// Tipo de NAL: en H.264, los 5 bits bajos del primer byte; en H.265, los 6 del medio.
+fn nal_type(n: &[u8], codec: Codec) -> u8 {
+    match codec {
+        Codec::H264 => n[0] & 0x1f,
+        Codec::Hevc => (n[0] >> 1) & 0x3f,
+        Codec::Av1 => 0,
+    }
+}
+
+/// NAL con imagen: H.264 1 a 5, H.265 0 a 31.
+fn is_slice(t: u8, codec: Codec) -> bool {
+    match codec {
+        Codec::H264 => (1..=5).contains(&t),
+        Codec::Hevc => t <= 31,
+        Codec::Av1 => false,
+    }
 }
 
 /// ¿Empieza con un código de inicio (00 00 01 o 00 00 00 01)?
@@ -533,16 +702,47 @@ fn is_annex_b(d: &[u8]) -> bool {
     d.starts_with(&[0, 0, 1]) || d.starts_with(&[0, 0, 0, 1])
 }
 
-/// ¿Hay una imagen IDR (NAL 5)?
-fn is_keyframe(d: &[u8]) -> bool {
-    nals(d).iter().any(|n| nal_type(n) == 5)
+/// Dónde empieza el código de inicio del primer NAL con imagen y su tipo. Los encabezados (SPS, PPS, SEI) van
+/// antes: se lee hasta ahí y no la imagen entera, que es casi todo el paquete.
+fn first_slice(d: &[u8], codec: Codec) -> Option<(usize, u8)> {
+    let mut i = 0;
+    while i + 3 < d.len() {
+        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
+            let t = nal_type(&d[i + 3..], codec);
+            if is_slice(t, codec) {
+                return Some((i, t));
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
-/// SPS (7) y PPS (8), para el encabezado del MP4.
-fn param_sets(d: &[u8]) -> Vec<u8> {
+/// ¿Se puede empezar el clip acá? H.264: imagen IDR (5). H.265: IDR, CRA o BLA (16 a 21); sin imágenes B, las
+/// tres arrancan limpias.
+fn is_keyframe(d: &[u8], codec: Codec) -> bool {
+    first_slice(d, codec).is_some_and(|(_, t)| match codec {
+        Codec::H264 => t == 5,
+        Codec::Hevc => (16..=21).contains(&t),
+        Codec::Av1 => false,
+    })
+}
+
+/// Encabezados del video para el MP4 (van antes de la imagen): H.264 SPS y PPS (7, 8); H.265 VPS, SPS y PPS
+/// (32 a 34).
+fn param_sets(d: &[u8], codec: Codec) -> Vec<u8> {
+    let headers = &d[..first_slice(d, codec).map_or(d.len(), |(i, _)| i)];
     let mut v = Vec::new();
-    for n in nals(d) {
-        if matches!(nal_type(n), 7 | 8) {
+    for n in nals(headers) {
+        let t = nal_type(n, codec);
+        let param = match codec {
+            Codec::H264 => matches!(t, 7 | 8),
+            Codec::Hevc => (32..=34).contains(&t),
+            Codec::Av1 => false,
+        };
+        if param {
             v.extend_from_slice(&[0, 0, 0, 1]);
             v.extend_from_slice(n);
         }

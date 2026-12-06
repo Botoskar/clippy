@@ -420,7 +420,7 @@ impl SettingsApp {
                 ),
             );
             row(ui, tr!("Cuadros por segundo", "Frames per second", "Quadros por segundo"), LABEL_W, |ui| {
-                seg(ui, &mut self.cfg.fps, &[(30, "30"), (60, "60"), (120, "120"), (240, "240")]);
+                seg(ui, &mut self.cfg.fps, &[(30, "30"), (60, "60"), (120, "120"), (200, "200"), (240, "240")]);
             });
             let codec = if self.cfg.codec == Codec::Av1 { "AV1" } else if self.cfg.codec == Codec::Hevc { "HEVC" } else { "H.264" };
             hint(

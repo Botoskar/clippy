@@ -270,7 +270,7 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        if !matches!(self.fps, 30 | 60 | 120 | 240) {
+        if !matches!(self.fps, 30 | 60 | 120 | 200 | 240) {
             self.fps = 60;
         }
         self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_MBPS, MAX_MBPS);
@@ -320,6 +320,7 @@ impl Config {
         // A más cuadros por segundo, más se acerca el encoder al bitrate elegido (menos margen se descuenta).
         let frac = match self.fps {
             240 => 5,
+            200 => 6,
             120 => 7,
             _ => 10,
         };

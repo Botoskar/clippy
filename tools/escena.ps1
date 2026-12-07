@@ -55,6 +55,7 @@ public class Escena : Form {
     readonly bool continuo;
     public Escena(int seconds, bool dificil, bool cont) { continuo = cont;
         FormBorderStyle = FormBorderStyle.None;
+        Text = "VersusEscena"; // el versus la busca por título para ponerla al frente
         StartPosition = FormStartPosition.Manual;
         Bounds = Screen.PrimaryScreen.Bounds;
         TopMost = true;

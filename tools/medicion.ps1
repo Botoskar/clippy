@@ -68,6 +68,8 @@ function Read-Medidor($m) {
 # Aprieta una tecla con sus modificadores (MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_WIN = 8), como el usuario.
 Add-Type -Namespace Medicion -Name Teclas -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);'
 function Send-Tecla([int]$Vk, [int]$Mods = 0) {
+    # Soltar modificadores que hayan quedado apretados: si no, F9 llega como Ctrl+F9 y no coincide.
+    foreach ($k in 0x11, 0x12, 0x10, 0x5B, 0xA5) { [Medicion.Teclas]::keybd_event([byte]$k, 0, 2, [UIntPtr]::Zero) }
     $modKeys = @(@(1, 0x12), @(2, 0x11), @(4, 0x10), @(8, 0x5B)) | Where-Object { $Mods -band $_[0] } | ForEach-Object { [byte]$_[1] }
     foreach ($k in $modKeys) { [Medicion.Teclas]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }
     [Medicion.Teclas]::keybd_event([byte]$Vk, 0, 0, [UIntPtr]::Zero)

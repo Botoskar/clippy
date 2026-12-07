@@ -37,8 +37,58 @@ $BufferSeg = 30
 Add-Type -Namespace Versus -Name Win -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 '@
+Add-Type -Namespace VersusF9 -Name Win -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+[DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+'@
+function Get-Mods {
+    $m = @()
+    if ([VersusF9.Win]::GetAsyncKeyState(0x11) -band 0x8000) { $m += "Ctrl" }
+    if ([VersusF9.Win]::GetAsyncKeyState(0x12) -band 0x8000) { $m += "Alt" }
+    if ([VersusF9.Win]::GetAsyncKeyState(0x10) -band 0x8000) { $m += "Shift" }
+    if ([VersusF9.Win]::GetAsyncKeyState(0x5B) -band 0x8000) { $m += "Win" }
+    if ($m.Count) { $m -join "+" } else { "ninguno" }
+}
+# Si otro programa tiene la tecla, el versus no puede guardar nada: mejor decirlo antes de medir.
+function Test-F9 {
+    try {
+        if ([VersusF9.Win]::RegisterHotKey([IntPtr]::Zero, 0x7FF1, 0, 0x78)) {
+            [void][VersusF9.Win]::UnregisterHotKey([IntPtr]::Zero, 0x7FF1); "libre"
+        } else { "OCUPADO (" + [Runtime.InteropServices.Marshal]::GetLastWin32Error() + ")" }
+    } catch { "error: " + $_.Exception.Message }
+}
 function Find-Clase([string]$clase) { [Versus.Win]::FindWindow($clase, [NullString]::Value) }
+
+# La escena tiene que quedar al frente: si el primer plano es Discord o el navegador (Chromium), el teclado
+# inyectado se pierde cada tanto y el F9 no llega. Con la escena al frente llega siempre.
+$script:hEscena = [IntPtr]::Zero
+function Foco-Nombre {
+    $h = [Versus.Win]::GetForegroundWindow()
+    if ($script:hEscena -ne [IntPtr]::Zero -and $h -eq $script:hEscena) { return "escena" }
+    $p = 0
+    [void][Versus.Win]::GetWindowThreadProcessId($h, [ref]$p)
+    if ($p -eq 0) { return "(ninguno)" }
+    $n = (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName
+    if ($n) { $n } else { "pid $p" }
+}
+function Set-EscenaAlFrente {
+    if ($script:hEscena -eq [IntPtr]::Zero) { return $false }
+    if ([Versus.Win]::GetForegroundWindow() -eq $script:hEscena) { return $true }
+    # Un toque de Alt destraba SetForegroundWindow para un proceso en segundo plano.
+    [Versus.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [void][Versus.Win]::ShowWindow($script:hEscena, 9)
+    [void][Versus.Win]::SetForegroundWindow($script:hEscena)
+    [Versus.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 150
+    [Versus.Win]::GetForegroundWindow() -eq $script:hEscena
+}
 
 # --- Los exe -----------------------------------------------------------------------------------------------------------
 function Get-UltimaVersion([string]$repoGh, [string]$asset) {
@@ -65,7 +115,8 @@ foreach ($exe in @($Clippy, $Bals)) { if (-not (Test-Path $exe)) { throw "No exi
 # --- Cómo se configura, se abre y se cierra cada uno -------------------------------------------------------------------
 # Los dos guardan con F9 (la tecla no cambia el rendimiento y así se aprietan igual).
 function Set-ClippyConfig([string]$datos, [string]$clips) {
-    $cfg = [ordered]@{ output_dir = $clips; sound_on_save = $false; hotkey_vk = 0x78; hotkey_mods = 0; seconds = $BufferSeg; capture_mode = "pantalla" }
+    # monitor fijo: vacío hace que Clippy siga a la ventana activa y puede grabar el otro monitor.
+    $cfg = [ordered]@{ output_dir = $clips; sound_on_save = $false; notify_on_save = $false; hotkey_vk = 0x78; hotkey_mods = 0; seconds = $BufferSeg; capture_mode = "pantalla"; monitor = '\\.\DISPLAY1' }
     if ($Ajustes -eq "igualados") {
         $cfg.fps = 60; $cfg.resolution = 1080; $cfg.bitrate_mbps = 10; $cfg.codec = "h264"
         $cfg.game_audio = $true; $cfg.desktop_audio = $true; $cfg.mic_audio = $false; $cfg.cursor = $false
@@ -161,10 +212,13 @@ function Invoke-Corrida($app, [int]$vuelta, [string]$dir) {
     if ($Escena -eq "movimiento") {
         $escenaProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$(Join-Path $PSScriptRoot 'escena.ps1')`"", "-Segundos", ($total + 60)
         Start-Sleep -Seconds 2
+        $script:hEscena = [Versus.Win]::FindWindow([NullString]::Value, "VersusEscena")
+        [void](Set-EscenaAlFrente)
     }
 
     $oldAppData = $env:APPDATA
     $env:APPDATA = $datos
+    Write-Host "  F9 antes de $($app.Nombre): $(Test-F9)"
     try {
         $p = Start-Process -FilePath $app.Exe -ArgumentList $app.Args -PassThru `
             -RedirectStandardOutput (Join-Path $dir "salida.txt") -RedirectStandardError (Join-Path $dir "errores.txt")
@@ -190,12 +244,20 @@ function Invoke-Corrida($app, [int]$vuelta, [string]$dir) {
         $t = $clock.Elapsed.TotalSeconds
         if ($p.HasExited) { $res.se_cayo = $true; Write-Host "  ¡$($app.Nombre) se cerró solo a los $([Math]::Round($t)) s!"; break }
         if (-not $pend -and $t -ge $nextClip -and $t -lt $total) {
-            $pend = @{ t0 = $t; antes = Get-Clips $clips }
+            $pend = @{ t0 = $t; antes = Get-Clips $clips; retried = $false }
+            Write-Host "    F9 (mods: $(Get-Mods), al frente antes: $(Foco-Nombre))"
+            if (-not (Set-EscenaAlFrente)) { Write-Host "    (no pude poner la escena al frente)" }
             Send-Tecla 0x78 0
             $nextClip += $CadaSeg
         }
         if ($pend) {
             $nuevo = Get-Clips $clips | Where-Object { $pend.antes -notcontains $_ } | Where-Object { Test-Terminado $_ } | Select-Object -First 1
+            if (-not $nuevo -and -not $pend.retried -and $t - $pend.t0 -gt 8) {
+                $pend.retried = $true
+                Write-Host "    sin clip a los 8 s: reintento de F9 (al frente: $(Foco-Nombre))"
+                [void](Set-EscenaAlFrente)
+                Send-Tecla 0x78 0
+            }
             if ($nuevo -or $t - $pend.t0 -gt 30) {
                 $ms = if ($nuevo) { [Math]::Round(($t - $pend.t0) * 1000) } else { $null }
                 $saves.Add([pscustomobject]@{ segundo = [Math]::Round($pend.t0, 1); guardado_ms = $ms; archivo = $nuevo })
@@ -228,6 +290,7 @@ function Invoke-Corrida($app, [int]$vuelta, [string]$dir) {
         if (-not $res.cerro_bien) { $p.Kill(); $res.cerrar_ms = $null }
     }
     if ($escenaProc -and -not $escenaProc.HasExited) { $escenaProc.Kill() }
+    $script:hEscena = [IntPtr]::Zero
     $rows | Export-Csv -NoTypeInformation -Encoding UTF8 -Path (Join-Path $dir "muestras.csv")
 
     $rec = @($rows | Where-Object { $_.fase -eq "grabando" })

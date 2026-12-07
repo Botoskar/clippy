@@ -234,11 +234,38 @@ fn in_windows_dir(path: &str) -> bool {
 }
 
 /// El nombre que el juego publica en su exe, sin una lista para cada uno: el ProductName (ej. "VALORANT") o, si no
-/// tiene o es el de Windows ("Microsoft® Windows® Operating System", que cambia según el idioma pero siempre dice
-/// "Windows®"), la FileDescription. None si no trae ninguno.
+/// tiene, es el de Windows ("Microsoft® Windows® Operating System", que cambia según el idioma pero siempre dice
+/// "Windows®") o es el del motor (ej. "Unreal Engine", que deja Fortnite), la FileDescription (ej. "Fortnite").
+/// None si no trae ninguno.
 fn display_name(path: &str) -> Option<String> {
     let info = VersionInfo::read(path)?;
-    info.get("ProductName").filter(|n| !n.contains("Windows®") && !n.contains("Windows(R)")).or_else(|| info.get("FileDescription"))
+    pick_name(info.get("ProductName"), info.get("FileDescription"))
+}
+
+/// Elige entre el `ProductName` y la `FileDescription`. Los dos pueden decir el nombre del juego, pero hay juegos
+/// (Fortnite) que dejan el del motor en el `ProductName` y el del juego en la `FileDescription`.
+fn pick_name(product: Option<String>, desc: Option<String>) -> Option<String> {
+    let clean = |n: &String| !n.contains("Windows®") && !n.contains("Windows(R)");
+    let product = product.filter(clean);
+    let desc = desc.filter(clean);
+    match (product, desc) {
+        (Some(p), Some(d)) if is_engine(&p) && !is_engine(&d) => Some(d),
+        (Some(p), _) => Some(p),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
+/// Nombres que algunos juegos dejan en el ProductName: dicen el motor, no el juego. La FileDescription sí suele
+/// decir el juego (Fortnite deja "Unreal Engine" y "Fortnite"). En minúsculas.
+const ENGINES: &[&str] = &[
+    "unreal engine", "unrealengine", "unity", "unity player", "godot", "godot engine",
+    "gamemaker", "gamemaker studio", "cryengine",
+];
+
+fn is_engine(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ENGINES.contains(&lower.as_str())
 }
 
 /// Recurso de versión de un exe (lo que muestra Propiedades > Detalles).

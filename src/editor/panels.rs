@@ -100,6 +100,8 @@ pub(super) enum Menu {
     Marker(usize),
     /// La regla, en ese momento.
     Ruler(i64),
+    /// Un tramo con la cámara encendida, en ese momento de la línea.
+    Cam(i64),
 }
 
 /// Medio ancho de un marcador en la regla (también lo que se puede errar al tocarlo).
@@ -579,6 +581,31 @@ impl EditorApp {
 
     /// Clic derecho sobre un clip (ya elegido): lo que se le puede hacer, con sus atajos; con varios clips elegidos,
     /// lo que vale para todos. `fades`: los fundidos que había donde se tocó.
+    /// Menú sobre un tramo con la cámara visible: ocultarla desde acá hasta el final del clip, mostrarla de
+    /// nuevo (si se había ocultado) o quitarla del todo.
+    fn cam_menu(&mut self, ui: &mut egui::Ui, t: i64) {
+        let visible_now = self.cam_of().is_some_and(|ov| ov.on(t));
+        if visible_now && ui.button(tr!("Ocultar la cámara desde acá", "Hide camera from here", "Esconder a câmera daqui")).clicked() {
+            self.cam_show(t, self.total(), false);
+            ui.close_menu();
+        }
+        if !visible_now && ui.button(tr!("Mostrar la cámara desde acá", "Show camera from here", "Mostrar a câmera daqui")).clicked() {
+            self.cam_show(t, self.total(), true);
+            ui.close_menu();
+        }
+        if visible_now && ui.button(tr!("Mostrar la cámara todo el tiempo", "Show camera all the time", "Mostrar a câmera o tempo todo")).clicked() {
+            if let Some(ov) = self.cam_of().cloned() {
+                let first = ov.visible.first().map_or(0, |&(a, _)| a);
+                self.cam_show(first, self.total(), true);
+            }
+            ui.close_menu();
+        }
+        if ui.button(tr!("Quitar la cámara del clip", "Remove camera from clip", "Remover a câmera do clipe")).clicked() {
+            self.clear_cam();
+            ui.close_menu();
+        }
+    }
+
     fn clip_menu(&mut self, ui: &mut egui::Ui, fades: &[(u64, bool)]) {
         let sel = self.selection();
         if sel.is_empty() {
@@ -1265,7 +1292,12 @@ impl EditorApp {
                         if !self.is_selected(p) {
                             self.select_only(p.id);
                         }
-                        Menu::Clip { fades: self.fade_at(&rows, &xs, h.x, h.y, xt(h.x)) }
+                        // Con cámara en el clip, el menú suma mostrar/ocultar desde el punto tocado.
+                        if self.cam_of().is_some() {
+                            Menu::Cam(xt(h.x).clamp(0, self.total()))
+                        } else {
+                            Menu::Clip { fades: self.fade_at(&rows, &xs, h.x, h.y, xt(h.x)) }
+                        }
                     }
                     None => Menu::None,
                 },
@@ -1275,6 +1307,7 @@ impl EditorApp {
         if !matches!(self.menu, Menu::None) {
             resp.context_menu(|ui| match self.menu.clone() {
                 Menu::Clip { fades } => self.clip_menu(ui, &fades),
+                Menu::Cam(t) => self.cam_menu(ui, t),
                 Menu::Marker(k) => {
                     if ui.button(tr!("Ir al marcador", "Go to marker", "Ir para o marcador")).clicked() {
                         if let Some(&m) = self.markers.get(k) {

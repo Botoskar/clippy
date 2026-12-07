@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui;
 
-use super::media::layers;
+use super::media::{self, layers};
 use super::player::Player;
 use super::EditorApp;
 
@@ -107,6 +107,9 @@ impl EditorApp {
         self.clock.set(pos, false);
         for v in &self.voices {
             v.player.pause();
+        }
+        if let Some((_, p)) = self.cam_voice.as_ref() {
+            p.pause();
         }
     }
 
@@ -212,6 +215,8 @@ impl EditorApp {
         if !shown.is_empty() || t < self.total() {
             self.shown = shown;
         }
+        // La cámara de la segunda pantalla (si hay y toca): busca en su .cam.mp4 el cuadro del cursor.
+        self.cam_tick(reseek);
     }
 
     pub(super) fn update_texture(&mut self) {
@@ -241,6 +246,63 @@ impl EditorApp {
                     self.layers.push(Layer { tex, alpha, src });
                 }
                 None => {}
+            }
+        }
+    }
+
+    /// La cámara en el tiempo del cursor: abre su reproductor si hace falta (y existe el `.cam.mp4`), busca y
+    /// publica su cuadro en `cam_layer`. Mismo reloj que el principal, sin sonido propio. Si en este instante
+    /// no se ve, suelta el cuadro anterior.
+    fn cam_tick(&mut self, reseek: bool) {
+        let t = self.pos();
+        let edit = self.edit();
+        let want = media::cam_info(&edit, t).is_some();
+        if !want {
+            if let Some((_, pr)) = self.cam_voice.as_mut() {
+                pr.pause();
+            }
+            self.cam_layer = None;
+            return;
+        }
+        let Some(c) = edit.first_video().map(|c| c.path.clone()) else { return };
+        if self.cam_voice.as_ref().is_none_or(|(p, _)| p != &c) {
+            let Some(cam) = media::cam_path(&c) else { return };
+            let Some(cpr) = self.loader.probe(&cam) else { return };
+            let player = Player::open(cam.clone(), &cpr, self.ctx.clone(), true);
+            player.pause();
+            self.cam_voice = Some((cam, player));
+            self.cam_layer = None;
+            self.cam_fresh = true;
+        }
+        let fresh = self.cam_fresh;
+        self.cam_fresh = false;
+        let Some((_cam, player)) = &mut self.cam_voice else { return };
+        // El tiempo del archivo de la cámara: línea más corrimiento (el .cam.mp4 va atrasado, se descuenta).
+        let off = self.loader.cam_src(&c).unwrap_or(0);
+        let src = (t - off).clamp(0, player.duration);
+        if fresh || reseek || !self.playing {
+            // Arranca (o el cursor saltó, o está en pausa): buscar y quedar acá. En marcha sigue su reloj,
+            // que arrancó en el mismo t0 que el principal.
+            player.seek(src);
+            if self.playing {
+                if !player.playing() {
+                    player.play();
+                }
+            } else {
+                player.pause();
+            }
+        }
+        let gen = player.shared.gen.load(Ordering::Relaxed);
+        let need = self.cam_layer.as_ref().is_none_or(|(_, g)| *g != gen);
+        if need {
+            if let Some(img) = player.shared.frame.lock().unwrap().clone() {
+                match &mut self.cam_layer {
+                    Some((tex, _)) => tex.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        let tex = self.ctx.load_texture("cam", img, egui::TextureOptions::LINEAR);
+                        self.cam_layer = Some((tex, gen));
+                    }
+                }
             }
         }
     }

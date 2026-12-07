@@ -11,7 +11,7 @@ use crate::log::app_dir;
 /// Un valor de forma de onda cada 5 ms (240 muestras a 48 kHz): con zoom se ve el detalle real.
 pub const WAVE_BUCKET: i64 = 50_000;
 /// Cambia cuando cambia el formato de la caché: las viejas se ignoran y se vuelven a calcular.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 /// Una caché que no se usa hace este tiempo se borra (el clip seguramente ya no existe o se movió).
 const UNUSED_FOR: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 
@@ -25,6 +25,9 @@ struct Cached {
     peak: String,
     rms: String,
     keyframes: Vec<i64>,
+    /// Dónde empieza en el archivo la cámara que acompaña (si este clip la tiene): para alinearla en el editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cam_src: Option<i64>,
 }
 
 /// Forma de onda como la guardan los editores: pico y volumen medio (RMS) de cada `WAVE_BUCKET`, 0..255.
@@ -169,7 +172,7 @@ fn file_stamp(p: &Path) -> Option<(u64, u64)> {
 }
 
 /// (forma de onda, fotogramas clave en 100 ns) si la caché corresponde a este archivo tal como está.
-pub fn load(p: &Path) -> Option<(Wave, Vec<i64>)> {
+pub fn load(p: &Path) -> Option<(Wave, Vec<i64>, Option<i64>)> {
     let (size, modified) = file_stamp(p)?;
     let f = cache_file(p);
     let c: Cached = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
@@ -184,10 +187,15 @@ pub fn load(p: &Path) -> Option<(Wave, Vec<i64>)> {
     if let Ok(file) = std::fs::File::options().write(true).open(&f) {
         let _ = file.set_modified(SystemTime::now());
     }
-    Some((Wave { peak, rms }, c.keyframes))
+    Some((Wave { peak, rms }, c.keyframes, c.cam_src))
 }
 
 pub fn save(p: &Path, wave: &Wave, keyframes: &[i64]) {
+    save_with_cam(p, wave, keyframes, None)
+}
+
+/// Como `save`, con el corrimiento del `.cam.mp4` que acompaña (ver `cam_src`).
+pub fn save_with_cam(p: &Path, wave: &Wave, keyframes: &[i64], cam_src: Option<i64>) {
     let Some((size, modified)) = file_stamp(p) else { return };
     let c = Cached {
         v: CACHE_VERSION,
@@ -196,6 +204,7 @@ pub fn save(p: &Path, wave: &Wave, keyframes: &[i64]) {
         peak: to_hex(&wave.peak),
         rms: to_hex(&wave.rms),
         keyframes: keyframes.to_vec(),
+        cam_src,
     };
     let f = cache_file(p);
     if let Some(d) = f.parent() {

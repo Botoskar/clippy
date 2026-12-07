@@ -36,6 +36,13 @@ Opciones:
 
 Tarda `Vueltas × 2 × (Minutos + ~0,5)` minutos. Lanzalo en segundo plano y seguí el archivo de salida.
 
+La corrida de Clippy fija `monitor = "\\.\DISPLAY1"` y pone la escena al frente antes de cada F9. Las dos cosas son
+necesarias: con `monitor` vacío Clippy sigue a la ventana activa y puede grabar el otro monitor, y con Discord o un
+navegador (Chromium) al frente el teclado inyectado se pierde y el clip no sale. Si igual ves `F9 antes de ...: libre`
+y clips que "no apareció en 30 s", y lo estás lanzando desde la terminal de un agente, corré el `.ps1` desde una tarea
+programada (`schtasks /create ... /it`): esos procesos a veces quedan sin acceso al escritorio de entrada y la tecla
+inyectada no llega a ningún lado.
+
 ## 2. Leer el resultado
 
 En `<salida>\<fecha>-<ajustes>-<escena>\`:

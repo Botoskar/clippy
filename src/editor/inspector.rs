@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText};
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
 use super::library;
-use super::media::{self, Frame, Sizing, SPEED_MAX, SPEED_MIN};
+use super::media::{self, Frame, Overlay, Sizing, SPEED_MAX, SPEED_MIN};
 use super::shortcuts::{self, Act};
 use super::{EditorApp, HelpTab};
 
@@ -87,6 +87,72 @@ impl EditorApp {
         self.speed_section(ui, p.speed);
         ui.add_space(18.0);
         self.sound_section(ui, &p.path);
+        self.cam_section(ui);
+    }
+
+    /// Sección "Cámara" (solo si el clip principal tiene su `.cam.mp4` al lado): prender y apagar, posición y
+    /// tamaño. Mostrar u ocultar por tramos va en la línea de tiempo (clic derecho).
+    fn cam_section(&mut self, ui: &mut egui::Ui) {
+        let Some(first) = self.edit().first_video().map(|c| c.path.clone()) else { return };
+        if super::media::cam_path(&first).is_none() {
+            return;
+        }
+        ui.add_space(18.0);
+        caption(ui, tr!("Cámara (segunda pantalla)", "Camera (second screen)", "Câmera (segunda tela)"));
+        let Some(ov) = self.cam_of().cloned() else {
+            ui.label(
+                RichText::new(tr!(
+                    "Grabaste la segunda pantalla: podés mostrarla encima del video, en el tamaño y la esquina que quieras.",
+                    "You recorded the second screen: you can show it on top of the video, at the size and corner you want.",
+                    "Você gravou a segunda tela: pode mostrá-la sobre o vídeo, no tamanho e canto que quiser."
+                ))
+                .color(MUTED),
+            );
+            ui.add_space(6.0);
+            if button(ui, tr!("Mostrar la cámara", "Show camera", "Mostrar a câmera"), Kind::Secondary).clicked() {
+                self.set_cam(|_| {});
+            }
+            return;
+        };
+        ui.add_space(6.0);
+        // Esquina (4 botones) y tamaño.
+        let corner_tip = [
+            tr!("Arriba a la izquierda", "Top left", "Em cima à esquerda"),
+            tr!("Arriba a la derecha", "Top right", "Em cima à direita"),
+            tr!("Abajo a la derecha", "Bottom right", "Embaixo à direita"),
+            tr!("Abajo a la izquierda", "Bottom left", "Embaixo à esquerda"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for k in 0..4u8 {
+                let txt = ["↖", "↗", "↘", "↙"][k as usize];
+                if button(ui, txt, if ov.corner % 4 == k { Kind::Primary } else { Kind::Secondary }).on_hover_text(corner_tip[k as usize]).clicked() {
+                    self.set_cam(|o| o.corner = k);
+                }
+            }
+            let opts: Vec<(u32, &str)> = Overlay::SIZES.iter().enumerate().map(|(k, (l, _))| (k as u32, *l)).collect();
+            let mut picked = Overlay::SIZES.iter().position(|(_, v)| (*v - ov.size).abs() < 0.011).unwrap_or(1) as u32;
+            if seg(ui, &mut picked, &opts) {
+                let (_, v) = Overlay::SIZES[picked as usize];
+                self.set_cam(|o| o.size = v);
+            }
+        });
+        ui.add_space(6.0);
+        let visible = ov.visible.iter().map(|&(a, b)| b - a).sum::<i64>();
+        let total = self.total().max(1);
+        let pct = (visible as f32 / total as f32 * 100.0).round() as u32;
+        ui.label(
+            RichText::new(trf!(
+                "Se ve en el {pct} % del video. Para mostrarla u ocultarla en un tramo, clic derecho sobre la línea de tiempo.",
+                "It shows during {pct}% of the video. To show or hide it over a stretch, right-click the timeline.",
+                "Aparece em {pct}% do vídeo. Para mostrar ou esconder num trecho, clique com o botão direito na linha do tempo."
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        if button(ui, tr!("Quitar la cámara", "Remove camera", "Remover a câmera"), Kind::Ghost).clicked() {
+            self.clear_cam();
+        }
     }
 
     fn image_section(&mut self, ui: &mut egui::Ui, frame: Frame, path: &std::path::Path) {

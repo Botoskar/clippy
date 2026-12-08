@@ -511,6 +511,50 @@ impl SettingsApp {
                     )
                 },
             );
+            // Segunda pantalla: la "cámara" en otro monitor para editar encima (la principal sigue siendo la que
+            // se publica). Apagada no consume nada; encendida graba a pocos cuadros para no competir con el juego.
+            divider(ui);
+            row(ui, tr!("Segunda pantalla", "Second screen", "Segunda tela"), LABEL_W, |ui| {
+                toggle(ui, &mut self.cfg.secondary_enabled);
+                ui.add_space(10.0);
+                hint_label(
+                    ui,
+                    tr!(
+                        "Apagada no consume recursos. Encendida graba otro monitor a pocos cuadros por segundo, para tener la escena y editarla después.",
+                        "Off, it uses no extra resources. On, it records another monitor at a low frame rate, so you have the scene to edit later.",
+                        "Desligada não consome recursos. Ligada grava outro monitor com poucos quadros por segundo, para ter a cena e editar depois."
+                    ),
+                );
+            });
+            if self.cfg.secondary_enabled {
+                if self.monitors.len() >= 2 {
+                    row(ui, tr!("Monitor de la segunda", "Second monitor", "Monitor da segunda"), LABEL_W, |ui| {
+                        self.secondary_picker(ui);
+                    });
+                    row(ui, tr!("Cuadros por segunda", "Frames per second", "Quadros por segundo"), LABEL_W, |ui| {
+                        seg(ui, &mut self.cfg.secondary_fps, &[(30, "30"), (60, "60")]);
+                    });
+                    hint(
+                        ui,
+                        LABEL_W + 8.0,
+                        tr!(
+                            "Graba otro monitor distinto al de arriba (uno que no uses para jugar), a 30 o 60 cuadros. Cambiar esto reinicia la grabación.",
+                            "Records a monitor other than the one above (one you don't play on), at 30 or 60 fps. Changing this restarts the recording.",
+                            "Grava um monitor diferente do de cima (um em que você não joga), a 30 ou 60 quadros. Mudar isso reinicia a gravação."
+                        ),
+                    );
+                } else {
+                    hint(
+                        ui,
+                        LABEL_W + 8.0,
+                        tr!(
+                            "Necesitás otro monitor conectado: con uno solo no hay segunda pantalla que grabar.",
+                            "You need another monitor connected: with just one, there's no second screen to record.",
+                            "Você precisa de outro monitor conectado: com apenas um, não há segunda tela para gravar."
+                        ),
+                    );
+                }
+            }
             // "Solo juegos" graba el juego, y en un juego el cursor no va: ahí no aplica.
             if self.cfg.capture_mode == CaptureMode::Screen {
                 // Al principio de la columna de controles, como los interruptores de audio de esta página, con la
@@ -588,6 +632,38 @@ impl SettingsApp {
                     ui.selectable_value(&mut self.cfg.monitor, String::new(), auto);
                     for (name, label) in self.monitors.clone() {
                         ui.selectable_value(&mut self.cfg.monitor, name, label);
+                    }
+                })
+                .response
+                .on_hover_text(current);
+        });
+    }
+
+    /// Elegir qué monitor graba la segunda pantalla: automático (otro distinto al principal) o uno fijo.
+    /// La lista excluye el monitor principal: la segunda tiene que ser otro.
+    fn secondary_picker(&mut self, ui: &mut egui::Ui) {
+        let auto: String = tr!("Automático (otro monitor)", "Automatic (another monitor)", "Automático (outro monitor)").into();
+        let off: String = tr!("Monitor desconectado (graba otro)", "Disconnected monitor (records another)", "Monitor desconectado (grava outro)").into();
+        let current = if self.cfg.secondary_monitor.is_empty() {
+            auto.clone()
+        } else {
+            self.monitors
+                .iter()
+                .find(|(n, _)| *n == self.cfg.secondary_monitor)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| off.clone())
+        };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("monitor_secundaria")
+                .width(220.0)
+                .truncate()
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cfg.secondary_monitor, String::new(), auto);
+                    for (name, label) in self.monitors.clone() {
+                        if name != self.cfg.monitor {
+                            ui.selectable_value(&mut self.cfg.secondary_monitor, name, label);
+                        }
                     }
                 })
                 .response

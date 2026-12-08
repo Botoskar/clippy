@@ -64,7 +64,7 @@ fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
             let src_in = secs(&c[2]);
             let len = if speed > 0.0 { ((secs(&c[3]) - src_in) as f64 / speed) as i64 } else { secs(&c[3]) - src_in };
             let frame = test_frame();
-            let clip = Clip { id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
+            let clip = Clip { cam_src: None, id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
             tracks.entry(n).or_default().push(clip);
         }
     }
@@ -503,6 +503,17 @@ pub fn test_cli(args: &[String]) -> i32 {
                     constant: p.get(3) == Some(&"c"),
                 }
             });
+            // Con CLIPPY_TEST_CAM="esquina,tamaño": la cámara visible toda la línea (el `.cam.mp4` tiene que
+            // estar junto al primer video). Para probar la composición de la segunda pantalla sin editor.
+            if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
+                let mut it = cam.split(',');
+                let corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(2);
+                let size = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.2);
+                edit.cam = Some(media::Overlay { corner, size, visible: vec![(0, i64::MAX)] });
+                for c in edit.video.iter_mut().flatten() {
+                    c.cam_src = Some(0);
+                }
+            }
             let opts = media::ExportOpts { bitrate: cfg.bitrate_mbps * 1_000_000, target };
             let t = Instant::now();
             match media::export(&edit, &out, &opts, &Progress::new()) {

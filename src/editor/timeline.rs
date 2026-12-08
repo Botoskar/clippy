@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{tr, trf};
-use super::media::{self, Clip, Curve, Edit, Frame, Ratio};
+use super::media::{self, Clip, Curve, Edit, Frame, Overlay, Ratio};
 use super::EditorApp;
 
 pub(super) const MIN_LEN: i64 = 2_000_000; // 0,2 s
@@ -242,6 +242,8 @@ pub(super) struct Snapshot {
     tracks: Vec<Track>,
     markers: Vec<i64>,
     ratio: Option<Ratio>,
+    /// Cámara de la segunda pantalla (si el clip principal tiene su `.cam.mp4`).
+    cam: Option<Overlay>,
 }
 
 /// Una pieza a la que se le cambia un fundido arrastrando una esquina de arriba.
@@ -402,7 +404,7 @@ impl EditorApp {
 
     /// Cómo está la línea ahora.
     pub(super) fn snapshot(&self) -> Snapshot {
-        Snapshot { tracks: self.tracks.clone(), markers: self.markers.clone(), ratio: self.ratio }
+        Snapshot { tracks: self.tracks.clone(), markers: self.markers.clone(), ratio: self.ratio, cam: self.cam.clone() }
     }
 
     /// Guarda cómo estaba la línea (`before`) para poder deshacer el cambio que se hizo o se va a hacer.
@@ -435,6 +437,8 @@ impl EditorApp {
         self.tracks = s.tracks;
         self.markers = s.markers;
         self.ratio = s.ratio;
+        self.cam = s.cam;
+        self.cam_sync();
         now
     }
 
@@ -896,6 +900,107 @@ impl EditorApp {
         }
     }
 
+    /// El overlay de la cámara, si el primer clip de video tiene su `.cam.mp4` al lado.
+    pub(super) fn cam_of(&self) -> Option<&Overlay> {
+        self.cam.as_ref()
+    }
+
+    /// Enciende la cámara del clip principal (si tiene su `.cam.mp4`) y le aplica `f` (posición, tamaño).
+    pub(super) fn set_cam(&mut self, f: impl FnOnce(&mut Overlay)) {
+        if self.cam.is_none() {
+            let cam_ok = self.edit().first_video().is_some_and(|c| media::cam_path(&c.path).is_some());
+            if !cam_ok {
+                return;
+            }
+            self.push_undo();
+            let mut ov = Overlay::new();
+            f(&mut ov);
+            // Arranca viendo todo el clip.
+            if ov.visible.is_empty() {
+                ov.visible.push((0, self.total()));
+            }
+            self.cam = Some(ov);
+            self.cam_sync();
+            return;
+        }
+        self.push_undo();
+        if let Some(ov) = &mut self.cam {
+            f(ov);
+        }
+        self.cam_sync();
+    }
+
+    /// Apaga la cámara del todo (no queda en la edición y no se compone al exportar).
+    pub(super) fn clear_cam(&mut self) {
+        if self.cam.take().is_some() {
+            self.push_undo();
+            self.cam = None;
+        }
+    }
+
+    /// Ajusta la cámara a lo que hay en la línea: sin clips, afuera; con el `.cam.mp4` que ya no está, afuera.
+    /// Se llama después de cada cambio de pistas (deshacer, borrar, abrir sesión).
+    pub(super) fn cam_sync(&mut self) {
+        let has_video = self.tracks.iter().any(|t| t.kind == TrackKind::Video && !t.clips.is_empty());
+        let end = self.total();
+        let keep = has_video.then_some(()).is_some();
+        let Some(ov) = &mut self.cam else { return };
+        if !keep {
+            self.cam = None;
+            return;
+        }
+        for (a, b) in ov.visible.iter_mut() {
+            *a = (*a).min(end);
+            *b = (*b).min(end);
+        }
+        ov.visible.retain(|(a, b)| b > a);
+        if ov.visible.is_empty() {
+            self.cam = None;
+        }
+    }
+
+    /// Muestra u oculta la cámara en el tramo que va de `a` a `b` (los bordes caen en el cuadro más cercano).
+    /// Con `on=false` saca ese tramo de los visibles (cortando los que se pisen); con true lo agrega.
+    pub(super) fn cam_show(&mut self, a: i64, b: i64, on: bool) {
+        if self.cam.is_none() {
+            return;
+        }
+        let end = self.total();
+        let (a, b) = (a.max(0), b.min(end));
+        if b <= a {
+            return;
+        }
+        self.push_undo();
+        let Some(ov) = &mut self.cam else { return };
+        if on {
+            let mut merged = vec![(a, b)];
+            for &(x, y) in &ov.visible {
+                merged.push((x, y));
+            }
+            merged.sort();
+            let mut out: Vec<(i64, i64)> = Vec::new();
+            for (x, y) in merged {
+                match out.last_mut() {
+                    Some(last) if x <= last.1 => last.1 = last.1.max(y),
+                    _ => out.push((x, y)),
+                }
+            }
+            ov.visible = out;
+        } else {
+            let mut out = Vec::new();
+            for &(x, y) in &ov.visible {
+                if x < a {
+                    out.push((x, y.min(a)));
+                }
+                if y > b {
+                    out.push((x.max(b), y));
+                }
+            }
+            ov.visible = out;
+        }
+        self.cam_sync();
+    }
+
     /// El marcador a menos de `tol` de `t`, si hay.
     pub(super) fn marker_near(&self, t: i64, tol: i64) -> Option<usize> {
         self.markers.iter().enumerate().filter(|(_, &m)| (m - t).abs() <= tol).min_by_key(|(_, &m)| (m - t).abs()).map(|(k, _)| k)
@@ -1326,9 +1431,10 @@ impl EditorApp {
         self.after_edit(pos);
     }
 
-    /// Lo que hay que exportar: las pistas de video visibles y las de audio, con sus fundidos.
+    /// Lo que hay que exportar: las pistas de video visibles y las de audio, con sus fundidos (y la cámara de
+    /// la segunda pantalla, si este clip tiene su `.cam.mp4`).
     pub(super) fn edit(&self) -> Edit {
-        let mut e = Edit { ratio: self.ratio, ..Edit::default() };
+        let mut e = Edit { ratio: self.ratio, cam: self.cam.clone(), ..Edit::default() };
         for t in &self.tracks {
             let clips: Vec<Clip> = t
                 .clips
@@ -1336,8 +1442,13 @@ impl EditorApp {
                 .zip(t.overlaps())
                 .map(|(p, xfade)| {
                     let gain = if t.sounds() { p.eff_gain() } else { 0.0 };
+                    // Cuánto va atrasado el .cam.mp4 respecto de esta pieza: arranca en el fotograma clave
+                    // anterior al primer cuadro del clip principal (mismo t0 de grabación).
+                    // El corrimiento real lo anotó el grabador en la caché del .cam.mp4; si no está, 0.
+                    let cam_src = e.cam.as_ref().map(|_| self.loader.cam_src(&p.path).unwrap_or(0));
                     Clip {
                         id: p.id,
+                        cam_src,
                         path: p.path.clone(),
                         start: p.start,
                         len: p.len,

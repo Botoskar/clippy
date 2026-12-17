@@ -257,6 +257,14 @@ impl Converter {
         let mut done = BOOL(0);
         let size = std::mem::size_of::<BOOL>() as u32;
         unsafe { self.context.GetData(&s.done, Some(&mut done as *mut BOOL as *mut _), size, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)? };
+        if !done.as_bool() {
+            // La consulta sin empujar la cola puede decir "todavía no" aunque la placa ya haya convertido el cuadro:
+            // la conversión del procesador de video no queda reportada hasta que se empuja la cola de nuevo. Sin el
+            // flag, `GetData` la empuja (cuesta décimas de milisegundo) y la consulta queda lista para la próxima
+            // vuelta. Sin esto, a 240 fps el cuadro esperaba al `Flush` del cuadro nuevo, la fila se llenaba y se
+            // descartaba un cuadro cada tanto (~5 fps menos).
+            unsafe { self.context.GetData(&s.done, Some(&mut done as *mut BOOL as *mut _), size, 0)? };
+        }
         Ok(done.as_bool().then(|| Ready { tex: s.tex.clone(), pts, converted: true }))
     }
 

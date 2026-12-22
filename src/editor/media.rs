@@ -1405,6 +1405,10 @@ struct CamRead {
     f: Frames,
     size: (u32, u32),
     path: PathBuf,
+    /// Último instante que se le pidió: el próximo se compara contra acá y no contra el cuadro que quedó
+    /// decodificado, que puede estar hasta `fdur/2` más allá (a velocidad baja eso volvería a abrir el
+    /// decodificador en cada cuadro).
+    at: i64,
 }
 
 /// Qué cámara toca en `t` y con qué leerla: el overlay, el instante `src` del `.cam.mp4` y su lector,
@@ -1419,16 +1423,17 @@ unsafe fn cam_read<'e, 'r>(
     let Some((ov, c, src)) = cam_info(edit, t) else { return Ok(None) };
     // El `.cam.mp4` vive al lado del clip principal del tramo (de ahí sale su nombre).
     let Some(cam) = cam_path(&c.path) else { return Ok(None) };
-    let back = reader.as_ref().is_some_and(|r| r.path != cam || r.f.cur.as_ref().is_some_and(|(ts, _)| *ts > src));
+    let back = reader.as_ref().is_some_and(|r| r.path != cam || r.at > src);
     if back {
         *reader = None;
     }
     if reader.is_none() {
         let pr = probe(&cam)?;
         let size = (pr.width.max(2) & !1, pr.height.max(2) & !1);
-        *reader = Some(CamRead { f: Frames::open_path(&cam, src, size, gpu)?, size, path: cam });
+        *reader = Some(CamRead { f: Frames::open_path(&cam, src, size, gpu)?, size, path: cam, at: src });
     }
     let r = reader.as_mut().unwrap();
+    r.at = src;
     Ok(Some((ov, src, r)))
 }
 

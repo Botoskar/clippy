@@ -90,11 +90,10 @@ impl EditorApp {
         self.cam_section(ui);
     }
 
-    /// Sección "Cámara" (solo si el clip principal tiene su `.cam.mp4` al lado): prender y apagar, posición y
-    /// tamaño. Mostrar u ocultar por tramos va en la línea de tiempo (clic derecho).
+    /// Sección "Cámara" (si alguna pieza de video tiene su `.cam.mp4` al lado): prender y apagar, posición
+    /// y tamaño. Mostrar u ocultar por tramos va en la línea de tiempo (clic derecho).
     fn cam_section(&mut self, ui: &mut egui::Ui) {
-        let Some(first) = self.edit().first_video().map(|c| c.path.clone()) else { return };
-        if super::media::cam_path(&first).is_none() {
+        if !self.has_cam() {
             return;
         }
         ui.add_space(18.0);
@@ -138,6 +137,11 @@ impl EditorApp {
             }
         });
         ui.add_space(6.0);
+        // Si la cámara no se deja abrir o decodificar, avisarlo acá (el video principal sigue igual).
+        if let Some((_, msg)) = &self.cam_error {
+            ui.label(RichText::new(msg.clone()).color(DANGER));
+            ui.add_space(6.0);
+        }
         let visible = ov.visible.iter().map(|&(a, b)| b - a).sum::<i64>();
         let total = self.total().max(1);
         let pct = (visible as f32 / total as f32 * 100.0).round() as u32;
@@ -149,6 +153,11 @@ impl EditorApp {
             ))
             .color(MUTED),
         );
+        ui.add_space(6.0);
+        if pct < 100 && button(ui, tr!("Mostrarla en todo el video", "Show it for the whole video", "Mostrá-la em todo o vídeo"), Kind::Secondary).clicked() {
+            let total = self.total();
+            self.cam_show(0, total, true);
+        }
         ui.add_space(6.0);
         if button(ui, tr!("Quitar la cámara", "Remove camera", "Remover a câmera"), Kind::Ghost).clicked() {
             self.clear_cam();

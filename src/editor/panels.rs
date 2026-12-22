@@ -594,10 +594,8 @@ impl EditorApp {
             ui.close_menu();
         }
         if visible_now && ui.button(tr!("Mostrar la cámara todo el tiempo", "Show camera all the time", "Mostrar a câmera o tempo todo")).clicked() {
-            if let Some(ov) = self.cam_of().cloned() {
-                let first = ov.visible.first().map_or(0, |&(a, _)| a);
-                self.cam_show(first, self.total(), true);
-            }
+            // De punta a punta, también los tramos que quedaron ocultos en el medio.
+            self.cam_show(0, self.total(), true);
             ui.close_menu();
         }
         if ui.button(tr!("Quitar la cámara del clip", "Remove camera from clip", "Remover a câmera do clipe")).clicked() {

@@ -503,15 +503,17 @@ pub fn test_cli(args: &[String]) -> i32 {
                     constant: p.get(3) == Some(&"c"),
                 }
             });
-            // Con CLIPPY_TEST_CAM="esquina,tamaño": la cámara visible toda la línea (el `.cam.mp4` tiene que
-            // estar junto al primer video). Para probar la composición de la segunda pantalla sin editor.
+            // Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento]": la cámara visible toda la línea. El
+            // `.cam.mp4` tiene que estar junto al video de cada pieza que tenga que salir; el corrimiento
+            // (opcional, 0 si falta) se le suma al arranque de cada pieza en su archivo, como en el editor.
             if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
                 let mut it = cam.split(',');
                 let corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(2);
                 let size = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.2);
+                let off = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                 edit.cam = Some(media::Overlay { corner, size, visible: vec![(0, i64::MAX)] });
                 for c in edit.video.iter_mut().flatten() {
-                    c.cam_src = Some(0);
+                    c.cam_src = Some(c.src_in + off);
                 }
             }
             let opts = media::ExportOpts { bitrate: cfg.bitrate_mbps * 1_000_000, target };

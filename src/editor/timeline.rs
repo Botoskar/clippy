@@ -905,11 +905,16 @@ impl EditorApp {
         self.cam.as_ref()
     }
 
-    /// Enciende la cámara del clip principal (si tiene su `.cam.mp4`) y le aplica `f` (posición, tamaño).
+    /// Si alguna pieza de video visible tiene su `.cam.mp4` al lado: de cualquiera puede salir la cámara,
+    /// no solo de la primera.
+    pub(super) fn has_cam(&self) -> bool {
+        self.edit().video.iter().flatten().any(|c| media::cam_path(&c.path).is_some())
+    }
+
+    /// Enciende la cámara (si alguna pieza de video tiene su `.cam.mp4`) y le aplica `f` (posición, tamaño).
     pub(super) fn set_cam(&mut self, f: impl FnOnce(&mut Overlay)) {
         if self.cam.is_none() {
-            let cam_ok = self.edit().first_video().is_some_and(|c| media::cam_path(&c.path).is_some());
-            if !cam_ok {
+            if !self.has_cam() {
                 return;
             }
             self.push_undo();
@@ -1432,7 +1437,7 @@ impl EditorApp {
     }
 
     /// Lo que hay que exportar: las pistas de video visibles y las de audio, con sus fundidos (y la cámara de
-    /// la segunda pantalla, si este clip tiene su `.cam.mp4`).
+    /// la segunda pantalla, si alguna pieza de video tiene su `.cam.mp4`).
     pub(super) fn edit(&self) -> Edit {
         let mut e = Edit { ratio: self.ratio, cam: self.cam.clone(), ..Edit::default() };
         for t in &self.tracks {
@@ -1443,9 +1448,15 @@ impl EditorApp {
                 .map(|(p, xfade)| {
                     let gain = if t.sounds() { p.eff_gain() } else { 0.0 };
                     // Cuánto va atrasado el .cam.mp4 respecto de esta pieza: arranca en el fotograma clave
-                    // anterior al primer cuadro del clip principal (mismo t0 de grabación).
-                    // El corrimiento real lo anotó el grabador en la caché del .cam.mp4; si no está, 0.
-                    let cam_src = e.cam.as_ref().map(|_| self.loader.cam_src(&p.path).unwrap_or(0));
+                    // anterior al primer cuadro del clip principal (mismo t0 de grabación). El corrimiento
+                    // real lo anotó el grabador en la caché del .cam.mp4; si no está, 0 (una cámara que
+                    // arranca junto con la pieza, no "sin cámara"). Solo las piezas de video pueden llevar
+                    // cámara; sin su .cam.mp4 al lado tampoco. El instante de la pieza en el archivo
+                    // (src_in) corre también el de la cámara, como en el principal.
+                    let cam_src = match (&e.cam, t.kind == TrackKind::Video, media::cam_path(&p.path)) {
+                        (Some(_), true, Some(_)) => Some(self.loader.cam_src(&p.path).unwrap_or(0) + p.src_in),
+                        _ => None,
+                    };
                     Clip {
                         id: p.id,
                         cam_src,

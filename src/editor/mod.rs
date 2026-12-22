@@ -105,8 +105,10 @@ struct EditorApp {
     cam: Option<Overlay>,
     /// Reproductor del `.cam.mp4` (su archivo) y el gen del último cuadro publicado.
     cam_voice: Option<(PathBuf, player::Player)>,
-    /// Acaba de abrirse la cámara: buscar sí o sí en la próxima pasada.
-    cam_fresh: bool,
+    /// Última búsqueda de la cámara: la pieza activa y el instante de su archivo.
+    cam_seeked: Option<(u64, i64)>,
+    /// La cámara no se pudo abrir o decodificar (su archivo y el aviso), si pasó.
+    cam_error: Option<(PathBuf, String)>,
     /// Último cuadro de la cámara y el gen que lo produjo.
     cam_layer: Option<(egui::TextureHandle, u64)>,
     next_id: u64,
@@ -284,7 +286,8 @@ impl EditorApp {
             layers: Vec::new(),
             cam: None,
             cam_voice: None,
-            cam_fresh: false,
+            cam_seeked: None,
+            cam_error: None,
             cam_layer: None,
             crop: None,
             fullscreen: None,

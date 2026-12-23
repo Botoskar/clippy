@@ -11,6 +11,7 @@ use eframe::egui;
 use super::media::{self, layers};
 use super::player::Player;
 use super::EditorApp;
+use crate::i18n::{tr, trf};
 
 /// Cuadro de 60 fps, para cuando no se sabe el fps del archivo.
 pub(super) const UNKNOWN_FRAME: i64 = 166_667;
@@ -216,7 +217,7 @@ impl EditorApp {
             self.shown = shown;
         }
         // La cámara de la segunda pantalla (si hay y toca): busca en su .cam.mp4 el cuadro del cursor.
-        self.cam_tick(reseek);
+        self.cam_tick(reseek, &edit);
     }
 
     pub(super) fn update_texture(&mut self) {
@@ -250,40 +251,125 @@ impl EditorApp {
         }
     }
 
-    /// La cámara en el tiempo del cursor: abre su reproductor si hace falta (y existe el `.cam.mp4`), busca y
-    /// publica su cuadro en `cam_layer`. Mismo reloj que el principal, sin sonido propio. Si en este instante
-    /// no se ve, suelta el cuadro anterior.
-    fn cam_tick(&mut self, reseek: bool) {
+    /// La cámara en el tiempo del cursor: qué pieza de la pista de cámara lo cubre y en qué instante de su
+    /// `.cam.mp4` sale de `cam_info`, lo mismo que usa la exportación (sus huecos y recortes mandan).
+    /// Abre su reproductor si hace falta (el archivo de la pieza), busca y publica su cuadro en `cam_layer`,
+    /// con la opacidad de sus fundidos en `cam_alpha`. Mismo reloj que el principal, sin sonido propio. Si en
+    /// este instante no se ve, suelta el cuadro anterior. Al cruzar a otra pieza reabre (o rebusca, si
+    /// comparten archivo); si nada cambió, no se toca el reproductor. `edit` es el mismo que ya armó `sync`
+    /// (no se vuelve a construir por cada cuadro).
+    fn cam_tick(&mut self, reseek: bool, edit: &media::Edit) {
         let t = self.pos();
-        let edit = self.edit();
-        let want = media::cam_info(&edit, t).is_some();
-        if !want {
-            if let Some((_, pr)) = self.cam_voice.as_mut() {
+        self.cam_alpha = 1.0;
+        self.cam_warn = None;
+        let Some((_, c, src)) = media::cam_info(edit, t) else {
+            self.cam_alpha = 0.0;
+            if edit.cam_clips.is_empty() {
+                // Sin ninguna pieza de cámara, el reproductor no hace falta: se suelta el archivo.
+                self.cam_voice = None;
+            } else if let Some((_, pr)) = self.cam_voice.as_mut() {
                 pr.pause();
             }
             self.cam_layer = None;
+            self.cam_seeked = None;
+            // Sin cámara en este instante no hay error vigente: si vuelve a verse, se reintenta.
+            self.cam_error = None;
+            self.cam_warn = None;
+            self.cam_warn_of = None;
             return;
-        }
-        let Some(c) = edit.first_video().map(|c| c.path.clone()) else { return };
-        if self.cam_voice.as_ref().is_none_or(|(p, _)| p != &c) {
-            let Some(cam) = media::cam_path(&c) else { return };
-            let Some(cpr) = self.loader.probe(&cam) else { return };
+        };
+        self.cam_alpha = c.alpha(t);
+        // El archivo de la pieza de cámara (el mismo puede acompañar a varias piezas).
+        let cam = c.path.clone();
+        if self.cam_voice.as_ref().is_none_or(|(p, _)| p != &cam) {
+            // Ya avisó que este archivo no se deja abrir: no reintentar en cada cuadro.
+            if self.cam_error.as_ref().is_some_and(|(bad, _)| bad == &cam) {
+                return;
+            }
+            if !cam.exists() {
+                // Se lo llevaron o se borró desde que se creó la pista: aviso claro, distinto del de apertura.
+                let name = cam.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                crate::log::log(&format!("cámara: no está el archivo {}", cam.display()));
+                let msg = trf!(
+                    "No se encontró el archivo de la segunda pantalla ({name}).",
+                    "Couldn't find the second screen file ({name}).",
+                    "Não foi encontrado o arquivo da segunda tela ({name})."
+                );
+                self.cam_error = Some((cam, msg));
+                if let Some((_, pr)) = self.cam_voice.as_mut() {
+                    pr.pause();
+                }
+                self.cam_layer = None;
+                return;
+            }
+            let Some(cpr) = self.loader.probe(&cam) else {
+                let name = cam.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                crate::log::log(&format!("cámara: no se pudo abrir {}", cam.display()));
+                let msg = trf!(
+                    "No se pudo abrir la cámara ({name}).",
+                    "Couldn't open the camera ({name}).",
+                    "Não foi possível abrir a câmera ({name})."
+                );
+                self.cam_error = Some((cam, msg));
+                if let Some((_, pr)) = self.cam_voice.as_mut() {
+                    pr.pause();
+                }
+                self.cam_layer = None;
+                return;
+            };
             let player = Player::open(cam.clone(), &cpr, self.ctx.clone(), true);
             player.pause();
-            self.cam_voice = Some((cam, player));
+            self.cam_voice = Some((cam.clone(), player));
             self.cam_layer = None;
-            self.cam_fresh = true;
+            self.cam_seeked = None;
         }
-        let fresh = self.cam_fresh;
-        self.cam_fresh = false;
-        let Some((_cam, player)) = &mut self.cam_voice else { return };
-        // El tiempo del archivo de la cámara: línea más corrimiento (el .cam.mp4 va atrasado, se descuenta).
-        let off = self.loader.cam_src(&c).unwrap_or(0);
-        let src = (t - off).clamp(0, player.duration);
-        if fresh || reseek || !self.playing {
-            // Arranca (o el cursor saltó, o está en pausa): buscar y quedar acá. En marcha sigue su reloj,
-            // que arrancó en el mismo t0 que el principal.
+        // La apertura del reproductor falla en su hilo: el error aparece acá, se avisa una sola vez.
+        let err = self.cam_voice.as_ref().and_then(|(_, p)| p.shared.error.lock().unwrap().clone());
+        if let Some(e) = err {
+            let name = cam.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::log::log(&format!("cámara: no se pudo decodificar {}: {e}", cam.display()));
+            let msg = trf!(
+                "No se pudo decodificar la cámara ({name}): {e}",
+                "Couldn't decode the camera ({name}): {e}",
+                "Não foi possível decodificar a câmera ({name}): {e}"
+            );
+            self.cam_error = Some((cam, msg));
+            self.cam_voice = None;
+            self.cam_layer = None;
+            return;
+        }
+        self.cam_error = None;
+        // Sincronización aproximada: la caché del .cam que acompaña a la pieza principal de este instante no
+        // dice el corrimiento que anotó la grabadora (la pieza quedó alineada sin él). Se avisa mientras se
+        // ve esa pieza: se mira una sola vez por pieza, no en cada cuadro (cam_path y cam_src leen archivos).
+        if self.cam_warn_of != Some(c.id) {
+            self.cam_warn_of = Some(c.id);
+            self.cam_warn = None;
+            let main = edit.video.iter().flatten().find(|m| m.covers(t) && media::cam_path(&m.path).as_deref() == Some(cam.as_path()));
+            if let Some(m) = main {
+                if self.loader.cam_src(&m.path).is_none() {
+                    self.cam_warn = Some(
+                        tr!(
+                            "La segunda pantalla está sincronizada de forma aproximada: la grabadora no anotó su corrimiento.",
+                            "The second screen is only roughly in sync: the recorder didn't note its offset.",
+                            "A segunda tela está aproximadamente sincronizada: a gravadora não anotou o deslocamento."
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+        let Some((_, player)) = &mut self.cam_voice else { return };
+        // A la velocidad de la pieza: la cámara dura lo mismo que el principal en la línea.
+        player.set_speed(c.speed);
+        // El instante del archivo de la cámara que toca en `t`, con su corrimiento ya adentro.
+        let src = src.clamp(0, player.duration);
+        // Buscar solo si cambia el tramo, el cursor salta o (en pausa) se movió: en marcha sigue su
+        // reloj, que arrancó en el mismo t0 que el principal; quieta, no se repite la misma búsqueda.
+        let new_piece = self.cam_seeked.is_none_or(|(id, _)| id != c.id);
+        if reseek || new_piece || (!self.playing && self.cam_seeked != Some((c.id, src))) {
             player.seek(src);
+            self.cam_seeked = Some((c.id, src));
             if self.playing {
                 if !player.playing() {
                     player.play();
@@ -317,6 +403,11 @@ impl EditorApp {
     pub(super) fn release_files(&mut self, paths: &[PathBuf]) {
         self.voices.retain(|v| !paths.contains(&v.path));
         self.idle.retain(|v| !paths.contains(&v.path));
+        if self.cam_voice.as_ref().is_some_and(|(p, _)| paths.contains(p)) {
+            self.cam_voice = None;
+            self.cam_layer = None;
+            self.cam_seeked = None;
+        }
     }
 
     pub(super) fn step(&mut self, dt: i64) {

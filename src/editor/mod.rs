@@ -105,10 +105,18 @@ struct EditorApp {
     cam: Option<Overlay>,
     /// Reproductor del `.cam.mp4` (su archivo) y el gen del último cuadro publicado.
     cam_voice: Option<(PathBuf, player::Player)>,
-    /// Acaba de abrirse la cámara: buscar sí o sí en la próxima pasada.
-    cam_fresh: bool,
+    /// Última búsqueda de la cámara: la pieza activa y el instante de su archivo.
+    cam_seeked: Option<(u64, i64)>,
+    /// La cámara no se pudo abrir o decodificar (su archivo y el aviso), si pasó.
+    cam_error: Option<(PathBuf, String)>,
+    /// Aviso mientras se ve la cámara (por ahora, la sincronización aproximada sin corrimiento anotado).
+    cam_warn: Option<String>,
+    /// La pieza de cámara de la que ya se miró el aviso: no se vuelve a mirar (lee archivos) por cuadro.
+    cam_warn_of: Option<u64>,
     /// Último cuadro de la cámara y el gen que lo produjo.
     cam_layer: Option<(egui::TextureHandle, u64)>,
+    /// Cuánto se ve la cámara en el cursor (los fundidos de su pieza).
+    cam_alpha: f32,
     next_id: u64,
     /// Las piezas elegidas (sus parejas unidas también lo están, aunque no figuren acá).
     selected: BTreeSet<u64>,
@@ -284,8 +292,12 @@ impl EditorApp {
             layers: Vec::new(),
             cam: None,
             cam_voice: None,
-            cam_fresh: false,
+            cam_seeked: None,
+            cam_error: None,
+            cam_warn: None,
+            cam_warn_of: None,
             cam_layer: None,
+            cam_alpha: 1.0,
             crop: None,
             fullscreen: None,
             zoom: 1.0,

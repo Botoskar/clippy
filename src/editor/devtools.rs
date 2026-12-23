@@ -11,7 +11,8 @@ use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
 use super::panels::CORNER_IN;
 use crate::mf::Mf;
 use super::player::Player;
-use super::timeline::{Piece, Track, TrackKind};
+use super::media::Curve;
+use super::timeline::{Piece, Track, TrackKind, TrackRole, MAX_TRACKS};
 use super::{EditorApp, HelpTab};
 
 /// Pruebas sin ventana:
@@ -43,8 +44,10 @@ fn test_ratio() -> Option<media::Ratio> {
 
 /// Piezas por pista ("v1", "a1"...), ordenadas por inicio y con sus fundidos cruzados. Cada parte:
 /// `<pista>[:<inicio_s>[:<volumen 0..2>[:<aparece_s>[:<se_va_s>]]]] <archivo> <ini_s> <fin_s>`. `<pista>` es v1,
-/// v2... (imagen), a1, a2... (sonido) o c1, c2... (las dos unidas, como entra un clip: en vN y aN); sin inicio
-/// va después de la anterior de su pista. El `id` de cada pieza es el número de parte (las unidas lo comparten).
+/// v2... (imagen), a1, a2... (sonido), c1, c2... (las dos unidas, como entra un clip: en vN y aN) o k1, k2...
+/// (la pista de cámara: sus piezas van encima de todo, dentro de la caja del overlay, y el archivo es el
+/// `.cam.mp4`); sin inicio va después de la anterior de su pista. El `id` de cada pieza es el número de parte
+/// (las unidas lo comparten).
 fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
     let mut tracks: BTreeMap<String, Vec<Clip>> = BTreeMap::new();
     for (k, c) in args.chunks(4).enumerate() {
@@ -64,7 +67,7 @@ fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
             let src_in = secs(&c[2]);
             let len = if speed > 0.0 { ((secs(&c[3]) - src_in) as f64 / speed) as i64 } else { secs(&c[3]) - src_in };
             let frame = test_frame();
-            let clip = Clip { cam_src: None, id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
+            let clip = Clip { id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
             tracks.entry(n).or_default().push(clip);
         }
     }
@@ -90,13 +93,19 @@ impl EditorApp {
         // Id de cada pieza y su número de parte.
         let mut parts_of: Vec<(u64, u64)> = Vec::new();
         for (name, list) in &tracks {
-            let kind = if name.starts_with('v') { TrackKind::Video } else { TrackKind::Audio };
+            let is_cam = name.starts_with('k');
+            let kind = if name.starts_with('v') || is_cam { TrackKind::Video } else { TrackKind::Audio };
             let n: usize = name[1..].parse().unwrap_or(1);
-            while self.count(kind) < n {
+            let same = |t: &Track| t.kind == kind && (t.role == TrackRole::Camera) == is_cam;
+            while self.tracks.iter().filter(|t| same(t)).count() < n {
                 self.next_id += 1;
-                self.tracks.push(Track::new(self.next_id, kind));
+                let mut t = Track::new(self.next_id, kind);
+                if is_cam {
+                    t.role = TrackRole::Camera;
+                }
+                self.tracks.push(t);
             }
-            let ti = (0..self.tracks.len()).filter(|&i| self.tracks[i].kind == kind).nth(n - 1).unwrap();
+            let ti = (0..self.tracks.len()).filter(|&i| same(&self.tracks[i])).nth(n - 1).unwrap();
             for c in list {
                 self.next_id += 1;
                 let link = if shared(c.id) { 1000 + c.id } else { 0 };
@@ -107,8 +116,25 @@ impl EditorApp {
                 self.loader.want_strip(&c.path);
             }
         }
+        // La pista de cámara queda arriba de las de video normales; las de audio, al final.
+        self.tracks.sort_by_key(|t| match (t.kind, t.role) {
+            (TrackKind::Video, TrackRole::Normal) => 0,
+            (TrackKind::Video, TrackRole::Camera) => 1,
+            (TrackKind::Audio, _) => 2,
+        });
         if self.count(TrackKind::Video) == 0 {
             self.tracks.insert(0, Track::new(1, TrackKind::Video));
+        }
+        // Con piezas de cámara, el estilo de su caja: el de CLIPPY_TEST_CAM o el de fábrica.
+        let has_cam_pieces = self.tracks.iter().any(|t| t.role == TrackRole::Camera && !t.clips.is_empty());
+        if has_cam_pieces || std::env::var_os("CLIPPY_TEST_CAM").is_some() {
+            let mut ov = media::Overlay::new();
+            if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
+                let mut it = cam.split(',');
+                ov.corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(ov.corner);
+                ov.size = it.next().and_then(|s| s.parse().ok()).unwrap_or(ov.size);
+            }
+            self.cam = Some(ov);
         }
         // Con CLIPPY_TEST_SELECT="1,3", elegidas las piezas de esas partes; si no, la primera.
         let chosen: Vec<u64> = std::env::var("CLIPPY_TEST_SELECT").unwrap_or_default().split(',').filter_map(|k| k.trim().parse().ok()).collect();
@@ -487,7 +513,9 @@ pub fn test_cli(args: &[String]) -> i32 {
             let tracks = parts(&args[2..]);
             let mut edit = Edit { ratio: test_ratio(), ..Edit::default() };
             for (name, list) in tracks {
-                if name.starts_with('v') {
+                if name.starts_with('k') {
+                    edit.cam_clips.extend(list);
+                } else if name.starts_with('v') {
                     edit.video.push(list);
                 } else {
                     edit.audio.push(list);
@@ -503,16 +531,39 @@ pub fn test_cli(args: &[String]) -> i32 {
                     constant: p.get(3) == Some(&"c"),
                 }
             });
-            // Con CLIPPY_TEST_CAM="esquina,tamaño": la cámara visible toda la línea (el `.cam.mp4` tiene que
-            // estar junto al primer video). Para probar la composición de la segunda pantalla sin editor.
+            // Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento]": la cámara visible toda la línea, con una
+            // pieza por cada pieza de video (alineadas, con el corrimiento sumado al arranque del archivo,
+            // como las crea el editor). El `.cam.mp4` tiene que estar junto al video de cada pieza. Con
+            // partes "k1" (pista de cámara) no: esas ya dicen qué se ve y dónde, y esto solo da la esquina
+            // y el tamaño de su caja.
             if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
                 let mut it = cam.split(',');
                 let corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(2);
                 let size = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.2);
-                edit.cam = Some(media::Overlay { corner, size, visible: vec![(0, i64::MAX)] });
-                for c in edit.video.iter_mut().flatten() {
-                    c.cam_src = Some(0);
+                let off = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                edit.cam = Some(media::Overlay { corner, size, visible: Vec::new() });
+                if edit.cam_clips.is_empty() {
+                    for c in edit.video.iter().flatten() {
+                        let Some(cp) = media::cam_path(&c.path) else { continue };
+                        edit.cam_clips.push(Clip {
+                            id: c.id,
+                            path: cp,
+                            start: c.start,
+                            len: c.len,
+                            src_in: c.src_in + off,
+                            speed: c.speed,
+                            fade: (0, 0),
+                            xfade: (0, 0),
+                            gain: 0.0,
+                            curves: Default::default(),
+                            frame: Default::default(),
+                        });
+                    }
+                    edit.cam_clips.sort_by_key(|c| c.start);
                 }
+            }
+            if !edit.cam_clips.is_empty() && edit.cam.is_none() {
+                edit.cam = Some(media::Overlay::new());
             }
             let opts = media::ExportOpts { bitrate: cfg.bitrate_mbps * 1_000_000, target };
             let t = Instant::now();
@@ -759,6 +810,277 @@ fn test_session(clip: &Path) -> i32 {
     check("sus piezas se sacan", pieces(&e).len() == n - 2 && pieces(&e).iter().all(|p| p.path != gone));
     check("y el aviso dice de qué archivo", msg.contains("borrado.mp4"));
     drop(e);
+
+    // Una sesión de la versión vieja (la cámara como overlay con tramos visibles) se migra a la pista de
+    // cámara con piezas reales, con el corrimiento de la grabadora, y no se duplica al reabrir.
+    let main = crate::log::app_dir().join("par.mp4");
+    let camf = crate::log::app_dir().join("par.cam.mp4");
+    std::fs::copy(clip, &main).unwrap();
+    std::fs::copy(clip, &camf).unwrap();
+    // La caché del .cam con el corrimiento que anota la grabadora (para el .cam de la copia y el del
+    // clip original: la sesión restaurada apunta a ese).
+    let write_cam_cache = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        let cache = serde_json::json!({
+            "v": 3,
+            "size": m.len(),
+            "modified": m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            "peak": "",
+            "rms": "",
+            "keyframes": [],
+            "cam_src": 8283333i64,
+        });
+        std::fs::write(crate::clipcache::cache_file(p), cache.to_string()).unwrap();
+    };
+    write_cam_cache(&camf);
+    if let Some(orig_cam) = media::cam_path(clip) {
+        write_cam_cache(&orig_cam);
+    }
+    let mut g = open(None);
+    let had_cam = g.cam_track().map(|ti| g.tracks[ti].clips.len()).unwrap_or(0);
+    let had_total = g.total();
+    g.add_to_timeline(&main);
+    // Agregar un clip con su .cam al lado agrega a la pista de cámara una pieza alineada (la pista ya
+    // existía de la sesión restaurada: se reutiliza, con su corrimiento).
+    let auto: Vec<&Piece> = g.cam_track().map(|ti| g.tracks[ti].clips.iter().skip(had_cam).collect()).unwrap_or_default();
+    check(
+        "agregar un clip con .cam agrega su pieza de cámara",
+        auto.len() == 1 && auto[0].start == had_total && auto[0].len > 0 && auto[0].src_in == 8283333 && g.cam_track().is_some_and(|ti| g.tracks[ti].hidden),
+    );
+    // Como lo guardaba la versión vieja: sin pista de cámara, con el overlay y sus tramos visibles. Dos
+    // tramos sobre una pieza principal reordenada/recortada: cada cruce es una pieza, con el instante
+    // de la línea corrido al archivo (como la sesión real del usuario).
+    g.tracks.retain(|t| t.role != TrackRole::Camera);
+    g.cam = Some(media::Overlay { corner: 2, size: 0.2, visible: vec![(0, secs("1")), (secs("2"), secs("5"))] });
+    g.save_session();
+    drop(g);
+    let mut h = open(None);
+    let cam_pieces: Vec<Piece> = h.tracks.iter().filter(|t| t.role == TrackRole::Camera).flat_map(|t| t.clips.clone()).collect();
+    for p in &cam_pieces {
+        println!("      cámara: {:.2}-{:.2} s, archivo desde {:.3} s", p.start as f64 / 1e7, p.end() as f64 / 1e7, p.src_in as f64 / 1e7);
+    }
+    check("la sesión vieja migra a una pieza de cámara por tramo", cam_pieces.len() == 2);
+    check(
+        "con los tramos y el corrimiento bien",
+        cam_pieces.len() == 2
+            && cam_pieces[0].start == 0
+            && cam_pieces[0].len == secs("1")
+            && cam_pieces[0].src_in == 8283333
+            && cam_pieces[1].start == secs("2")
+            && cam_pieces[1].len == secs("3")
+            && cam_pieces[1].src_in == secs("2") + 8283333,
+    );
+    check("y la pista de cámara se ve", h.cam_track().is_some_and(|ti| !h.tracks[ti].hidden));
+    h.save_session();
+    drop(h);
+    let h2 = open(None);
+    let n2 = h2.tracks.iter().filter(|t| t.role == TrackRole::Camera).flat_map(|t| t.clips.clone()).count();
+    check("al reabrir no se duplica", n2 == 2);
+    drop(h2);
+
+    // Mostrar u ocultar la cámara en un tramo (el clic derecho): mostrar agrega piezas donde falta sin
+    // tocar las que hay; ocultar las recorta; todo se deshace.
+    let spans = |a: &EditorApp| -> Vec<(i64, i64)> {
+        a.cam_track()
+            .map(|ti| a.tracks[ti].clips.iter().map(|p| (p.start, p.end())).collect())
+            .unwrap_or_default()
+    };
+    let mut k = open(None);
+    check("la sesión migrada tiene sus dos piezas", spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5"))]);
+    k.cam_show(secs("6"), secs("10"), true);
+    check(
+        "mostrarla en un tramo agrega una pieza donde falta",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
+    );
+    k.cam_show(0, secs("3"), false);
+    check(
+        "ocultarla en un tramo recorta sus piezas",
+        spans(&k) == vec![(secs("3"), secs("5")), (secs("6"), secs("10"))],
+    );
+    k.undo();
+    check(
+        "y se deshace",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
+    );
+    // Ocultar un tramo no toca lo que está antes o después: la pieza de antes no se estira hasta el
+    // tramo (el hueco queda), la de después conserva su id y su fundido de entrada, y la que pisa el
+    // tramo se parte como al dividir.
+    let ct = k.cam_track().unwrap();
+    let at = k.tracks[ct].clips.iter().position(|p| p.start == secs("6")).unwrap();
+    k.tracks[ct].clips[at].fade_in = secs("1");
+    let (id_after, id_mid) = (k.tracks[ct].clips[at].id, k.tracks[ct].clips.iter().find(|p| p.start == secs("2")).unwrap().id);
+    k.cam_show(secs("7"), secs("10"), false);
+    check(
+        "ocultar un tramo no estira la pieza de antes ni borra el hueco",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("7"))],
+    );
+    k.undo();
+    k.cam_show(secs("3"), secs("4"), false);
+    let after: Vec<(u64, i64)> = k.tracks[k.cam_track().unwrap()]
+        .clips
+        .iter()
+        .filter(|p| p.start == secs("6"))
+        .map(|p| (p.id, p.fade_in))
+        .collect();
+    let left: Vec<u64> = k.tracks[k.cam_track().unwrap()].clips.iter().filter(|p| p.start == secs("2")).map(|p| p.id).collect();
+    check(
+        "solo la pieza que pisa el tramo se parte; la de después conserva id y fundido",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("3")), (secs("4"), secs("5")), (secs("6"), secs("10"))]
+            && after == vec![(id_after, secs("1"))]
+            && left == vec![id_mid],
+    );
+    k.undo();
+    check(
+        "y también se deshace",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
+    );
+    drop(k);
+
+    // Resincronizar la cámara con el principal (la acción explícita): si ya está alineada, no cambia nada;
+    // si sus piezas se descuadraron, las vuelve a alinear con el corrimiento de la grabadora. Y la pista
+    // de cámara se nombra como pista de video con su rol ("Video 2 · Cámara").
+    let mut r = open(None);
+    let Some(ct) = r.cam_track() else { panic!("sin pista de cámara para la prueba") };
+    check("la pista de cámara se nombra con su rol", r.track_name(ct).contains("·"));
+    // Primera pasada: deja las piezas de cámara alineadas con los principales (la sesión puede traer
+    // piezas de más de las pruebas anteriores). La segunda ya no tiene nada que cambiar.
+    let (changed, approx) = r.cam_resync();
+    check("la primera resincronización no queda aproximada", !approx);
+    let mains: Vec<Piece> = r
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
+        .flat_map(|t| t.clips.iter().cloned())
+        .filter(|p| media::cam_path(&p.path).is_some())
+        .collect();
+    let expect: Vec<(i64, i64)> = mains.iter().map(|p| (p.start, p.end())).collect();
+    let offs: Vec<i64> = mains.iter().map(|p| p.src_in + 8283333).collect();
+    check(
+        "resincronizar re-alinea con el principal (o no cambia nada si ya está)",
+        !changed || (spans(&r) == expect && r.tracks[r.cam_track().unwrap()].clips.iter().map(|p| p.src_in).collect::<Vec<i64>>() == offs),
+    );
+    let before = edit(&r);
+    let (changed, approx) = r.cam_resync();
+    check("alineada, resincronizar no cambia nada", !changed && !approx && edit(&r) == before);
+    let ct2 = r.cam_track().unwrap();
+    r.tracks[ct2].clips.clear();
+    let (changed, approx) = r.cam_resync();
+    let srcs: Vec<i64> = r.tracks[ct2].clips.iter().map(|p| p.src_in).collect();
+    check("resincronizar reconstruye las piezas del principal", changed && !approx && spans(&r) == expect);
+    check("con el corrimiento que anotó la grabadora", srcs == offs);
+    r.undo();
+    drop(r);
+
+    // Principales en dos pistas de video (pisan el mismo tramo): la comparación con lo que hay es de
+    // multiconjunto, así que resincronizar dos veces seguidas deja la segunda sin cambios (idempotente).
+    let mut m = open(None);
+    m.cam_resync();
+    m.add_track(TrackKind::Video);
+    let vt2 = m.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal && t.clips.is_empty()).unwrap();
+    let pr = m.loader.probe(clip).unwrap();
+    m.next_id += 1;
+    m.tracks[vt2].clips.push(Piece {
+        id: m.next_id,
+        path: clip.to_path_buf(),
+        start: secs("2"),
+        len: pr.duration.min(secs("8")),
+        src_in: 0,
+        speed: 1.0,
+        gain: 1.0,
+        muted: false,
+        link: 0,
+        fade_in: 0,
+        fade_out: 0,
+        curves: (Curve::Linear, Curve::Linear),
+        frame: Frame::default(),
+    });
+    m.tracks[vt2].clips.sort_by_key(|p| p.start);
+    let (changed, _) = m.cam_resync();
+    check("resincronizar con principales en dos pistas alinea las dos", changed);
+    let before = edit(&m);
+    let (changed, approx) = m.cam_resync();
+    check("y resincronizar de nuevo no cambia nada", !changed && !approx && edit(&m) == before);
+    drop(m);
+
+    // Sin pista de cámara, resincronizar (la acción manual del usuario) la crea a la vista; no como la
+    // auto-detección de un clip nuevo, que nace oculta.
+    let mut n = open(None);
+    n.tracks.retain(|t| t.role != TrackRole::Camera);
+    let (changed, _) = n.cam_resync();
+    check(
+        "resincronizar sin pista la crea y a la vista",
+        changed && n.cam_track().is_some_and(|ti| !n.tracks[ti].hidden && !n.tracks[ti].clips.is_empty()),
+    );
+    drop(n);
+
+    // Sin lugar para crear la pista de cámara (ya hay el máximo de pistas de video): resincronizar no
+    // cambia nada, avisa el motivo y no anota un paso de deshacer vacío.
+    let mut q = open(None);
+    q.tracks.retain(|t| t.role != TrackRole::Camera);
+    while q.count(TrackKind::Video) < MAX_TRACKS {
+        q.add_track(TrackKind::Video);
+    }
+    q.undo.clear();
+    let (changed, _) = q.cam_resync();
+    let msg = q.message.as_ref().map(|m| m.1.clone()).unwrap_or_default();
+    check(
+        "sin lugar para la pista, resincronizar avisa y no cambia nada",
+        !changed && msg.contains("lugar") && q.undo.is_empty(),
+    );
+    drop(q);
+
+    // La biblioteca mueve y renombra el par (principal + .cam) junto: la cámara toma el nombre final del
+    // principal (nunca un "Y.cam (2).mp4" que la biblioteca no entendería) y sus cachés van con ellos.
+    let lib = crate::log::app_dir().join("par-lib");
+    let _ = std::fs::remove_dir_all(&lib);
+    std::fs::create_dir_all(lib.join("a")).unwrap();
+    std::fs::create_dir_all(lib.join("b")).unwrap();
+    let pa = lib.join("a").join("A.mp4");
+    let ca = lib.join("a").join("A.cam.mp4");
+    std::fs::copy(clip, &pa).unwrap();
+    std::fs::copy(clip, &ca).unwrap();
+    write_cam_cache(&ca);
+    write_cam_cache(&pa);
+    let (to, cam_to) = library::move_into(&pa, &lib.join("b")).unwrap();
+    check(
+        "mover lleva el par junto, con el nombre del destino",
+        to == lib.join("b").join("A.mp4") && cam_to.as_ref() == Some(&lib.join("b").join("A.cam.mp4")),
+    );
+    check(
+        "las cachés de los dos van con ellos",
+        crate::clipcache::cache_file(&to).exists() && crate::clipcache::cache_file(cam_to.as_ref().unwrap()).exists(),
+    );
+    println!("      cachés: {to:?} {} cam {:?} {}", crate::clipcache::cache_file(&to).exists(), cam_to, crate::clipcache::cache_file(cam_to.as_ref().unwrap()).exists());
+    let to2 = library::rename_cam_pair(&to, &lib.join("b").join("B.mp4")).unwrap();
+    check(
+        "renombrar al principal renombra a la cámara con él",
+        to2 == lib.join("b").join("B.mp4") && library::cam_pair(&to2).exists() && !lib.join("b").join("A.cam.mp4").exists(),
+    );
+    // Con el nombre de cámara ocupado, el principal pasa a la variante libre siguiente en vez de dejar
+    // un "B.cam (2).mp4" roto.
+    let orphan = lib.join("b").join("C.cam.mp4");
+    std::fs::copy(clip, &orphan).unwrap();
+    let to3 = library::rename_cam_pair(&to2, &lib.join("b").join("C.mp4")).unwrap();
+    check(
+        "con la cámara ocupada, el principal toma la variante libre",
+        to3 == lib.join("b").join("C (2).mp4") && library::cam_pair(&to3).exists(),
+    );
+    // Renombrar una carpeta migra también las cachés de los .cam que van adentro.
+    let pd = lib.join("a").join("D.mp4");
+    let cd = lib.join("a").join("D.cam.mp4");
+    std::fs::copy(clip, &pd).unwrap();
+    std::fs::copy(clip, &cd).unwrap();
+    write_cam_cache(&cd);
+    let moved = library::rename_folder(&lib.join("a"), &lib.join("a2")).unwrap();
+    let mut names: Vec<String> = moved.iter().map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    names.sort();
+    check(
+        "renombrar la carpeta lleva videos y cámaras con sus cachés",
+        names == vec!["D.cam.mp4".to_string(), "D.mp4".to_string()]
+            && lib.join("a2").join("D.cam.mp4").exists()
+            && crate::clipcache::cache_file(&lib.join("a2").join("D.cam.mp4")).exists(),
+    );
+    let _ = std::fs::remove_dir_all(&lib);
 
     // Un JSON roto: arranca vacío y lo anota en clippy.log.
     let _ = std::fs::write(&file, "{roto");

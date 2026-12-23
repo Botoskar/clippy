@@ -122,10 +122,10 @@ impl EditorApp {
         let original = d.height == 0 && d.fps == 0 && d.quality == Quality::Recommended;
 
         // ¿Se puede copiar sin recodificar? Una sola pista de piezas pegadas, del mismo formato y con
-        // cortes en fotogramas clave.
+        // cortes en fotogramas clave; con la cámara visible en algún tramo, no (hay que componerla).
         let info = self.loader.info.lock().unwrap();
         let parts = edit.copy_parts((src.width, src.height));
-        let mut copy = Some(original && parts.is_some());
+        let mut copy = Some(original && parts.is_some() && !edit.cam_on());
         for p in parts.unwrap_or_default() {
             let i = info.get(&p.path);
             let same = i.and_then(|i| i.probe.as_ref()).is_some_and(|q| q.same_format(&src));

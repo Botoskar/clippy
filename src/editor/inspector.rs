@@ -8,6 +8,7 @@ use crate::ui_kit::theme::*;
 use super::library;
 use super::media::{self, Frame, Overlay, Sizing, SPEED_MAX, SPEED_MIN};
 use super::shortcuts::{self, Act};
+use super::timeline::TrackRole;
 use super::{EditorApp, HelpTab};
 
 /// Velocidades a un toque (en el panel y en el clic derecho).
@@ -86,34 +87,41 @@ impl EditorApp {
         }
         self.speed_section(ui, p.speed);
         ui.add_space(18.0);
-        self.sound_section(ui, &p.path);
+        // Las piezas de cámara no tienen sonido propio: no hay volumen que ajustar.
+        if self.tracks[ti].role != TrackRole::Camera {
+            self.sound_section(ui, &p.path);
+        }
         self.cam_section(ui);
     }
 
-    /// Sección "Cámara" (solo si el clip principal tiene su `.cam.mp4` al lado): prender y apagar, posición y
-    /// tamaño. Mostrar u ocultar por tramos va en la línea de tiempo (clic derecho).
+    /// Sección "Cámara" (si alguna pieza de video normal tiene su `.cam.mp4` al lado): prender y apagar
+    /// (la pista de cámara, sin perder sus recortes), posición y tamaño de su caja.
     fn cam_section(&mut self, ui: &mut egui::Ui) {
-        let Some(first) = self.edit().first_video().map(|c| c.path.clone()) else { return };
-        if super::media::cam_path(&first).is_none() {
+        if !self.has_cam() {
             return;
         }
         ui.add_space(18.0);
         caption(ui, tr!("Cámara (segunda pantalla)", "Camera (second screen)", "Câmera (segunda tela)"));
-        let Some(ov) = self.cam_of().cloned() else {
+        // La pista de cámara, a la vista y con alguna pieza.
+        let on = self.cam_track().is_some_and(|ti| !self.tracks[ti].hidden && !self.tracks[ti].clips.is_empty());
+        if !on {
             ui.label(
                 RichText::new(tr!(
-                    "Grabaste la segunda pantalla: podés mostrarla encima del video, en el tamaño y la esquina que quieras.",
-                    "You recorded the second screen: you can show it on top of the video, at the size and corner you want.",
-                    "Você gravou a segunda tela: pode mostrá-la sobre o vídeo, no tamanho e canto que quiser."
+                    "Grabaste la segunda pantalla: podés mostrarla encima del video, en el tamaño y la esquina que quieras. Sus clips van en la pista de arriba de la línea de tiempo: movélos, recortalos o dividióslos para elegir dónde se ve.",
+                    "You recorded the second screen: you can show it on top of the video, at the size and corner you want. Its clips go in the timeline's top track: move, trim or split them to choose where it shows.",
+                    "Você gravou a segunda tela: pode mostrá-la sobre o vídeo, no tamanho e canto que quiser. Os clipes dela ficam na faixa de cima da linha do tempo: mova, corte ou divida-os para escolher onde aparece."
                 ))
                 .color(MUTED),
             );
             ui.add_space(6.0);
             if button(ui, tr!("Mostrar la cámara", "Show camera", "Mostrar a câmera"), Kind::Secondary).clicked() {
-                self.set_cam(|_| {});
+                self.cam_enable();
             }
+            ui.add_space(6.0);
+            self.cam_resync_button(ui);
             return;
-        };
+        }
+        let Some(ov) = self.cam_of().cloned() else { return };
         ui.add_space(6.0);
         // Esquina (4 botones) y tamaño.
         let corner_tip = [
@@ -138,20 +146,78 @@ impl EditorApp {
             }
         });
         ui.add_space(6.0);
-        let visible = ov.visible.iter().map(|&(a, b)| b - a).sum::<i64>();
+        // Si la cámara no se deja abrir o decodificar, avisarlo acá (el video principal sigue igual); si
+        // anda pero quedó alineada sin el corrimiento anotado, avisar que la sincronización es aproximada.
+        if let Some((_, msg)) = &self.cam_error {
+            ui.label(RichText::new(msg.clone()).color(DANGER));
+            ui.add_space(6.0);
+        }
+        if let Some(msg) = &self.cam_warn {
+            ui.label(RichText::new(msg.clone()).color(MUTED));
+            ui.add_space(6.0);
+        }
+        // Cuánto de la línea cubren las piezas de cámara.
+        let visible = self
+            .cam_track()
+            .map(|ti| self.tracks[ti].clips.iter().map(|p| p.len).sum::<i64>())
+            .unwrap_or(0);
         let total = self.total().max(1);
         let pct = (visible as f32 / total as f32 * 100.0).round() as u32;
         ui.label(
             RichText::new(trf!(
-                "Se ve en el {pct} % del video. Para mostrarla u ocultarla en un tramo, clic derecho sobre la línea de tiempo.",
-                "It shows during {pct}% of the video. To show or hide it over a stretch, right-click the timeline.",
-                "Aparece em {pct}% do vídeo. Para mostrar ou esconder num trecho, clique com o botão direito na linha do tempo."
+                "Se ve en el {pct} % del video: mové, recortá o dividí sus clips en la pista de arriba para elegir dónde.",
+                "It shows during {pct}% of the video: move, trim or split its clips in the top track to choose where.",
+                "Aparece em {pct}% do vídeo: mova, corte ou divida os clipes dela na faixa de cima para escolher onde."
             ))
             .color(MUTED),
         );
         ui.add_space(6.0);
-        if button(ui, tr!("Quitar la cámara", "Remove camera", "Remover a câmera"), Kind::Ghost).clicked() {
+        if pct < 100 && button(ui, tr!("Mostrarla en todo el video", "Show it for the whole video", "Mostrá-la em todo o vídeo"), Kind::Secondary).clicked() {
+            let total = self.total();
+            self.cam_show(0, total, true);
+        }
+        ui.add_space(6.0);
+        self.cam_resync_button(ui);
+        ui.add_space(6.0);
+        if button(ui, tr!("Ocultar la cámara", "Hide camera", "Esconder a câmera"), Kind::Ghost)
+            .on_hover_text(tr!(
+                "Esconde la pista de la cámara; sus recortes quedan. Se vuelve a mostrar con su botón del ojo o con «Mostrar la cámara».",
+                "Hides the camera track; its trims stay. Show it again with its eye button or “Show camera”.",
+                "Esconde a faixa da câmera; seus cortes ficam. Mostre de novo com o botão do olho ou «Mostrar a câmera»."
+            ))
+            .clicked()
+        {
             self.clear_cam();
+        }
+        ui.add_space(6.0);
+        if button(ui, tr!("Quitar la cámara", "Remove camera", "Remover a câmera"), Kind::Ghost)
+            .on_hover_text(tr!(
+                "Saca la pista de la cámara con sus piezas y se deshace de una: para volver a mostrarla, «Mostrar la cámara» la reconstruye desde el video principal.",
+                "Removes the camera track with its pieces and undoes in one step: “Show camera” rebuilds it from the main video.",
+                "Remove a faixa da câmera com seus clipes e desfaz de uma vez: «Mostrar a câmera» a reconstrói a partir do vídeo principal."
+            ))
+            .clicked()
+        {
+            self.cam_remove();
+        }
+    }
+
+    /// El botón de «Resincronizar con el video principal»: re-alinea las piezas de cámara con los
+    /// principales que tienen su `.cam.mp4` (acción explícita; si no había nada que alinear, lo dice).
+    fn cam_resync_button(&mut self, ui: &mut egui::Ui) {
+        if button(
+            ui,
+            tr!("Resincronizar con el video principal", "Re-sync with the main video", "Ressincronizar com o vídeo principal"),
+            Kind::Ghost,
+        )
+        .on_hover_text(tr!(
+            "Vuelve a alinear las piezas de la cámara con las piezas de video que tienen su segunda pantalla: mismos tramos y el corrimiento que anotó la grabadora.",
+            "Re-aligns the camera pieces with the video pieces that have their second screen: same spans and the offset the recorder noted.",
+            "Realinha os clipes da câmera com os clipes de vídeo que têm a segunda tela: mesmos trechos e o deslocamento anotado pela gravadora."
+        ))
+        .clicked()
+        {
+            self.cam_resync_action();
         }
     }
 

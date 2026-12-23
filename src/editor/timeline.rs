@@ -1127,15 +1127,43 @@ impl EditorApp {
         self.after_edit(pos);
     }
 
-    /// Cambia el estilo de la caja de la cámara (esquina, tamaño) cuando está encendida.
+    /// Cambia el estilo de la caja de la cámara (esquina, tamaño, encuadre) cuando está encendida, en un solo
+    /// paso de deshacer y solo si cambió algo.
     pub(super) fn set_cam(&mut self, f: impl FnOnce(&mut Overlay)) {
-        if self.cam.is_none() {
-            return;
+        let Some(ov) = self.cam.clone() else { return };
+        let mut next = ov.clone();
+        f(&mut next);
+        if next != ov {
+            self.push_undo();
+            self.cam = Some(next);
         }
-        self.push_undo();
-        if let Some(ov) = self.cam.as_mut() {
-            f(ov);
+    }
+
+    /// Escribe el estilo de la caja de la cámara sin tocar deshacer (lo usan los arrastres y controles
+    /// continuos, que ya guardaron cómo estaba antes de empezar). Solo si está encendida.
+    pub(super) fn set_cam_raw(&mut self, ov: Overlay) {
+        if self.cam.is_some() {
+            self.cam = Some(ov);
         }
+    }
+
+    /// La pieza de cámara elegida (ella misma o su pareja), si hay un solo clip elegido y es de la pista de
+    /// cámara: su caja se ajusta desde el panel y el lienzo, su imagen no.
+    pub(super) fn selected_cam(&self) -> Option<(usize, usize)> {
+        let (ti, i) = self.single()?;
+        self.group(self.tracks[ti].clips[i].id)
+            .into_iter()
+            .find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Camera)
+    }
+
+    /// La pieza de cámara que se ve en `t` (la de arriba si dos se pisan), si la pista de cámara está a la
+    /// vista; None si no se ve nada.
+    pub(super) fn cam_piece_at(&self, t: i64) -> Option<u64> {
+        let ti = self.cam_track()?;
+        if self.tracks[ti].hidden {
+            return None;
+        }
+        self.tracks[ti].clips.iter().filter(|p| p.covers(t)).max_by_key(|p| p.start).map(|p| p.id)
     }
 
     /// Esconde la cámara: la pista queda (con sus piezas y recortes), se vuelve a ver con su botón del ojo o

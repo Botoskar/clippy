@@ -9,7 +9,7 @@ use eframe::egui::{self, Pos2, Rangef, Rect};
 use super::library;
 use super::media::{self, Clip, Edit, Frame, Placed, Progress, Sizing};
 use super::panels::CORNER_IN;
-use super::preview::{TestCanvasLayout, KEEP_VISIBLE};
+use super::preview::{TestCanvasLayout, KEEP_VISIBLE, SnapGuides};
 use crate::mf::Mf;
 use super::player::Player;
 use super::media::Curve;
@@ -52,6 +52,30 @@ fn test_ratio() -> Option<media::Ratio> {
     let v = std::env::var("CLIPPY_RATIO").ok()?;
     let (w, h) = v.split_once(':')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento[,corrida_x,corrida_y[,escala_x,escala_y[,izq,arriba,der,abajo]]]]",
+/// la caja de la cámara con su encuadre y el corrimiento de sus piezas (en segundos de archivo). Lo que
+/// falta o no se entiende queda neutro (esquina 2 abajo a la derecha, mediana, sin corrida, a su tamaño base,
+/// entera); sin la variable, None.
+fn test_cam() -> Option<(media::Overlay, i64)> {
+    let cam = std::env::var("CLIPPY_TEST_CAM").ok()?;
+    let n: Vec<f64> = cam.split(',').map(|x| x.trim().parse::<f64>().unwrap_or(f64::NAN)).collect();
+    let at = |i: usize, d: f64| n.get(i).copied().filter(|v| v.is_finite()).unwrap_or(d);
+    let pair = |a: usize, b: usize, d: [f32; 2]| match (n.get(a).copied().filter(|v| v.is_finite()), n.get(b).copied().filter(|v| v.is_finite())) {
+        (Some(x), Some(y)) => [x as f32, y as f32],
+        _ => d,
+    };
+    let mut ov = media::Overlay::new();
+    ov.corner = at(0, 2.0) as u8;
+    ov.size = at(1, 0.2) as f32;
+    let off = at(2, 0.0);
+    ov.offset = pair(3, 4, ov.offset);
+    ov.scale = pair(5, 6, ov.scale);
+    if (7..11).all(|i| n.get(i).copied().filter(|v| v.is_finite()).is_some()) {
+        ov.crop = [n[7] as f32, n[8] as f32, n[9] as f32, n[10] as f32];
+    }
+    Some((ov, (off * 1e7) as i64))
 }
 
 /// Piezas por pista ("v1", "a1"...), ordenadas por inicio y con sus fundidos cruzados. Cada parte:
@@ -140,12 +164,7 @@ impl EditorApp {
         // Con piezas de cámara, el estilo de su caja: el de CLIPPY_TEST_CAM o el de fábrica.
         let has_cam_pieces = self.tracks.iter().any(|t| t.role == TrackRole::Camera && !t.clips.is_empty());
         if has_cam_pieces || std::env::var_os("CLIPPY_TEST_CAM").is_some() {
-            let mut ov = media::Overlay::new();
-            if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
-                let mut it = cam.split(',');
-                ov.corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(ov.corner);
-                ov.size = it.next().and_then(|s| s.parse().ok()).unwrap_or(ov.size);
-            }
+            let (ov, _) = test_cam().unwrap_or((media::Overlay::new(), 0));
             self.cam = Some(ov);
         }
         // Con CLIPPY_TEST_SELECT="1,3", elegidas las piezas de esas partes; si no, la primera.
@@ -431,6 +450,8 @@ fn test_canvas(clip: &Path) -> i32 {
     let mut app = EditorApp::new(ctx.clone(), None);
     app.add_to_timeline(clip);
     let mut sim = SimCanvas { ctx, app, time: 0.0, mods: egui::Modifiers::NONE, at: Pos2::ZERO };
+    // El imán no depende de la configuración de quien corre la prueba: apagado para los casos de siempre.
+    sim.app.prefs.magnet = false;
     let mut failed = 0;
     let mut check = |what: &str, ok: bool| {
         println!("{} {what}", if ok { "OK   " } else { "FALLA" });
@@ -795,6 +816,369 @@ fn test_canvas(clip: &Path) -> i32 {
         check("cancelar el recorte no cambia nada", false);
     }
 
+    // La cámara en el lienzo: se elige, se mueve, se escala y se recorta como una pieza, con su caja.
+    sim.app.cam_enable();
+    sim.app.prefs.magnet = false;
+    let mut cam_ready = false;
+    for _ in 0..500 {
+        sim.frame(Vec::new());
+        if sim.app.cam_layer.is_some() && canvas_layout(&sim).cam.is_some() {
+            cam_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    check("la cámara se ve en su caja", cam_ready);
+    let cam_base = sim.app.undo.len();
+    let Some(cam_id) = sim.app.cam_piece_at(sim.app.pos()) else { println!("ERROR sin pieza de cámara"); return 1 };
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let near2 = |a: [f32; 2], b: [f32; 2]| near(a[0], b[0]) && near(a[1], b[1]);
+    let l = canvas_layout(&sim);
+    let cam_pt = l.cam.expect("sin caja de cámara").center();
+
+    // 1) Un clic sobre la caja la elige (la pieza de cámara) y nada más.
+    sim.app.selected.clear();
+    sim.frame(Vec::new());
+    sim.move_to(cam_pt);
+    sim.button(true);
+    sim.frame(Vec::new());
+    let picked = sim.app.selected.len() == 1 && sim.app.selected.contains(&cam_id);
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    check(
+        "clic en la caja de la cámara la elige y nada más",
+        picked && sim.app.selected.contains(&cam_id) && sim.app.playing == playing0 && sim.app.undo.len() == cam_base && l.cam_handles.len() == 8 && sim.app.frame_drag.is_none(),
+    );
+
+    // 2) Moverla (sin imán): la corrida es respecto de su caja base.
+    sim.drag(cam_pt, egui::vec2(-40.0, -20.0), 12);
+    let Some(ov) = sim.app.cam.clone() else { println!("ERROR sin cámara"); return 1 };
+    let ok = near2(ov.offset, [-40.0 / (l.scale * l.cw), -20.0 / (l.scale * l.ch)]) && ov.scale == [1.0, 1.0] && ov.crop == [0.0, 0.0, 1.0, 1.0] && sim.app.undo.len() == cam_base + 1 && sim.app.frame_drag.is_none();
+    check("arrastrar la caja la corre", ok);
+    sim.key("ctrl+z");
+    check("y deshacer la vuelve a su caja base", sim.app.cam.as_ref().is_some_and(|o| *o == media::Overlay::new()) && sim.app.undo.len() == cam_base);
+
+    // 3) El borde derecho la agranda anclando el izquierdo; la escala se clampea.
+    let l = canvas_layout(&sim);
+    let h = l.cam_handles.iter().find(|(_, e)| *e == [false, false, true, false]).map(|(p, _)| *p);
+    if let Some(h) = h {
+        let lado = media::Overlay::new().place((l.cw, l.ch));
+        let lado = lado[2] - lado[0];
+        sim.drag(h, egui::vec2(40.0, 0.0), 12);
+        let Some(ov) = sim.app.cam.clone() else { return 1 };
+        let ok = near(ov.scale[0], 1.0 + 40.0 / (l.scale * lado)) && ov.scale[1] == 1.0 && near(ov.offset[0], 40.0 / (l.scale * l.cw) / 2.0) && near(ov.offset[1], 0.0) && sim.app.undo.len() == cam_base + 1;
+        check("el borde derecho de la cámara agranda", ok);
+        sim.key("ctrl+z");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        let l = canvas_layout(&sim);
+        let h = l.cam_handles.iter().find(|(_, e)| *e == [false, false, true, false]).map(|(p, _)| *p);
+        if let Some(h) = h {
+            sim.drag(h, egui::vec2(6000.0, 0.0), 6);
+            let ok = sim.app.cam.as_ref().is_some_and(|o| (o.scale[0] - SCALE_MAX).abs() < 1e-5);
+            check("la escala de la cámara se clampea", ok);
+            sim.key("ctrl+z");
+            sim.frame(Vec::new());
+            sim.frame(Vec::new());
+        } else {
+            check("la escala de la cámara se clampea", false);
+        }
+    } else {
+        check("el borde derecho de la cámara agranda", false);
+        check("la escala de la cámara se clampea", false);
+    }
+    sim.app.set_cam_raw(media::Overlay::new());
+    sim.frame(Vec::new());
+
+    // 4) El imán pega el borde derecho del clip al del lienzo (con margen de 3 px de pantalla). El clip va
+    // corrido y a otra escala para que solo el borde derecho quede cerca de una línea.
+    sim.app.prefs.magnet = true;
+    sim.app.set_frame(id, Frame { offset: [0.25, 0.0], scale: [0.6, 0.5], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    sim.app.select_only(id);
+    let clip_pt = l.layers.iter().find(|(p, _, _)| *p == id).map(|(_, _, v)| v.center()).expect("sin capa");
+    let b0 = frame_of(&sim, id).unwrap_or_default().bounds((tex.x, tex.y), (l.cw, l.ch)).unwrap_or_default();
+    let (w0, _) = (b0[2] - b0[0], b0[3] - b0[1]);
+    let want_x = (l.cw - w0 / 2.0 - l.cw / 2.0) / l.cw;
+    let delta = egui::vec2((l.cw - 3.0 - b0[2]) * l.scale, 0.0);
+    sim.move_to(clip_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(clip_pt + delta * (k as f32 / 12.0));
+    }
+    sim.frame(Vec::new());
+    let f = frame_of(&sim, id).unwrap_or_default();
+    let cl = canvas_layout(&sim);
+    let ok = near(f.offset[0], want_x) && f.offset[1] == 0.0 && f.scale == [0.6, 0.5] && cl.snap.v.is_some_and(|v| near(v, l.cw)) && cl.snap.h.is_none();
+    check("el imán pega el borde al del lienzo", ok);
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check(
+        "y al soltar queda un paso y sin guías",
+        sim.app.undo.len() == cam_base + 1 && canvas_layout(&sim).snap == SnapGuides::default() && sim.app.frame_drag.is_none(),
+    );
+    sim.key("ctrl+z");
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+
+    // 5) Con Alt apretado, no se pega.
+    sim.app.prefs.magnet = true;
+    sim.app.set_frame(id, Frame { offset: [0.25, 0.0], scale: [0.6, 0.5], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    sim.app.select_only(id);
+    let clip_pt = l.layers.iter().find(|(p, _, _)| *p == id).map(|(_, _, v)| v.center()).expect("sin capa");
+    sim.mods = egui::Modifiers::ALT;
+    sim.move_to(clip_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(clip_pt + delta * (k as f32 / 12.0));
+    }
+    sim.frame(Vec::new());
+    let f = frame_of(&sim, id).unwrap_or_default();
+    let cl = canvas_layout(&sim);
+    let ok = near(f.offset[0], want_x - 3.0 / l.cw) && cl.snap.v.is_none() && cl.snap.h.is_none();
+    check("con Alt no se pega", ok);
+    sim.button(false);
+    sim.mods = egui::Modifiers::NONE;
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    sim.key("ctrl+z");
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+
+    // 6) Fuera del umbral del imán, no se pega.
+    sim.app.prefs.magnet = true;
+    sim.app.set_frame(id, Frame { offset: [0.4, 0.0], scale: [0.6, 0.5], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    sim.app.select_only(id);
+    let clip_pt = l.layers.iter().find(|(p, _, _)| *p == id).map(|(_, _, v)| v.center()).expect("sin capa");
+    sim.drag(clip_pt, egui::vec2(12.0, 0.0), 6);
+    let f = frame_of(&sim, id).unwrap_or_default();
+    check(
+        "lejos de una línea no se pega",
+        near(f.offset[0], 0.4 + 12.0 / (l.scale * l.cw)) && canvas_layout(&sim).snap == SnapGuides::default(),
+    );
+    sim.key("ctrl+z");
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+
+    // 7) El imán en un borde que se arrastra: la escala queda en la del lienzo pegada.
+    sim.app.prefs.magnet = true;
+    sim.app.set_frame(id, Frame { scale: [0.5, 0.5], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    sim.app.select_only(id);
+    let h = l.handles.iter().find(|(_, e)| *e == [false, false, true, false]).map(|(p, _)| *p);
+    if let Some(h) = h {
+        let delta = egui::vec2((l.cw / 4.0) * l.scale - 3.0, 0.0);
+        sim.move_to(h);
+        sim.button(true);
+        for k in 1..=12 {
+            sim.move_to(h + delta * (k as f32 / 12.0));
+        }
+        sim.frame(Vec::new());
+        let f = frame_of(&sim, id).unwrap_or_default();
+        let cl = canvas_layout(&sim);
+        let ok = near(f.scale[0], 0.75) && f.scale[1] == 0.5 && near(f.offset[0], 0.125) && f.offset[1] == 0.0 && cl.snap.v.is_some_and(|v| near(v, l.cw));
+        check("el imán pega el borde que se arrastra", ok);
+        sim.button(false);
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        check("y al soltar queda un paso", sim.app.undo.len() == cam_base + 1);
+        sim.key("ctrl+z");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+    } else {
+        check("el imán pega el borde que se arrastra", false);
+        sim.app.set_frame(id, Frame::default());
+        sim.frame(Vec::new());
+    }
+
+    // 7b) El imán pega a la capa de abajo (no solo al lienzo): una pieza en otra pista de video, encima,
+    // y la de abajo con su recuadro propio; al soltar queda pegado donde se vio.
+    sim.app.prefs.magnet = true;
+    sim.app.add_track(TrackKind::Video);
+    let vt2 = sim.app.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal && t.clips.is_empty()).unwrap();
+    sim.app.next_id += 1;
+    let nueva = Piece {
+        id: sim.app.next_id,
+        path: clip.to_path_buf(),
+        start: 0,
+        len: sim.app.total().max(1),
+        src_in: 0,
+        speed: 1.0,
+        gain: 1.0,
+        muted: false,
+        link: 0,
+        fade_in: 10_000_000,
+        fade_out: 0,
+        curves: (Curve::Linear, Curve::Linear),
+        frame: Frame { scale: [0.4, 0.4], ..Frame::default() },
+    };
+    sim.app.tracks[vt2].clips.push(nueva);
+    // Para que las dos capas entren en la vista previa (media::layers corta en la primera opaca), la de
+    // arriba nace con un fundido de entrada y el cursor va por el medio del fundido.
+    sim.app.seek(secs("0.5"));
+    let mut arriba_ready = false;
+    for _ in 0..500 {
+        sim.frame(Vec::new());
+        if canvas_layout(&sim).layers.len() == 2 {
+            arriba_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    check("la segunda pista se ve en el lienzo", arriba_ready);
+    let arriba = sim.app.next_id;
+    // La de abajo con su recuadro propio (distinto del lienzo) para que el imán tenga a dónde pegar.
+    sim.app.set_frame(id, Frame { scale: [0.4, 0.4], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    // La capa de abajo (la de la pista vieja) queda en [576,324,1344,756] px del lienzo.
+    let ab = |r: Rect| [(r.left() - l.canvas.min.x) / l.scale, (r.top() - l.canvas.min.y) / l.scale, (r.right() - l.canvas.min.x) / l.scale, (r.bottom() - l.canvas.min.y) / l.scale];
+    let abajo = l.layers.iter().find(|(p, _, _)| *p == id).map(|(_, f, _)| ab(*f)).expect("sin capa de abajo");
+    let borde = abajo[2];
+    let ok_abajo = near(abajo[0], l.cw * 0.3) && near(borde, l.cw * 0.7) && l.layers.len() == 2;
+    sim.app.select_only(arriba);
+    sim.app.set_frame(arriba, Frame { offset: [0.25, 0.0], scale: [0.6, 0.5], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    let undo_antes = sim.app.undo.len();
+    let clip_pt = l.layers.iter().find(|(p, _, _)| *p == arriba).map(|(_, _, v)| v.center()).expect("sin capa de arriba");
+    let b0 = frame_of(&sim, arriba).unwrap_or_default().bounds((tex.x, tex.y), (l.cw, l.ch)).unwrap_or_default();
+    let delta = egui::vec2((borde - 3.0 - b0[2]) * l.scale, 0.0);
+    sim.move_to(clip_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(clip_pt + delta * (k as f32 / 12.0));
+    }
+    sim.frame(Vec::new());
+    let f = frame_of(&sim, arriba).unwrap_or_default();
+    let pegado = near(f.offset[0], (borde - (b0[2] - b0[0]) / 2.0 - l.cw / 2.0) / l.cw) && canvas_layout(&sim).snap.v.is_some_and(|v| near(v, borde));
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let f = frame_of(&sim, arriba).unwrap_or_default();
+    check(
+        "el imán pega a la capa de abajo, también al soltar",
+        ok_abajo && pegado && near(f.offset[0], (borde - (b0[2] - b0[0]) / 2.0 - l.cw / 2.0) / l.cw) && sim.app.undo.len() == undo_antes + 1,
+    );
+    sim.key("ctrl+z");
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    sim.app.set_frame(id, Frame::default());
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+
+    // 8) La cámara también se pega: al centro del lienzo.
+    sim.app.prefs.magnet = true;
+    sim.app.set_cam_raw(media::Overlay::new());
+    sim.app.select_only(cam_id);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    let c0 = media::Overlay::new().place((l.cw, l.ch));
+    let undo_antes_cam = sim.app.undo.len();
+    let c0 = Pos2::new((c0[0] + c0[2]) / 2.0, (c0[1] + c0[3]) / 2.0);
+    let cam_pt = l.cam.expect("sin caja de cámara").center();
+    let delta = egui::vec2((l.cw / 2.0 + 4.0 / l.scale - c0.x) * l.scale, (l.ch / 2.0 - 3.0 / l.scale - c0.y) * l.scale);
+    sim.move_to(cam_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(cam_pt + delta * (k as f32 / 12.0));
+    }
+    sim.frame(Vec::new());
+    let Some(ov) = sim.app.cam.clone() else { return 1 };
+    let b = ov.bounds((l.cw, l.ch));
+    let side = media::Overlay::new().place((l.cw, l.ch));
+    let side = ((side[2] - side[0]) / 2.0, (side[3] - side[1]) / 2.0);
+    let cl = canvas_layout(&sim);
+    let ok = near(b[0], l.cw / 2.0 - side.0) && near(b[1], l.ch / 2.0 - side.1) && near(b[2], l.cw / 2.0 + side.0) && near(b[3], l.ch / 2.0 + side.1)
+        && ov.is_centered((l.cw, l.ch))
+        && cl.snap.v.is_some_and(|v| near(v, l.cw / 2.0))
+        && cl.snap.h.is_some_and(|v| near(v, l.ch / 2.0));
+    check("la cámara se pega al centro del lienzo", ok);
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check("y al soltar queda un paso y sin guías", sim.app.undo.len() == undo_antes_cam + 1 && canvas_layout(&sim).snap == SnapGuides::default());
+    sim.key("ctrl+z");
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+
+    // 9) Recortar la imagen de la cámara: aplica o se cancela sin tocar la corrida ni la escala.
+    sim.app.prefs.magnet = false;
+    sim.app.set_cam_raw(media::Overlay::new());
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let cam_antes = sim.app.cam.clone().unwrap_or_default();
+    let undo_cam = sim.app.undo.len();
+    sim.app.start_crop_cam();
+    let mut crop_ready = false;
+    for _ in 0..20 {
+        sim.frame(Vec::new());
+        let cl = canvas_layout(&sim);
+        if cl.crop_cam && cl.crop_img.is_some() && cl.crop_shown.is_some() {
+            crop_ready = true;
+            break;
+        }
+    }
+    check("el recorte de la cámara muestra su recuadro", crop_ready);
+    if crop_ready {
+        let shown = canvas_layout(&sim).crop_shown.expect("sin recuadro");
+        sim.drag(shown.left_top(), egui::vec2(40.0, 25.0), 6);
+        sim.key("enter");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        let Some(ov) = sim.app.cam.clone() else { return 1 };
+        check(
+            "el recorte de la cámara aplica",
+            sim.app.crop.is_none() && ov.crop != [0.0, 0.0, 1.0, 1.0] && ov.offset == cam_antes.offset && ov.scale == cam_antes.scale && sim.app.undo.len() == undo_cam + 1,
+        );
+        sim.key("ctrl+z");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        let antes2 = sim.app.cam.clone().unwrap_or_default();
+        let undo2 = sim.app.undo.len();
+        sim.app.start_crop_cam();
+        let mut crop_ready = false;
+        for _ in 0..20 {
+            sim.frame(Vec::new());
+            if canvas_layout(&sim).crop_shown.is_some() {
+                crop_ready = true;
+                break;
+            }
+        }
+        if crop_ready {
+            let shown = canvas_layout(&sim).crop_shown.expect("sin recuadro");
+            sim.drag(shown.left_top(), egui::vec2(30.0, 20.0), 6);
+            sim.key("escape");
+            sim.frame(Vec::new());
+            sim.frame(Vec::new());
+            check(
+                "cancelar el recorte de la cámara no cambia nada",
+                sim.app.crop.is_none() && sim.app.cam.as_ref() == Some(&antes2) && sim.app.undo.len() == undo2,
+            );
+        } else {
+            check("cancelar el recorte de la cámara no cambia nada", false);
+        }
+    } else {
+        check("el recorte de la cámara aplica", false);
+        check("cancelar el recorte de la cámara no cambia nada", false);
+    }
+
     failed.min(1)
 }
 
@@ -1002,17 +1386,13 @@ pub fn test_cli(args: &[String]) -> i32 {
                     constant: p.get(3) == Some(&"c"),
                 }
             });
-            // Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento]": la cámara visible toda la línea, con una
-            // pieza por cada pieza de video (alineadas, con el corrimiento sumado al arranque del archivo,
-            // como las crea el editor). El `.cam.mp4` tiene que estar junto al video de cada pieza. Con
-            // partes "k1" (pista de cámara) no: esas ya dicen qué se ve y dónde, y esto solo da la esquina
-            // y el tamaño de su caja.
-            if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
-                let mut it = cam.split(',');
-                let corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(2);
-                let size = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.2);
-                let off = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                edit.cam = Some(media::Overlay { corner, size, visible: Vec::new() });
+            // Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento[,…]]" (ver `test_cam`): la cámara visible toda
+            // la línea, con una pieza por cada pieza de video (alineadas, con el corrimiento sumado al
+            // arranque del archivo, como las crea el editor). El `.cam.mp4` tiene que estar junto al video
+            // de cada pieza. Con partes "k1" (pista de cámara) no: esas ya dicen qué se ve y dónde, y esto
+            // solo da la esquina, el tamaño y el encuadre de su caja.
+            if let Some((ov, off)) = test_cam() {
+                edit.cam = Some(ov);
                 if edit.cam_clips.is_empty() {
                     for c in edit.video.iter().flatten() {
                         let Some(cp) = media::cam_path(&c.path) else { continue };
@@ -1322,7 +1702,7 @@ fn test_session(clip: &Path) -> i32 {
     // tramos sobre una pieza principal reordenada/recortada: cada cruce es una pieza, con el instante
     // de la línea corrido al archivo (como la sesión real del usuario).
     g.tracks.retain(|t| t.role != TrackRole::Camera);
-    g.cam = Some(media::Overlay { corner: 2, size: 0.2, visible: vec![(0, secs("1")), (secs("2"), secs("5"))] });
+    g.cam = Some(media::Overlay { corner: 2, size: 0.2, visible: vec![(0, secs("1")), (secs("2"), secs("5"))], ..media::Overlay::new() });
     g.save_session();
     drop(g);
     let mut h = open(None);
@@ -1669,6 +2049,58 @@ fn test_session(clip: &Path) -> i32 {
     );
     drop(k);
 
+    // El encuadre de la caja de la cámara (corrida, escala y recorte): viaja en session.json, un JSON viejo
+    // sin esas claves las completa a neutros, y set_cam / los escritos continuos anotan deshacer.
+    let mut s = open(None);
+    s.set_cam(|o| {
+        o.offset = [0.1, -0.05];
+        o.scale = [1.5, 0.8];
+        o.crop = [0.1, 0.1, 0.9, 0.9];
+    });
+    s.save_session();
+    let cam1 = s.cam.clone();
+    drop(s);
+    let r = open(None);
+    check("el encuadre de la cámara viaja en session.json", r.cam == cam1 && r.cam.is_some());
+    // Como lo guardaba la versión vieja: sin offset/scale/crop SOLO en la caja de la cámara.
+    let mut j: serde_json::Value = serde_json::from_str(&saved()).unwrap();
+    if let Some(c) = j.get_mut("timeline").and_then(|t| t.get_mut("cam")).and_then(|c| c.as_object_mut()) {
+        c.remove("offset");
+        c.remove("scale");
+        c.remove("crop");
+    }
+    std::fs::write(&file, j.to_string()).unwrap();
+    drop(r);
+    let mut r2 = open(None);
+    check(
+        "el JSON viejo de la cámara vuelve con neutros",
+        r2.cam.as_ref().is_some_and(|o| o.corner == 2 && o.size == 0.2 && o.offset == [0.0, 0.0] && o.scale == [1.0, 1.0] && o.crop == [0.0, 0.0, 1.0, 1.0]),
+    );
+    let steps = r2.undo.len();
+    r2.set_cam(|o| o.offset = [0.25, 0.0]);
+    check("set_cam anota un solo paso", r2.undo.len() == steps + 1);
+    r2.undo();
+    check("y deshacer la caja", r2.cam.as_ref().is_some_and(|o| o.offset == [0.0, 0.0]));
+    let mut ov = r2.cam.clone().unwrap_or_default();
+    ov.offset = [0.5, 0.0];
+    let before = r2.snapshot();
+    r2.set_cam_raw(ov.clone());
+    r2.record(before);
+    check("los escritos continuos no tocan deshacer hasta record", r2.undo.len() == steps + 1 && r2.cam.as_ref() == Some(&ov));
+    r2.undo();
+    check("y deshacer la escritura continua", r2.cam.as_ref().is_some_and(|o| o.offset == [0.0, 0.0]));
+    drop(r2);
+    // Resincronizar re-alinea las piezas y no toca la caja de la cámara con su encuadre.
+    let mut m = open(None);
+    m.set_cam(|o| {
+        o.offset = [0.1, 0.02];
+        o.crop = [0.2, 0.2, 0.8, 0.8];
+    });
+    let caja = m.cam.clone();
+    let _ = m.cam_resync();
+    check("resincronizar conserva la caja de la cámara", m.cam == caja && m.cam.is_some());
+    drop(m);
+
     // Un JSON roto: arranca vacío y lo anota en clippy.log.
     let _ = std::fs::write(&file, "{roto");
     let f = open(None);
@@ -1797,6 +2229,40 @@ fn test_layout() -> i32 {
     check("con escala: no copia", edit(Frame { scale: [1.5, 1.5], ..Frame::default() }, false).copy_parts((1920, 1080)).is_none());
     check("llenar con forma igual: copia", edit(Frame { sizing: Sizing::Fill, ..Frame::default() }, false).copy_parts((1920, 1080)).is_some());
     check("con cámara: no copia", edit(Frame::default(), true).copy_parts((1920, 1080)).is_none());
+
+    // La caja de la cámara: la caja base, con corrida, escala y recorte (lienzo de 1000×1000).
+    let cam_canvas = (1000.0_f32, 1000.0_f32);
+    let cam = media::Overlay::new();
+    let base = cam.place(cam_canvas);
+    check("caja base abajo a la derecha, mediana", base == [770.0, 770.0, 970.0, 970.0]);
+    check("sin tocar nada, bounds y placed son la caja base", cam.bounds(cam_canvas) == base && cam.placed(cam_canvas).is_some_and(|p| p.dst == base && near_uv(p.uv, uv_full)));
+    check("la caja base no está centrada en el lienzo", !cam.is_centered(cam_canvas));
+    let old = serde_json::from_str::<media::Overlay>(r#"{"corner":2,"size":0.2,"visible":[]}"#).unwrap();
+    check("JSON viejo de la cámara completa el encuadre", old == cam);
+    let f = media::Overlay { corner: 0, size: 0.3, offset: [0.1, -0.05], scale: [1.5, 0.8], crop: [0.1, 0.1, 0.9, 0.9], ..media::Overlay::new() };
+    check("round-trip de la cámara con su encuadre", serde_json::from_str::<media::Overlay>(&serde_json::to_string(&f).unwrap()).unwrap() == f);
+    let f = media::Overlay { offset: [0.1, -0.05], ..media::Overlay::new() };
+    check("corrida: bounds, dst y uv", near4(f.bounds(cam_canvas), [870.0, 720.0, 1070.0, 920.0]) && f.placed(cam_canvas).is_some_and(|p| near4(p.dst, [870.0, 720.0, 1000.0, 920.0]) && near_uv(p.uv, [[0.0, 0.0], [0.65, 0.0], [0.65, 1.0], [0.0, 1.0]])));
+    let f = media::Overlay { scale: [0.5, 2.0], ..media::Overlay::new() };
+    check("escalada: bounds, dst y uv", near4(f.bounds(cam_canvas), [820.0, 670.0, 920.0, 1070.0]) && f.placed(cam_canvas).is_some_and(|p| near4(p.dst, [820.0, 670.0, 920.0, 1000.0]) && near_uv(p.uv, [[0.0, 0.0], [1.0, 0.0], [1.0, 0.825], [0.0, 0.825]])));
+    let f = media::Overlay { crop: [0.25, 0.1, 0.75, 0.9], ..media::Overlay::new() };
+    check("recorte: la caja base con la uv del recorte", f.placed(cam_canvas).is_some_and(|p| near4(p.dst, base) && near_uv(p.uv, [[0.25, 0.1], [0.75, 0.1], [0.75, 0.9], [0.25, 0.9]])));
+    let f = media::Overlay { offset: [0.1, -0.05], crop: [0.25, 0.1, 0.75, 0.9], ..media::Overlay::new() };
+    check("recorte y corrida juntos", f.placed(cam_canvas).is_some_and(|p| near4(p.dst, [870.0, 720.0, 1000.0, 920.0]) && near_uv(p.uv, [[0.25, 0.1], [0.575, 0.1], [0.575, 0.9], [0.25, 0.9]])));
+    check("muy corrida, nada visible", media::Overlay { offset: [2.0, 0.0], ..media::Overlay::new() }.placed(cam_canvas).is_none());
+    let mut c = cam.clone();
+    c.center(cam_canvas);
+    check("centrarla deja la caja en el centro", c.offset == [-0.37, -0.37] && c.bounds(cam_canvas) == [400.0, 400.0, 600.0, 600.0] && c.is_centered(cam_canvas));
+    let mut c = media::Overlay { size: 0.3, ..media::Overlay::new() };
+    c.center(cam_canvas);
+    check("centrada con caja grande", c.offset == [-0.32, -0.32] && c.bounds(cam_canvas) == [350.0, 350.0, 650.0, 650.0]);
+    let f = media::Overlay { offset: [f32::NAN, f32::INFINITY], scale: [f32::NAN, f32::NEG_INFINITY], crop: [f32::NAN, 0.0, 0.5, 1.0], ..media::Overlay::new() };
+    check(
+        "no finitos caen a valores seguros",
+        f.safe_offset() == [0.0, 0.0] && f.safe_scale() == [1.0, 1.0] && f.safe_crop() == [0.0, 0.0, 1.0, 1.0] && f.placed(cam_canvas).is_some_and(|p| p.dst == base),
+    );
+    check("la escala se clampea", media::Overlay { scale: [100.0, 0.0], ..media::Overlay::new() }.safe_scale() == [SCALE_MAX, SCALE_MIN]);
+    check("recorte chico cae al entero", media::Overlay { crop: [0.5, 0.5, 0.5005, 0.5006], ..media::Overlay::new() }.safe_crop() == [0.0, 0.0, 1.0, 1.0]);
 
     failed.min(1)
 }

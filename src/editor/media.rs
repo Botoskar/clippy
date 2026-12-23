@@ -493,10 +493,12 @@ pub struct Edit {
     pub cam: Option<Overlay>,
 }
 
-/// Dónde se ve la cámara de la segunda pantalla (`.cam.mp4`) en el lienzo: la esquina y el tamaño de su caja.
-/// Los tiempos ya no están acá: la pista de cámara de la línea de tiempo tiene una pieza por tramo visible.
+/// Dónde se ve la cámara de la segunda pantalla (`.cam.mp4`) en el lienzo: la esquina y el tamaño de su caja,
+/// corrida y escalada desde ahí, y qué parte de su imagen se ve. Los tiempos ya no están acá: la pista de
+/// cámara de la línea de tiempo tiene una pieza por tramo visible.
 /// `visible` solo lo leen las sesiones viejas al abrirse (se migra a piezas y se limpia).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Overlay {
     /// Esquina donde va la imagen: 0 = arriba a la izquierda, 1 = arriba a la derecha, 2 = abajo a la derecha,
     /// 3 = abajo a la izquierda (en el orden de las manecillas del reloj mirando el lienzo).
@@ -505,13 +507,29 @@ pub struct Overlay {
     pub size: f32,
     /// Tramos donde se ve (sesiones viejas; las nuevas lo dejan vacío).
     pub visible: Vec<(i64, i64)>,
+    /// Desplazamiento del centro de la caja respecto del centro de su caja base (esquina y tamaño), en
+    /// fracciones del lienzo: x positivo a la derecha, y positivo hacia abajo. [0, 0] = en su caja base.
+    pub offset: [f32; 2],
+    /// Multiplicador del tamaño base de la caja: [ancho, alto]. [1, 1] = tamaño base.
+    pub scale: [f32; 2],
+    /// Qué parte de la imagen de la cámara se ve, de 0 a 1: izquierda, arriba, derecha, abajo.
+    pub crop: [f32; 4],
+}
+
+/// Lo mínimo que puede quedar del recorte de la cámara (fracción del lado).
+pub const CAM_CROP_MIN: f32 = 0.001;
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Overlay {
     pub const SIZES: [(&'static str, f32); 4] = [("S", 0.14), ("M", 0.2), ("L", 0.3), ("XL", 0.45)];
 
     pub fn new() -> Self {
-        Overlay { corner: 2, size: 0.2, visible: Vec::new() }
+        Overlay { corner: 2, size: 0.2, visible: Vec::new(), offset: [0.0, 0.0], scale: [1.0, 1.0], crop: [0.0, 0.0, 1.0, 1.0] }
     }
 
     /// Dónde cae en un lienzo de `canvas` px: cuadrada, con un 3 % del lado corto de aire contra los bordes.
@@ -526,6 +544,90 @@ impl Overlay {
             2 => [r, b, r + lado, b + lado],
             _ => [l, b, l + lado, b + lado],
         }
+    }
+
+    /// Desplazamiento sanitizado: lo no finito cae a 0.
+    pub fn safe_offset(&self) -> [f32; 2] {
+        [if self.offset[0].is_finite() { self.offset[0] } else { 0.0 }, if self.offset[1].is_finite() { self.offset[1] } else { 0.0 }]
+    }
+
+    /// Escala sanitizada: lo no finito cae a 1 y lo finito queda entre [`SCALE_MIN`] y [`SCALE_MAX`].
+    pub fn safe_scale(&self) -> [f32; 2] {
+        [
+            if self.scale[0].is_finite() { self.scale[0].clamp(SCALE_MIN, SCALE_MAX) } else { 1.0 },
+            if self.scale[1].is_finite() { self.scale[1].clamp(SCALE_MIN, SCALE_MAX) } else { 1.0 },
+        ]
+    }
+
+    /// Recorte sanitizado: lo no finito cae al entero; lo finito queda entre 0 y 1, normalizado; si queda
+    /// más chico que [`CAM_CROP_MIN`], al entero.
+    pub fn safe_crop(&self) -> [f32; 4] {
+        let c = self.crop;
+        if !c.iter().all(|v| v.is_finite()) {
+            return [0.0, 0.0, 1.0, 1.0];
+        }
+        let [l, t, r, b] = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0), c[3].clamp(0.0, 1.0)];
+        let (l, t, r, b) = (l.min(r), t.min(b), l.max(r), t.max(b));
+        if r - l < CAM_CROP_MIN || b - t < CAM_CROP_MIN {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            [l, t, r, b]
+        }
+    }
+
+    /// Cuánto el centro de la caja base (`corner` y `size`) está corrido del centro del lienzo, en fracciones
+    /// del lienzo.
+    pub fn base_bias(&self, canvas: (f32, f32)) -> [f32; 2] {
+        let b = self.place(canvas);
+        [((b[0] + b[2]) / 2.0) / canvas.0 - 0.5, ((b[1] + b[3]) / 2.0) / canvas.1 - 0.5]
+    }
+
+    /// Desplazamiento total del centro de la caja respecto del centro del lienzo: el de su caja base más el
+    /// propio.
+    pub fn effective_offset(&self, canvas: (f32, f32)) -> [f32; 2] {
+        let [bx, by] = self.base_bias(canvas);
+        let [ox, oy] = self.safe_offset();
+        [ox + bx, oy + by]
+    }
+
+    /// La caja está centrada en el lienzo (a menos de una diezmilésima).
+    pub fn is_centered(&self, canvas: (f32, f32)) -> bool {
+        let [x, y] = self.effective_offset(canvas);
+        x.abs() < 1e-4 && y.abs() < 1e-4
+    }
+
+    /// Centra la caja base actual en el lienzo: el offset compensa el sesgo de la esquina y el tamaño.
+    pub fn center(&mut self, canvas: (f32, f32)) {
+        let [bx, by] = self.base_bias(canvas);
+        self.offset = [-bx, -by];
+    }
+
+    /// Rectángulo completo (px del lienzo; puede salirse del lienzo) donde cae la caja, con el offset del
+    /// centro y el multiplicador de tamaño aplicados.
+    pub fn bounds(&self, canvas: (f32, f32)) -> [f32; 4] {
+        let b = self.place(canvas);
+        let [ox, oy] = self.safe_offset();
+        let [sx, sy] = self.safe_scale();
+        let (cx, cy) = ((b[0] + b[2]) / 2.0 + ox * canvas.0, (b[1] + b[3]) / 2.0 + oy * canvas.1);
+        let (hw, hh) = ((b[2] - b[0]) * sx / 2.0, (b[3] - b[1]) * sy / 2.0);
+        [cx - hw, cy - hh, cx + hw, cy + hh]
+    }
+
+    /// Dónde cae la caja en el lienzo (recortada al lienzo) y el punto de la imagen de la cámara (0 a 1) que
+    /// se ve en cada esquina. None si no se ve nada.
+    pub fn placed(&self, canvas: (f32, f32)) -> Option<Placed> {
+        let [x0, y0, x1, y1] = self.bounds(canvas);
+        let (w, h) = (x1 - x0, y1 - y0);
+        if !w.is_finite() || !h.is_finite() || w < 0.5 || h < 0.5 {
+            return None;
+        }
+        let (l, t, r, b) = (x0.max(0.0), y0.max(0.0), x1.min(canvas.0), y1.min(canvas.1));
+        if r - l < 0.5 || b - t < 0.5 {
+            return None;
+        }
+        let [cl, ct, cr, cb] = self.safe_crop();
+        let at = |x: f32, y: f32| [cl + (cr - cl) * (x - x0) / w, ct + (cb - ct) * (y - y0) / h];
+        Some(Placed { dst: [l, t, r, b], uv: [at(l, t), at(r, t), at(r, b), at(l, b)] })
     }
 }
 
@@ -1266,23 +1368,35 @@ impl Vp {
         self.run()
     }
 
-    /// La cámara `cam` encima de `base`, escalada al rect `dst` (px de la salida) con opacidad `alpha`: solo
-    /// dentro del rect; afuera, `base` queda como estaba (la cámara no tapa el resto del cuadro).
-    unsafe fn pip(&self, base: &IMFSample, cam: &IMFSample, dst: [f32; 4], alpha: f32) -> Result<IMFSample> {
+    /// La cámara `cam` encima de `base`, en el rect `p` (px de la salida, con el punto del cuadro de la
+    /// cámara que va en cada esquina) y con opacidad `alpha`: solo dentro del rect; afuera, `base` queda
+    /// como estaba (la cámara no tapa el resto del cuadro).
+    unsafe fn pip(&self, base: &IMFSample, cam: &IMFSample, p: &Placed, alpha: f32) -> Result<IMFSample> {
         let whole = |(w, h): (u32, u32)| windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-        let at = |r: [f32; 4], (w, h): (u32, u32)| windows::Win32::Foundation::RECT {
-            left: (r[0] * w as f32).round() as i32,
-            top: (r[1] * h as f32).round() as i32,
-            right: (r[2] * w as f32).round() as i32,
-            bottom: (r[3] * h as f32).round() as i32,
+        // El dest va en px de la salida; el src, en fracciones del cuadro de la cámara, a sus px.
+        let at_px = |r: [f32; 4]| windows::Win32::Foundation::RECT {
+            left: (r[0].round() as i32).clamp(0, self.out_size.0 as i32),
+            top: (r[1].round() as i32).clamp(0, self.out_size.1 as i32),
+            right: (r[2].round() as i32).clamp(0, self.out_size.0 as i32),
+            bottom: (r[3].round() as i32).clamp(0, self.out_size.1 as i32),
         };
+        let at_norm = |r: [f32; 4], (w, h): (u32, u32)| windows::Win32::Foundation::RECT {
+            left: ((r[0] * w as f32).round() as i32).clamp(0, w as i32),
+            top: ((r[1] * h as f32).round() as i32).clamp(0, h as i32),
+            right: ((r[2] * w as f32).round() as i32).clamp(0, w as i32),
+            bottom: ((r[3] * h as f32).round() as i32).clamp(0, h as i32),
+        };
+        let (dst, src) = (at_px(p.dst), at_norm(p.src_rect(), self.in_sizes[1]));
+        if dst.right <= dst.left || dst.bottom <= dst.top || src.right <= src.left || src.bottom <= src.top {
+            return Ok(base.clone());
+        }
         self.load(0, base)?;
         self.load(1, cam)?;
         // La base cubre todo el cuadro; la cámara solo su caja.
         self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&whole(self.in_sizes[0])));
         self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&whole(self.out_size)));
-        self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 1, true, Some(&whole(self.in_sizes[1])));
-        self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 1, true, Some(&at(dst, self.out_size)));
+        self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 1, true, Some(&src));
+        self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 1, true, Some(&dst));
         self.vctx.VideoProcessorSetStreamAlpha(&self.vp, 1, alpha > 0.0, alpha);
         self.run()
     }
@@ -1524,16 +1638,23 @@ unsafe fn cam_over_gpu(
     placers: &mut Vps,
 ) -> Result<IMFSample> {
     let Some((ov, c, f)) = cam_frame(edit, t, fdur, open, probes, Some(gpu))? else { return Ok(base.clone()) };
+    if c.alpha(t) <= 0.0 {
+        return Ok(base.clone());
+    }
+    let Some(placed) = ov.placed((out.0 as f32, out.1 as f32)) else { return Ok(base.clone()) };
     let s = f.sample().unwrap();
     let v = vp(placers, gpu, [out, f.size], out)?;
-    v.pip(base, s, ov.place((out.0 as f32, out.1 as f32)), c.alpha(t))
+    v.pip(base, s, &placed, c.alpha(t))
 }
 
 /// La cámara de `t` encima de `acc` (NV12 del lienzo, por CPU): mezclada solo dentro de la caja del overlay,
 /// con la opacidad de su pieza. Afuera, `acc` queda como estaba.
 unsafe fn mix_cam(edit: &Edit, t: i64, fdur: i64, open: &mut [Option<Frames>], probes: &HashMap<PathBuf, Probe>, size: (u32, u32), acc: &mut [u8]) -> Result<()> {
     let Some((ov, c, f)) = cam_frame(edit, t, fdur, open, probes, None)? else { return Ok(()) };
-    let placed = Placed { dst: ov.place((size.0 as f32, size.1 as f32)), uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
+    if c.alpha(t) <= 0.0 {
+        return Ok(());
+    }
+    let Some(placed) = ov.placed((size.0 as f32, size.1 as f32)) else { return Ok(()) };
     mix_placed_nv12(acc, &f.bytes()?, f.size, &placed, size, c.alpha(t));
     Ok(())
 }

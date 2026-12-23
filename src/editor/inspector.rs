@@ -123,7 +123,9 @@ impl EditorApp {
         }
         let Some(ov) = self.cam_of().cloned() else { return };
         ui.add_space(6.0);
-        // Esquina (4 botones) y tamaño.
+        let canvas = self.canvas_shape();
+        let centered = ov.is_centered(canvas);
+        // Esquina (4 botones) y tamaño. Si estaba centrada, sigue centrada con la caja nueva.
         let corner_tip = [
             tr!("Arriba a la izquierda", "Top left", "Em cima à esquerda"),
             tr!("Arriba a la derecha", "Top right", "Em cima à direita"),
@@ -135,14 +137,48 @@ impl EditorApp {
             for k in 0..4u8 {
                 let txt = ["↖", "↗", "↘", "↙"][k as usize];
                 if button(ui, txt, if ov.corner % 4 == k { Kind::Primary } else { Kind::Secondary }).on_hover_text(corner_tip[k as usize]).clicked() {
-                    self.set_cam(|o| o.corner = k);
+                    self.set_cam(|o| {
+                        o.corner = k;
+                        if centered {
+                            o.center(canvas);
+                        }
+                    });
                 }
             }
             let opts: Vec<(u32, &str)> = Overlay::SIZES.iter().enumerate().map(|(k, (l, _))| (k as u32, *l)).collect();
             let mut picked = Overlay::SIZES.iter().position(|(_, v)| (*v - ov.size).abs() < 0.011).unwrap_or(1) as u32;
             if seg(ui, &mut picked, &opts) {
                 let (_, v) = Overlay::SIZES[picked as usize];
-                self.set_cam(|o| o.size = v);
+                self.set_cam(|o| {
+                    o.size = v;
+                    if centered {
+                        o.center(canvas);
+                    }
+                });
+            }
+        });
+        // La caja corrida o escalada a mano: centrarla, volverla al tamaño base o recortar su imagen.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if !centered
+                && button(ui, tr!("Centrar", "Center", "Centralizar"), Kind::Ghost)
+                    .on_hover_text(tr!("Llevar la cámara al centro del lienzo", "Bring the camera to the canvas center", "Levar a câmera ao centro da tela"))
+                    .clicked()
+            {
+                self.set_cam(|o| o.center(canvas));
+            }
+            if ov.scale != [1.0, 1.0]
+                && button(ui, tr!("Tamaño 1×", "Size 1×", "Tamanho 1×"), Kind::Ghost)
+                    .on_hover_text(tr!("Volver al tamaño base de la cámara", "Back to the camera's base size", "Voltar ao tamanho base da câmera"))
+                    .clicked()
+            {
+                self.set_cam(|o| o.scale = [1.0, 1.0]);
+            }
+            if icon_button(ui, Glyph::Crop, tr!("Recortar", "Crop", "Recortar"), Kind::Secondary, egui::Vec2::ZERO)
+                .on_hover_text(tr!("Elegir qué parte de la cámara se ve", "Choose which part of the camera shows", "Escolher que parte da câmera aparece"))
+                .clicked()
+            {
+                self.start_crop_cam();
             }
         });
         ui.add_space(6.0);

@@ -50,9 +50,11 @@ pub struct Info {
     pub keyframes: Option<Vec<i64>>,
     /// Corrimiento del `.cam.mp4` que acompaña (lo sabe el que grabó), si hay y está en la caché.
     pub cam_src: Option<i64>,
-    /// Tamaño y fecha del `.cam.mp4` cuando se leyó su corrimiento: si cambian (o no se leyó nunca), se
-    /// vuelve a leer. También recuerda la falta: sin corrimiento no se reabre la caché por cada consulta.
-    cam_stamp: Option<(u64, SystemTime)>,
+    /// Tamaño y fecha del `.cam.mp4` y tamaño de su archivo de caché cuando se leyó su corrimiento: si
+    /// cambia alguno, o la caché aparece o desaparece con el `.cam` igual, se vuelve a leer. También
+    /// recuerda la falta: sin corrimiento no se reabre la caché por cada consulta. De la caché va el
+    /// tamaño y no la fecha porque leerla la marca como usada y le cambia la fecha (el tamaño queda igual).
+    cam_stamp: Option<((u64, SystemTime), Option<u64>)>,
     /// Tamaño y fecha del archivo cuando se leyó: si cambian, se vuelve a leer.
     stamp: Option<(u64, SystemTime)>,
     cover_requested: bool,
@@ -143,11 +145,16 @@ impl Loader {
     }
 
     /// El corrimiento anotado para la cámara de `path` (lo grabó la grabadora en la caché del `.cam.mp4`).
-    /// Se recuerda por tamaño y fecha del `.cam` (también la falta de corrimiento): mirar la caché en cada
-    /// consulta la lee y le cambia la fecha, y esto se pregunta hasta por cuadro de la vista previa.
+    /// Se recuerda por tamaño y fecha del `.cam` y de su archivo de caché (también la falta de
+    /// corrimiento): mirarlos es solo stat; leer y parsear el JSON (que además le cambia la fecha a la
+    /// caché) es lo que se evita, y esto se pregunta hasta por cuadro de la vista previa.
     pub fn cam_src(&self, path: &Path) -> Option<i64> {
         let cam = media::cam_path(path)?;
-        let stamp = std::fs::metadata(&cam).ok().map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+        let stamp = (|| {
+            let m = std::fs::metadata(&cam).ok()?;
+            let cache = std::fs::metadata(crate::clipcache::cache_file(&cam)).ok().map(|m| m.len());
+            Some(((m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)), cache))
+        })();
         if let Some(e) = self.info.lock().unwrap().get(&cam) {
             if e.cam_stamp == stamp {
                 return e.cam_src;

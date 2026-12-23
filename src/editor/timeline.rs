@@ -1031,22 +1031,28 @@ impl EditorApp {
         self.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Camera)
     }
 
+    /// Si hay lugar para la pista de cámara (ya está, o entra otra de video).
+    fn cam_track_room(&self) -> bool {
+        self.cam_track().is_some() || self.count(TrackKind::Video) < MAX_TRACKS
+    }
+
+    /// El aviso de que no hay lugar para la pista de la cámara.
+    fn cam_track_full_msg(&self) -> String {
+        trf!(
+            "No queda lugar para la pista de la cámara (hasta {MAX_TRACKS} de video)",
+            "There's no room for the camera track (up to {MAX_TRACKS} video tracks)",
+            "Não há espaço para a faixa da câmera (até {MAX_TRACKS} de vídeo)"
+        )
+    }
+
     /// La pista de cámara, creada si no está (encima de las de video normales; como toda pista de video,
     /// hasta MAX_TRACKS). `hidden`: cómo nace una pista nueva. None si no hay lugar (y avisa).
     fn cam_track_new(&mut self, hidden: bool) -> Option<usize> {
         if let Some(ti) = self.cam_track() {
             return Some(ti);
         }
-        if self.count(TrackKind::Video) >= MAX_TRACKS {
-            self.message = Some((
-                false,
-                trf!(
-                    "No queda lugar para la pista de la cámara (hasta {MAX_TRACKS} de video)",
-                    "There's no room for the camera track (up to {MAX_TRACKS} video tracks)",
-                    "Não há espaço para a faixa da câmera (até {MAX_TRACKS} de vídeo)"
-                ),
-                None,
-            ));
+        if !self.cam_track_room() {
+            self.message = Some((false, self.cam_track_full_msg(), None));
             return None;
         }
         let mut t = Track::new(self.new_id(), TrackKind::Video);
@@ -1200,6 +1206,12 @@ impl EditorApp {
         if cur_keys == want_keys {
             return (false, approx);
         }
+        // Si la pista tiene que crearse y no queda lugar, no se cambia nada y no se anota ningún undo:
+        // el que llama no pisa el aviso de «no queda lugar» con el de «ya está alineada».
+        if self.cam_track().is_none() && !self.cam_track_room() {
+            self.message = Some((false, self.cam_track_full_msg(), None));
+            return (false, approx);
+        }
         self.push_undo();
         // Lo que coincidía conserva todo lo que el usuario le hizo (id, fundidos, curvas, marco); cada
         // vieja se empareja una sola vez, para no repetir su id en dos piezas.
@@ -1221,8 +1233,8 @@ impl EditorApp {
             return (true, false);
         }
         // La pista, creada si no estaba (a la vista: el usuario pidió resincronizar, no la auto-detección
-        // de un clip nuevo, que es la que nace oculta).
-        let Some(ct) = self.cam_track_new(false) else { return (false, approx) };
+        // de un clip nuevo, que es la que nace oculta). El lugar ya se verificó arriba.
+        let ct = self.cam_track_new(false).expect("sin lugar para la pista de cámara");
         self.tracks[ct].clips = want;
         self.tracks[ct].sort();
         self.after_edit(pos);
@@ -1233,24 +1245,26 @@ impl EditorApp {
     /// alineación aproximada cuando falta el corrimiento anotado de alguna caché).
     pub(super) fn cam_resync_action(&mut self) {
         let (changed, approx) = self.cam_resync();
-        if !changed {
-            self.message = Some((
-                false,
-                tr!(
-                    "La cámara ya está alineada con el video principal.",
-                    "The camera is already aligned with the main video.",
-                    "A câmera já está alinhada com o vídeo principal."
-                )
-                .into(),
-                None,
-            ));
-        } else if approx {
+        if changed && approx {
             self.message = Some((
                 false,
                 tr!(
                     "La cámara quedó alineada de forma aproximada: la grabadora no anotó el corrimiento de alguna segunda pantalla.",
                     "The camera was roughly aligned: the recorder didn't note the offset of a second screen.",
                     "A câmera ficou alinhada aproximadamente: a gravadora não anotou o deslocamento de alguma segunda tela."
+                )
+                .into(),
+                None,
+            ));
+        } else if !changed && self.message.is_none() {
+            // Sin cambios y sin aviso de otro motivo (por ejemplo, «no queda lugar», que ya dejó
+            // `cam_resync`): recién ahí corresponde decir que ya estaba alineada.
+            self.message = Some((
+                false,
+                tr!(
+                    "La cámara ya está alineada con el video principal.",
+                    "The camera is already aligned with the main video.",
+                    "A câmera já está alinhada com o vídeo principal."
                 )
                 .into(),
                 None,

@@ -12,7 +12,7 @@ use super::panels::CORNER_IN;
 use crate::mf::Mf;
 use super::player::Player;
 use super::media::Curve;
-use super::timeline::{Piece, Track, TrackKind, TrackRole};
+use super::timeline::{Piece, Track, TrackKind, TrackRole, MAX_TRACKS};
 use super::{EditorApp, HelpTab};
 
 /// Pruebas sin ventana:
@@ -1012,6 +1012,22 @@ fn test_session(clip: &Path) -> i32 {
         changed && n.cam_track().is_some_and(|ti| !n.tracks[ti].hidden && !n.tracks[ti].clips.is_empty()),
     );
     drop(n);
+
+    // Sin lugar para crear la pista de cámara (ya hay el máximo de pistas de video): resincronizar no
+    // cambia nada, avisa el motivo y no anota un paso de deshacer vacío.
+    let mut q = open(None);
+    q.tracks.retain(|t| t.role != TrackRole::Camera);
+    while q.count(TrackKind::Video) < MAX_TRACKS {
+        q.add_track(TrackKind::Video);
+    }
+    q.undo.clear();
+    let (changed, _) = q.cam_resync();
+    let msg = q.message.as_ref().map(|m| m.1.clone()).unwrap_or_default();
+    check(
+        "sin lugar para la pista, resincronizar avisa y no cambia nada",
+        !changed && msg.contains("lugar") && q.undo.is_empty(),
+    );
+    drop(q);
 
     // La biblioteca mueve y renombra el par (principal + .cam) junto: la cámara toma el nombre final del
     // principal (nunca un "Y.cam (2).mp4" que la biblioteca no entendería) y sus cachés van con ellos.

@@ -109,6 +109,8 @@ struct EditorApp {
     cam_seeked: Option<(u64, i64)>,
     /// La cámara no se pudo abrir o decodificar (su archivo y el aviso), si pasó.
     cam_error: Option<(PathBuf, String)>,
+    /// Aviso mientras se ve la cámara (por ahora, la sincronización aproximada sin corrimiento anotado).
+    cam_warn: Option<String>,
     /// Último cuadro de la cámara y el gen que lo produjo.
     cam_layer: Option<(egui::TextureHandle, u64)>,
     /// Cuánto se ve la cámara en el cursor (los fundidos de su pieza).
@@ -290,6 +292,7 @@ impl EditorApp {
             cam_voice: None,
             cam_seeked: None,
             cam_error: None,
+            cam_warn: None,
             cam_layer: None,
             cam_alpha: 1.0,
             crop: None,

@@ -117,6 +117,8 @@ impl EditorApp {
             if button(ui, tr!("Mostrar la cámara", "Show camera", "Mostrar a câmera"), Kind::Secondary).clicked() {
                 self.cam_enable();
             }
+            ui.add_space(6.0);
+            self.cam_resync_button(ui);
             return;
         }
         let Some(ov) = self.cam_of().cloned() else { return };
@@ -144,9 +146,14 @@ impl EditorApp {
             }
         });
         ui.add_space(6.0);
-        // Si la cámara no se deja abrir o decodificar, avisarlo acá (el video principal sigue igual).
+        // Si la cámara no se deja abrir o decodificar, avisarlo acá (el video principal sigue igual); si
+        // anda pero quedó alineada sin el corrimiento anotado, avisar que la sincronización es aproximada.
         if let Some((_, msg)) = &self.cam_error {
             ui.label(RichText::new(msg.clone()).color(DANGER));
+            ui.add_space(6.0);
+        }
+        if let Some(msg) = &self.cam_warn {
+            ui.label(RichText::new(msg.clone()).color(MUTED));
             ui.add_space(6.0);
         }
         // Cuánto de la línea cubren las piezas de cámara.
@@ -170,6 +177,8 @@ impl EditorApp {
             self.cam_show(0, total, true);
         }
         ui.add_space(6.0);
+        self.cam_resync_button(ui);
+        ui.add_space(6.0);
         if button(ui, tr!("Ocultar la cámara", "Hide camera", "Esconder a câmera"), Kind::Ghost)
             .on_hover_text(tr!(
                 "Esconde la pista de la cámara; sus recortes quedan. Se vuelve a mostrar con su botón del ojo o con «Mostrar la cámara».",
@@ -179,6 +188,36 @@ impl EditorApp {
             .clicked()
         {
             self.clear_cam();
+        }
+        ui.add_space(6.0);
+        if button(ui, tr!("Quitar la cámara", "Remove camera", "Remover a câmera"), Kind::Ghost)
+            .on_hover_text(tr!(
+                "Saca la pista de la cámara con sus piezas y se deshace de una: para volver a mostrarla, «Mostrar la cámara» la reconstruye desde el video principal.",
+                "Removes the camera track with its pieces and undoes in one step: “Show camera” rebuilds it from the main video.",
+                "Remove a faixa da câmera com seus clipes e desfaz de uma vez: «Mostrar a câmera» a reconstrói a partir do vídeo principal."
+            ))
+            .clicked()
+        {
+            self.cam_remove();
+        }
+    }
+
+    /// El botón de «Resincronizar con el video principal»: re-alinea las piezas de cámara con los
+    /// principales que tienen su `.cam.mp4` (acción explícita; si no había nada que alinear, lo dice).
+    fn cam_resync_button(&mut self, ui: &mut egui::Ui) {
+        if button(
+            ui,
+            tr!("Resincronizar con el video principal", "Re-sync with the main video", "Ressincronizar com o vídeo principal"),
+            Kind::Ghost,
+        )
+        .on_hover_text(tr!(
+            "Vuelve a alinear las piezas de la cámara con las piezas de video que tienen su segunda pantalla: mismos tramos y el corrimiento que anotó la grabadora.",
+            "Re-aligns the camera pieces with the video pieces that have their second screen: same spans and the offset the recorder noted.",
+            "Realinha os clipes da câmera com os clipes de vídeo que têm a segunda tela: mesmos trechos e o deslocamento anotado pela gravadora."
+        ))
+        .clicked()
+        {
+            self.cam_resync_action();
         }
     }
 

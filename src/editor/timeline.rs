@@ -386,13 +386,20 @@ impl EditorApp {
         self.tracks.iter().filter(|t| t.kind == kind).count()
     }
 
-    /// "Video 2", "Audio 1": el número entre las pistas de su tipo.
+    /// "Video 2", "Audio 1": el número entre las pistas de su tipo. La pista de la cámara además dice su
+    /// rol ("Video 2 · Cámara"), para que se entienda que ahí va el PiP de la segunda pantalla.
     pub(super) fn track_name(&self, ti: usize) -> String {
-        let k = self.tracks[ti].kind;
+        let t = &self.tracks[ti];
+        let k = t.kind;
         let n = self.tracks[..=ti].iter().filter(|t| t.kind == k).count();
-        match k {
+        let name = match k {
             TrackKind::Video => trf!("Video {n}", "Video {n}", "Vídeo {n}"),
             TrackKind::Audio => trf!("Audio {n}", "Audio {n}", "Áudio {n}"),
+        };
+        if t.role == TrackRole::Camera {
+            format!("{name}{}", tr!(" · Cámara", " · Camera", " · Câmera"))
+        } else {
+            name
         }
     }
 
@@ -1124,6 +1131,117 @@ impl EditorApp {
         }
         let pos = self.pos();
         self.after_edit(pos);
+    }
+
+    /// Quita la cámara del todo: la pista (con sus piezas y sus recortes) y el estilo de su caja. Se deshace
+    /// de una; para volver a mostrarla, «Mostrar la cámara» la reconstruye desde los principales.
+    pub(super) fn cam_remove(&mut self) {
+        let Some(ct) = self.cam_track() else { return };
+        self.push_undo();
+        self.tracks.remove(ct);
+        self.cam = None;
+        let pos = self.pos();
+        self.after_edit(pos);
+    }
+
+    /// Re-alinea las piezas de cámara con las piezas de video principal que tienen su `.cam.mp4` (la acción
+    /// explícita del panel y del menú, nunca automática): cada principal vuelve a tener su pieza de cámara
+    /// en el mismo tramo (mismo inicio y largo, y el instante del archivo con el corrimiento de la
+    /// grabadora), y las piezas de cámaras cuyo principal ya no está, se van. Lo que ya coincidía queda
+    /// exactamente como estaba (mismo id, fundidos, curvas y marco). Devuelve (cambió, aproximado):
+    /// aproximado = alguna caché del `.cam` no dice el corrimiento y quedó alineada sin él.
+    pub(super) fn cam_resync(&mut self) -> (bool, bool) {
+        // Cómo quedaría: una pieza por cada principal con `.cam`, en el tramo del principal.
+        let mains: Vec<Piece> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
+            .flat_map(|t| t.clips.iter().cloned())
+            .collect();
+        let mut approx = false;
+        let mut want: Vec<Piece> = Vec::new();
+        for p in &mains {
+            let Some(cam) = media::cam_path(&p.path) else { continue };
+            let off = match self.loader.cam_src(&p.path) {
+                Some(o) => o,
+                None => {
+                    approx = true;
+                    0
+                }
+            };
+            want.push(Piece {
+                id: self.new_id(),
+                path: cam,
+                start: p.start,
+                len: p.len,
+                src_in: off + p.src_in,
+                speed: p.speed,
+                gain: 1.0,
+                muted: false,
+                link: 0,
+                fade_in: 0,
+                fade_out: 0,
+                curves: (Curve::Even, Curve::Even),
+                frame: Frame::default(),
+            });
+        }
+        let same = |a: &Piece, b: &Piece| a.path == b.path && a.start == b.start && a.len == b.len && a.src_in == b.src_in;
+        let cur: Vec<&Piece> = self.cam_track().map(|ti| self.tracks[ti].clips.iter().collect()).unwrap_or_default();
+        let changed = cur.len() != want.len() || cur.iter().zip(&want).any(|(a, b)| !same(a, b));
+        if !changed {
+            return (false, approx);
+        }
+        self.push_undo();
+        // Lo que coincidía conserva todo lo que el usuario le hizo (id, fundidos, curvas, marco).
+        let old: Vec<Piece> = self.cam_track().map(|ti| std::mem::take(&mut self.tracks[ti].clips)).unwrap_or_default();
+        for w in &mut want {
+            if let Some(p) = old.iter().find(|p| same(p, w)) {
+                w.id = p.id;
+                w.fade_in = p.fade_in;
+                w.fade_out = p.fade_out;
+                w.curves = p.curves;
+                w.frame = p.frame;
+            }
+        }
+        if want.is_empty() {
+            // Ya no hay ninguna cámara: la pista queda, vacía.
+            return (true, false);
+        }
+        let Some(ct) = self.cam_track_new(true) else { return (false, approx) };
+        self.tracks[ct].clips = want;
+        self.tracks[ct].sort();
+        let pos = self.pos();
+        self.after_edit(pos);
+        (true, approx)
+    }
+
+    /// La acción de «Resincronizar con el video principal»: la hace y avisa qué pasó (nada que alinear o
+    /// alineación aproximada cuando falta el corrimiento anotado de alguna caché).
+    pub(super) fn cam_resync_action(&mut self) {
+        let (changed, approx) = self.cam_resync();
+        if !changed {
+            self.message = Some((
+                false,
+                tr!(
+                    "La cámara ya está alineada con el video principal.",
+                    "The camera is already aligned with the main video.",
+                    "A câmera já está alinhada com o vídeo principal."
+                )
+                .into(),
+                None,
+            ));
+        } else if approx {
+            self.message = Some((
+                false,
+                tr!(
+                    "La cámara quedó alineada de forma aproximada: la grabadora no anotó el corrimiento de alguna segunda pantalla.",
+                    "The camera was roughly aligned: the recorder didn't note the offset of a second screen.",
+                    "A câmera ficou alinhada aproximadamente: a gravadora não anotou o deslocamento de alguma segunda tela."
+                )
+                .into(),
+                None,
+            ));
+        }
     }
 
     /// La cámara en el tramo [a, b] de la línea (sin undo): donde un video principal con su `.cam.mp4` se ve

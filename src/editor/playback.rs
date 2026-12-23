@@ -11,7 +11,7 @@ use eframe::egui;
 use super::media::{self, layers};
 use super::player::Player;
 use super::EditorApp;
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 
 /// Cuadro de 60 fps, para cuando no se sabe el fps del archivo.
 pub(super) const UNKNOWN_FRAME: i64 = 166_667;
@@ -217,7 +217,7 @@ impl EditorApp {
             self.shown = shown;
         }
         // La cámara de la segunda pantalla (si hay y toca): busca en su .cam.mp4 el cuadro del cursor.
-        self.cam_tick(reseek);
+        self.cam_tick(reseek, &edit);
     }
 
     pub(super) fn update_texture(&mut self) {
@@ -256,12 +256,13 @@ impl EditorApp {
     /// Abre su reproductor si hace falta (el archivo de la pieza), busca y publica su cuadro en `cam_layer`,
     /// con la opacidad de sus fundidos en `cam_alpha`. Mismo reloj que el principal, sin sonido propio. Si en
     /// este instante no se ve, suelta el cuadro anterior. Al cruzar a otra pieza reabre (o rebusca, si
-    /// comparten archivo); si nada cambió, no se toca el reproductor.
-    fn cam_tick(&mut self, reseek: bool) {
+    /// comparten archivo); si nada cambió, no se toca el reproductor. `edit` es el mismo que ya armó `sync`
+    /// (no se vuelve a construir por cada cuadro).
+    fn cam_tick(&mut self, reseek: bool, edit: &media::Edit) {
         let t = self.pos();
-        let edit = self.edit();
         self.cam_alpha = 1.0;
-        let Some((_, c, src)) = media::cam_info(&edit, t) else {
+        self.cam_warn = None;
+        let Some((_, c, src)) = media::cam_info(edit, t) else {
             self.cam_alpha = 0.0;
             if edit.cam_clips.is_empty() {
                 // Sin ninguna pieza de cámara, el reproductor no hace falta: se suelta el archivo.
@@ -281,6 +282,22 @@ impl EditorApp {
         if self.cam_voice.as_ref().is_none_or(|(p, _)| p != &cam) {
             // Ya avisó que este archivo no se deja abrir: no reintentar en cada cuadro.
             if self.cam_error.as_ref().is_some_and(|(bad, _)| bad == &cam) {
+                return;
+            }
+            if !cam.exists() {
+                // Se lo llevaron o se borró desde que se creó la pista: aviso claro, distinto del de apertura.
+                let name = cam.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                crate::log::log(&format!("cámara: no está el archivo {}", cam.display()));
+                let msg = trf!(
+                    "No se encontró el archivo de la segunda pantalla ({name}).",
+                    "Couldn't find the second screen file ({name}).",
+                    "Não foi encontrado o arquivo da segunda tela ({name})."
+                );
+                self.cam_error = Some((cam, msg));
+                if let Some((_, pr)) = self.cam_voice.as_mut() {
+                    pr.pause();
+                }
+                self.cam_layer = None;
                 return;
             }
             let Some(cpr) = self.loader.probe(&cam) else {
@@ -320,6 +337,21 @@ impl EditorApp {
             return;
         }
         self.cam_error = None;
+        // Sincronización aproximada: la caché del .cam que acompaña a la pieza principal de este instante no
+        // dice el corrimiento que anotó la grabadora (la pieza quedó alineada sin él). Se avisa mientras se ve.
+        let main = edit.video.iter().flatten().find(|m| m.covers(t) && media::cam_path(&m.path).as_deref() == Some(cam.as_path()));
+        if let Some(m) = main {
+            if self.loader.cam_src(&m.path).is_none() {
+                self.cam_warn = Some(
+                    tr!(
+                        "La segunda pantalla está sincronizada de forma aproximada: la grabadora no anotó su corrimiento.",
+                        "The second screen is only roughly in sync: the recorder didn't note its offset.",
+                        "A segunda tela está aproximadamente sincronizada: a gravadora não anotou o deslocamento."
+                    )
+                    .into(),
+                );
+            }
+        }
         let Some((_, player)) = &mut self.cam_voice else { return };
         // A la velocidad de la pieza: la cámara dura lo mismo que el principal en la línea.
         player.set_speed(c.speed);

@@ -696,6 +696,17 @@ impl EditorApp {
                 self.cam_show(0, self.total(), true);
                 ui.close_menu();
             }
+            if ui.button(tr!("Resincronizar con el video principal", "Re-sync with the main video", "Ressincronizar com o vídeo principal"))
+                .on_hover_text(tr!(
+                    "Vuelve a alinear las piezas de la cámara con las piezas de video que tienen su segunda pantalla.",
+                    "Re-aligns the camera pieces with the video pieces that have their second screen.",
+                    "Realinha os clipes da câmera com os clipes de vídeo que têm a segunda tela."
+                ))
+                .clicked()
+            {
+                self.cam_resync_action();
+                ui.close_menu();
+            }
             if ui.button(tr!("Ocultar la cámara", "Hide camera", "Esconder a câmera"))
                 .on_hover_text(tr!(
                     "Esconde la pista de la cámara; sus recortes quedan. Se vuelve a mostrar con su botón del ojo o con «Mostrar la cámara» del panel.",

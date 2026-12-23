@@ -11,7 +11,7 @@ use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
 use super::panels::CORNER_IN;
 use crate::mf::Mf;
 use super::player::Player;
-use super::timeline::{Piece, Track, TrackKind};
+use super::timeline::{Piece, Track, TrackKind, TrackRole};
 use super::{EditorApp, HelpTab};
 
 /// Pruebas sin ventana:
@@ -43,8 +43,10 @@ fn test_ratio() -> Option<media::Ratio> {
 
 /// Piezas por pista ("v1", "a1"...), ordenadas por inicio y con sus fundidos cruzados. Cada parte:
 /// `<pista>[:<inicio_s>[:<volumen 0..2>[:<aparece_s>[:<se_va_s>]]]] <archivo> <ini_s> <fin_s>`. `<pista>` es v1,
-/// v2... (imagen), a1, a2... (sonido) o c1, c2... (las dos unidas, como entra un clip: en vN y aN); sin inicio
-/// va después de la anterior de su pista. El `id` de cada pieza es el número de parte (las unidas lo comparten).
+/// v2... (imagen), a1, a2... (sonido), c1, c2... (las dos unidas, como entra un clip: en vN y aN) o k1, k2...
+/// (la pista de cámara: sus piezas van encima de todo, dentro de la caja del overlay, y el archivo es el
+/// `.cam.mp4`); sin inicio va después de la anterior de su pista. El `id` de cada pieza es el número de parte
+/// (las unidas lo comparten).
 fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
     let mut tracks: BTreeMap<String, Vec<Clip>> = BTreeMap::new();
     for (k, c) in args.chunks(4).enumerate() {
@@ -64,7 +66,7 @@ fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
             let src_in = secs(&c[2]);
             let len = if speed > 0.0 { ((secs(&c[3]) - src_in) as f64 / speed) as i64 } else { secs(&c[3]) - src_in };
             let frame = test_frame();
-            let clip = Clip { cam_src: None, id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
+            let clip = Clip { id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
             tracks.entry(n).or_default().push(clip);
         }
     }
@@ -90,13 +92,19 @@ impl EditorApp {
         // Id de cada pieza y su número de parte.
         let mut parts_of: Vec<(u64, u64)> = Vec::new();
         for (name, list) in &tracks {
-            let kind = if name.starts_with('v') { TrackKind::Video } else { TrackKind::Audio };
+            let is_cam = name.starts_with('k');
+            let kind = if name.starts_with('v') || is_cam { TrackKind::Video } else { TrackKind::Audio };
             let n: usize = name[1..].parse().unwrap_or(1);
-            while self.count(kind) < n {
+            let same = |t: &Track| t.kind == kind && (t.role == TrackRole::Camera) == is_cam;
+            while self.tracks.iter().filter(|t| same(t)).count() < n {
                 self.next_id += 1;
-                self.tracks.push(Track::new(self.next_id, kind));
+                let mut t = Track::new(self.next_id, kind);
+                if is_cam {
+                    t.role = TrackRole::Camera;
+                }
+                self.tracks.push(t);
             }
-            let ti = (0..self.tracks.len()).filter(|&i| self.tracks[i].kind == kind).nth(n - 1).unwrap();
+            let ti = (0..self.tracks.len()).filter(|&i| same(&self.tracks[i])).nth(n - 1).unwrap();
             for c in list {
                 self.next_id += 1;
                 let link = if shared(c.id) { 1000 + c.id } else { 0 };
@@ -107,8 +115,25 @@ impl EditorApp {
                 self.loader.want_strip(&c.path);
             }
         }
+        // La pista de cámara queda arriba de las de video normales; las de audio, al final.
+        self.tracks.sort_by_key(|t| match (t.kind, t.role) {
+            (TrackKind::Video, TrackRole::Normal) => 0,
+            (TrackKind::Video, TrackRole::Camera) => 1,
+            (TrackKind::Audio, _) => 2,
+        });
         if self.count(TrackKind::Video) == 0 {
             self.tracks.insert(0, Track::new(1, TrackKind::Video));
+        }
+        // Con piezas de cámara, el estilo de su caja: el de CLIPPY_TEST_CAM o el de fábrica.
+        let has_cam_pieces = self.tracks.iter().any(|t| t.role == TrackRole::Camera && !t.clips.is_empty());
+        if has_cam_pieces || std::env::var_os("CLIPPY_TEST_CAM").is_some() {
+            let mut ov = media::Overlay::new();
+            if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
+                let mut it = cam.split(',');
+                ov.corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(ov.corner);
+                ov.size = it.next().and_then(|s| s.parse().ok()).unwrap_or(ov.size);
+            }
+            self.cam = Some(ov);
         }
         // Con CLIPPY_TEST_SELECT="1,3", elegidas las piezas de esas partes; si no, la primera.
         let chosen: Vec<u64> = std::env::var("CLIPPY_TEST_SELECT").unwrap_or_default().split(',').filter_map(|k| k.trim().parse().ok()).collect();
@@ -487,7 +512,9 @@ pub fn test_cli(args: &[String]) -> i32 {
             let tracks = parts(&args[2..]);
             let mut edit = Edit { ratio: test_ratio(), ..Edit::default() };
             for (name, list) in tracks {
-                if name.starts_with('v') {
+                if name.starts_with('k') {
+                    edit.cam_clips.extend(list);
+                } else if name.starts_with('v') {
                     edit.video.push(list);
                 } else {
                     edit.audio.push(list);
@@ -503,18 +530,39 @@ pub fn test_cli(args: &[String]) -> i32 {
                     constant: p.get(3) == Some(&"c"),
                 }
             });
-            // Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento]": la cámara visible toda la línea. El
-            // `.cam.mp4` tiene que estar junto al video de cada pieza que tenga que salir; el corrimiento
-            // (opcional, 0 si falta) se le suma al arranque de cada pieza en su archivo, como en el editor.
+            // Con CLIPPY_TEST_CAM="esquina,tamaño[,corrimiento]": la cámara visible toda la línea, con una
+            // pieza por cada pieza de video (alineadas, con el corrimiento sumado al arranque del archivo,
+            // como las crea el editor). El `.cam.mp4` tiene que estar junto al video de cada pieza. Con
+            // partes "k1" (pista de cámara) no: esas ya dicen qué se ve y dónde, y esto solo da la esquina
+            // y el tamaño de su caja.
             if let Ok(cam) = std::env::var("CLIPPY_TEST_CAM") {
                 let mut it = cam.split(',');
                 let corner = it.next().and_then(|s| s.parse().ok()).unwrap_or(2);
                 let size = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.2);
                 let off = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                edit.cam = Some(media::Overlay { corner, size, visible: vec![(0, i64::MAX)] });
-                for c in edit.video.iter_mut().flatten() {
-                    c.cam_src = Some(c.src_in + off);
+                edit.cam = Some(media::Overlay { corner, size, visible: Vec::new() });
+                if edit.cam_clips.is_empty() {
+                    for c in edit.video.iter().flatten() {
+                        let Some(cp) = media::cam_path(&c.path) else { continue };
+                        edit.cam_clips.push(Clip {
+                            id: c.id,
+                            path: cp,
+                            start: c.start,
+                            len: c.len,
+                            src_in: c.src_in + off,
+                            speed: c.speed,
+                            fade: (0, 0),
+                            xfade: (0, 0),
+                            gain: 0.0,
+                            curves: Default::default(),
+                            frame: Default::default(),
+                        });
+                    }
+                    edit.cam_clips.sort_by_key(|c| c.start);
                 }
+            }
+            if !edit.cam_clips.is_empty() && edit.cam.is_none() {
+                edit.cam = Some(media::Overlay::new());
             }
             let opts = media::ExportOpts { bitrate: cfg.bitrate_mbps * 1_000_000, target };
             let t = Instant::now();
@@ -761,6 +809,99 @@ fn test_session(clip: &Path) -> i32 {
     check("sus piezas se sacan", pieces(&e).len() == n - 2 && pieces(&e).iter().all(|p| p.path != gone));
     check("y el aviso dice de qué archivo", msg.contains("borrado.mp4"));
     drop(e);
+
+    // Una sesión de la versión vieja (la cámara como overlay con tramos visibles) se migra a la pista de
+    // cámara con piezas reales, con el corrimiento de la grabadora, y no se duplica al reabrir.
+    let main = crate::log::app_dir().join("par.mp4");
+    let camf = crate::log::app_dir().join("par.cam.mp4");
+    std::fs::copy(clip, &main).unwrap();
+    std::fs::copy(clip, &camf).unwrap();
+    // La caché del .cam con el corrimiento que anota la grabadora (para el .cam de la copia y el del
+    // clip original: la sesión restaurada apunta a ese).
+    let write_cam_cache = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        let cache = serde_json::json!({
+            "v": 3,
+            "size": m.len(),
+            "modified": m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            "peak": "",
+            "rms": "",
+            "keyframes": [],
+            "cam_src": 8283333i64,
+        });
+        std::fs::write(crate::clipcache::cache_file(p), cache.to_string()).unwrap();
+    };
+    write_cam_cache(&camf);
+    if let Some(orig_cam) = media::cam_path(clip) {
+        write_cam_cache(&orig_cam);
+    }
+    let mut g = open(None);
+    let had_cam = g.cam_track().map(|ti| g.tracks[ti].clips.len()).unwrap_or(0);
+    let had_total = g.total();
+    g.add_to_timeline(&main);
+    // Agregar un clip con su .cam al lado agrega a la pista de cámara una pieza alineada (la pista ya
+    // existía de la sesión restaurada: se reutiliza, con su corrimiento).
+    let auto: Vec<&Piece> = g.cam_track().map(|ti| g.tracks[ti].clips.iter().skip(had_cam).collect()).unwrap_or_default();
+    check(
+        "agregar un clip con .cam agrega su pieza de cámara",
+        auto.len() == 1 && auto[0].start == had_total && auto[0].len > 0 && auto[0].src_in == 8283333 && g.cam_track().is_some_and(|ti| g.tracks[ti].hidden),
+    );
+    // Como lo guardaba la versión vieja: sin pista de cámara, con el overlay y sus tramos visibles. Dos
+    // tramos sobre una pieza principal reordenada/recortada: cada cruce es una pieza, con el instante
+    // de la línea corrido al archivo (como la sesión real del usuario).
+    g.tracks.retain(|t| t.role != TrackRole::Camera);
+    g.cam = Some(media::Overlay { corner: 2, size: 0.2, visible: vec![(0, secs("1")), (secs("2"), secs("5"))] });
+    g.save_session();
+    drop(g);
+    let mut h = open(None);
+    let cam_pieces: Vec<Piece> = h.tracks.iter().filter(|t| t.role == TrackRole::Camera).flat_map(|t| t.clips.clone()).collect();
+    for p in &cam_pieces {
+        println!("      cámara: {:.2}-{:.2} s, archivo desde {:.3} s", p.start as f64 / 1e7, p.end() as f64 / 1e7, p.src_in as f64 / 1e7);
+    }
+    check("la sesión vieja migra a una pieza de cámara por tramo", cam_pieces.len() == 2);
+    check(
+        "con los tramos y el corrimiento bien",
+        cam_pieces.len() == 2
+            && cam_pieces[0].start == 0
+            && cam_pieces[0].len == secs("1")
+            && cam_pieces[0].src_in == 8283333
+            && cam_pieces[1].start == secs("2")
+            && cam_pieces[1].len == secs("3")
+            && cam_pieces[1].src_in == secs("2") + 8283333,
+    );
+    check("y la pista de cámara se ve", h.cam_track().is_some_and(|ti| !h.tracks[ti].hidden));
+    h.save_session();
+    drop(h);
+    let h2 = open(None);
+    let n2 = h2.tracks.iter().filter(|t| t.role == TrackRole::Camera).flat_map(|t| t.clips.clone()).count();
+    check("al reabrir no se duplica", n2 == 2);
+    drop(h2);
+
+    // Mostrar u ocultar la cámara en un tramo (el clic derecho): mostrar agrega piezas donde falta sin
+    // tocar las que hay; ocultar las recorta; todo se deshace.
+    let spans = |a: &EditorApp| -> Vec<(i64, i64)> {
+        a.cam_track()
+            .map(|ti| a.tracks[ti].clips.iter().map(|p| (p.start, p.end())).collect())
+            .unwrap_or_default()
+    };
+    let mut k = open(None);
+    check("la sesión migrada tiene sus dos piezas", spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5"))]);
+    k.cam_show(secs("6"), secs("10"), true);
+    check(
+        "mostrarla en un tramo agrega una pieza donde falta",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
+    );
+    k.cam_show(0, secs("3"), false);
+    check(
+        "ocultarla en un tramo recorta sus piezas",
+        spans(&k) == vec![(secs("3"), secs("5")), (secs("6"), secs("10"))],
+    );
+    k.undo();
+    check(
+        "y se deshace",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
+    );
+    drop(k);
 
     // Un JSON roto: arranca vacío y lo anota en clippy.log.
     let _ = std::fs::write(&file, "{roto");

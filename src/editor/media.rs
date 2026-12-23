@@ -204,8 +204,6 @@ pub fn keyframes(path: &Path) -> Result<Vec<i64>> {
 pub struct Clip {
     /// La pieza de la línea de tiempo de la que sale (0 si no sale de una).
     pub id: u64,
-    /// Dónde empieza en el archivo la cámara de este tramo (None = este tramo no lleva cámara).
-    pub cam_src: Option<i64>,
     pub path: PathBuf,
     /// Dónde empieza en la línea de tiempo y cuánto dura ahí.
     pub start: i64,
@@ -415,10 +413,6 @@ impl Clip {
     pub fn src_at(&self, t: i64) -> i64 {
         src_at(self.start, self.src_in, self.speed, t)
     }
-    /// El instante del `.cam.mp4` que acompaña a este instante de la línea (si este tramo lleva cámara).
-    pub fn cam_src_at(&self, t: i64) -> Option<i64> {
-        Some(src_at(self.start, self.cam_src?, self.speed, t))
-    }
     pub fn src_out(&self) -> i64 {
         self.src_at(self.end())
     }
@@ -448,16 +442,20 @@ pub struct Edit {
     pub video: Vec<Vec<Clip>>,
     /// Lo que suena, por pista.
     pub audio: Vec<Vec<Clip>>,
+    /// Las piezas de la pista de cámara (la segunda pantalla), si se ve: van encima de todo, dentro de la
+    /// caja del overlay (`cam`). Sus propios `start`/`len`/`src_in`/`speed` dicen qué tramo del `.cam.mp4`
+    /// se ve en cada instante de la línea (los huecos quedan sin cámara).
+    pub cam_clips: Vec<Clip>,
     /// Proporción del lienzo; None = la del primer clip.
     pub ratio: Option<Ratio>,
-    /// La cámara de la segunda pantalla encima del video, si la hay (ver `Overlay`).
+    /// Dónde va la cámara en el lienzo (esquina y tamaño). `visible` ya no se usa: quedó para abrir sesiones
+    /// viejas, que lo migran a piezas y lo limpian.
     pub cam: Option<Overlay>,
 }
 
-/// Dónde y cuándo se ve la cámara de la segunda pantalla (`.cam.mp4`) en el lienzo. Los tiempos son de la
-/// línea de tiempo: los cuadros del archivo se buscan con `cam_src` como corrimiento (el `.cam.mp4` arranca en
-/// el fotograma clave anterior al del clip principal, así que su tiempo de archivo va atrasado respecto de la
-/// línea; `cam_src` del tramo es justo esa diferencia).
+/// Dónde se ve la cámara de la segunda pantalla (`.cam.mp4`) en el lienzo: la esquina y el tamaño de su caja.
+/// Los tiempos ya no están acá: la pista de cámara de la línea de tiempo tiene una pieza por tramo visible.
+/// `visible` solo lo leen las sesiones viejas al abrirse (se migra a piezas y se limpia).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Overlay {
     /// Esquina donde va la imagen: 0 = arriba a la izquierda, 1 = arriba a la derecha, 2 = abajo a la derecha,
@@ -465,7 +463,7 @@ pub struct Overlay {
     pub corner: u8,
     /// Lado de la cámara contra el lado corto del lienzo, de 0 a 1 (0,2 = mediana).
     pub size: f32,
-    /// Tramos donde se ve, ordenados y sin tocarse. Fuera de ellos no se dibuja nada: la cámara no tapa.
+    /// Tramos donde se ve (sesiones viejas; las nuevas lo dejan vacío).
     pub visible: Vec<(i64, i64)>,
 }
 
@@ -474,11 +472,6 @@ impl Overlay {
 
     pub fn new() -> Self {
         Overlay { corner: 2, size: 0.2, visible: Vec::new() }
-    }
-
-    /// Se ve en `t`?
-    pub fn on(&self, t: i64) -> bool {
-        self.visible.iter().any(|&(a, b)| a <= t && t <= b)
     }
 
     /// Dónde cae en un lienzo de `canvas` px: cuadrada, con un 3 % del lado corto de aire contra los bordes.
@@ -498,10 +491,11 @@ impl Overlay {
 
 impl Edit {
     pub fn len(&self) -> i64 {
-        self.video.iter().chain(&self.audio).flatten().map(Clip::end).max().unwrap_or(0)
+        self.video.iter().chain(&self.audio).flatten().chain(&self.cam_clips).map(Clip::end).max().unwrap_or(0)
     }
 
-    /// La primera pieza de video: de ella salen el tamaño y los cuadros por segundo.
+    /// La primera pieza de video (nunca una de la pista de cámara): de ella salen el tamaño y los cuadros
+    /// por segundo.
     pub fn first_video(&self) -> Option<&Clip> {
         self.video.iter().flatten().min_by_key(|c| c.start)
     }
@@ -511,6 +505,9 @@ impl Edit {
     /// después del final, esas piezas: se pueden copiar sin recodificar.
     pub fn copy_parts(&self, first: (u32, u32)) -> Option<&[Clip]> {
         if self.ratio.is_some_and(|r| !same_shape(first, r)) {
+            return None;
+        }
+        if self.cam_on() {
             return None;
         }
         let mut used = self.video.iter().filter(|t| !t.is_empty());
@@ -528,10 +525,11 @@ impl Edit {
         (self.len() <= t + 2_000).then_some(parts.as_slice())
     }
 
-    /// Si la cámara de la segunda pantalla se ve en algún tramo: con ella encima hay que componer y
-    /// recodificar, no hay copia sin recodificar (lo miran la exportación y el diálogo por igual).
+    /// Si la cámara de la segunda pantalla se ve en algún tramo (la pista de cámara, con alguna pieza):
+    /// con ella encima hay que componer y recodificar, no hay copia sin recodificar (lo miran la exportación
+    /// y el diálogo por igual).
     pub fn cam_on(&self) -> bool {
-        self.cam.as_ref().is_some_and(|ov| !ov.visible.is_empty())
+        !self.cam_clips.is_empty()
     }
 
     /// Lo que suena es justo el audio de `parts`, sin cambios: se puede copiar tal cual.
@@ -643,7 +641,7 @@ pub fn export(edit: &Edit, out: &Path, opts: &ExportOpts, prog: &Progress) -> Re
     let _ = std::fs::remove_file(&tmp);
     let r = (|| unsafe {
         let mut probes = HashMap::new();
-        for c in edit.video.iter().chain(&edit.audio).flatten() {
+        for c in edit.video.iter().chain(&edit.audio).flatten().chain(&edit.cam_clips) {
             if !probes.contains_key(&c.path) {
                 probes.insert(c.path.clone(), probe(&c.path)?);
             }
@@ -652,6 +650,7 @@ pub fn export(edit: &Edit, out: &Path, opts: &ExportOpts, prog: &Progress) -> Re
         let edit = Edit {
             video: edit.video.clone(),
             audio: edit.audio.iter().map(|t| t.iter().filter(|c| probes[&c.path].audio.is_some()).cloned().collect()).collect(),
+            cam_clips: edit.cam_clips.clone(),
             ratio: edit.ratio,
             cam: edit.cam.clone(),
         };
@@ -1030,23 +1029,6 @@ struct Frames {
 }
 
 impl Frames {
-    /// Abre un archivo cualquiera para decodificar sus cuadros (la cámara del `.cam.mp4`, por ejemplo).
-    unsafe fn open_path(path: &Path, from: i64, (tw, th): (u32, u32), gpu: Option<&IMFDXGIDeviceManager>) -> Result<Frames> {
-        let r = reader(path, true, gpu, false)?;
-        r.SetStreamSelection(ANY, false)?;
-        r.SetStreamSelection(VIDEO, true)?;
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(tw, th))?;
-        r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| anyhow!("no se pudo decodificar {}", path.display()))?;
-        let cur = r.GetCurrentMediaType(VIDEO)?;
-        let alloc_h = unpack(cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(pack(tw, th))).1.max(th);
-        let mut f = Frames { r, cur: None, next: None, eos: false, size: (tw, th), alloc_h, stride: 0, written: None };
-        f.seek_to(from.max(0), 0)?;
-        Ok(f)
-    }
-
     unsafe fn open(c: &Clip, from: i64, (tw, th): (u32, u32), gpu: Option<&IMFDXGIDeviceManager>) -> Result<Frames> {
         let r = reader(&c.path, true, gpu, false)?;
         r.SetStreamSelection(ANY, false)?;
@@ -1119,7 +1101,8 @@ const VP_BLACK: D3D11_VIDEO_COLOR = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_C
 
 /// Procesador de video de la GPU (sin shaders) para los cuadros que no salen tal cual del decodificador: ubicar
 /// uno en el lienzo (recortado, girado, espejado y escalado, con negro alrededor), fundir dos (el de arriba con
-/// transparencia) y el negro de los huecos. Recibe cuadros de un solo tamaño (`in_size`).
+/// transparencia), poner la cámara en su caja sin tocar el resto y el negro de los huecos. Cada stream recibe
+/// cuadros de su propio tamaño (`in_sizes`).
 struct Vp {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -1131,12 +1114,13 @@ struct Vp {
     black: ID3D11Texture2D,
     /// Lo que sabe hacer (`D3D11_VIDEO_PROCESSOR_FEATURE_CAPS`).
     caps: u32,
-    in_size: (u32, u32),
+    in_sizes: Vec<(u32, u32)>,
     out_size: (u32, u32),
 }
 
 impl Vp {
-    unsafe fn new(mgr: &IMFDXGIDeviceManager, in_size: (u32, u32), out_size: (u32, u32), streams: u32) -> Result<Vp> {
+    unsafe fn new(mgr: &IMFDXGIDeviceManager, in_sizes: Vec<(u32, u32)>, out_size: (u32, u32)) -> Result<Vp> {
+        let streams = in_sizes.len().max(1);
         let hd = mgr.OpenDeviceHandle()?;
         let mut dev: Option<ID3D11Device> = None;
         let got = mgr.GetVideoService(hd, &ID3D11Device::IID, &mut dev as *mut _ as *mut *mut c_void);
@@ -1150,8 +1134,8 @@ impl Vp {
         let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: in_size.0,
-            InputHeight: in_size.1,
+            InputWidth: in_sizes[0].0,
+            InputHeight: in_sizes[0].1,
             OutputFrameRate: rate,
             OutputWidth: out_size.0,
             OutputHeight: out_size.1,
@@ -1160,7 +1144,7 @@ impl Vp {
         let en = vdev.CreateVideoProcessorEnumerator(&cd)?;
         let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
         en.GetVideoProcessorCaps(&mut caps)?;
-        if streams > 1 && (caps.MaxInputStreams < streams || caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM.0 as u32 == 0) {
+        if streams > 1 && (caps.MaxInputStreams < streams as u32 || caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM.0 as u32 == 0) {
             bail!(tr!(
                 "el procesador de video de esta GPU no funde dos imágenes",
                 "this GPU's video processor can't blend two images",
@@ -1174,17 +1158,20 @@ impl Vp {
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
         };
         let mut inputs = Vec::new();
-        for i in 0..streams {
-            let t = nv12_texture(&dev, in_size.0, in_size.1, None)?;
+        for (w, h) in in_sizes.iter().copied().take(streams) {
+            let t = nv12_texture(&dev, w, h, None)?;
             let mut v = None;
             vdev.CreateVideoProcessorInputView(&t, &en, &ivd, Some(&mut v))?;
             inputs.push((t, v.ok_or_else(|| anyhow!("sin vista de entrada"))?));
+        }
+        for i in 0..streams {
+            let i = i as u32;
             vctx.VideoProcessorSetStreamFrameFormat(&vp, i, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, i, false);
         }
         // Entradas y salida en el mismo espacio de color: el procesador no convierte nada.
         if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
-            for i in 0..streams {
+            for i in 0..streams as u32 {
                 v1.VideoProcessorSetStreamColorSpace1(&vp, i, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             }
             v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
@@ -1192,7 +1179,7 @@ impl Vp {
         // Lo que no tapa ninguna imagen queda negro.
         vctx.VideoProcessorSetOutputBackgroundColor(&vp, true, &VP_BLACK);
         let black = nv12_texture(&dev, out_size.0, out_size.1, Some(&black_nv12(out_size.0, out_size.1)))?;
-        Ok(Vp { dev, ctx, vdev, vctx, en, vp, inputs, black, caps: caps.FeatureCaps, in_size, out_size })
+        Ok(Vp { dev, ctx, vdev, vctx, en, vp, inputs, black, caps: caps.FeatureCaps, in_sizes, out_size })
     }
 
     /// Copia el cuadro de `s` (una textura del decodificador o de otro procesador) a la entrada `i`.
@@ -1202,7 +1189,7 @@ impl Vp {
         b.GetResource(&ID3D11Texture2D::IID, &mut tex as *mut _ as *mut *mut c_void)?;
         let tex = tex.ok_or_else(|| anyhow!("cuadro sin textura"))?;
         // Solo el área de la imagen: el decodificador puede entregar cuadros más altos (1088).
-        let (w, h) = self.in_size;
+        let (w, h) = self.in_sizes[i];
         let area = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
         self.ctx.CopySubresourceRegion(&self.inputs[i].0, 0, 0, 0, 0, &tex, b.GetSubresourceIndex()?, Some(&area));
         Ok(())
@@ -1239,6 +1226,27 @@ impl Vp {
         self.run()
     }
 
+    /// La cámara `cam` encima de `base`, escalada al rect `dst` (px de la salida) con opacidad `alpha`: solo
+    /// dentro del rect; afuera, `base` queda como estaba (la cámara no tapa el resto del cuadro).
+    unsafe fn pip(&self, base: &IMFSample, cam: &IMFSample, dst: [f32; 4], alpha: f32) -> Result<IMFSample> {
+        let whole = |(w, h): (u32, u32)| windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        let at = |r: [f32; 4], (w, h): (u32, u32)| windows::Win32::Foundation::RECT {
+            left: (r[0] * w as f32).round() as i32,
+            top: (r[1] * h as f32).round() as i32,
+            right: (r[2] * w as f32).round() as i32,
+            bottom: (r[3] * h as f32).round() as i32,
+        };
+        self.load(0, base)?;
+        self.load(1, cam)?;
+        // La base cubre todo el cuadro; la cámara solo su caja.
+        self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&whole(self.in_sizes[0])));
+        self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&whole(self.out_size)));
+        self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 1, true, Some(&whole(self.in_sizes[1])));
+        self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 1, true, Some(&at(dst, self.out_size)));
+        self.vctx.VideoProcessorSetStreamAlpha(&self.vp, 1, alpha > 0.0, alpha);
+        self.run()
+    }
+
     /// El cuadro `s` en el lienzo como dice `p`, girado `turns` cuartos de vuelta y espejado si `flip`; negro
     /// alrededor.
     unsafe fn place(&self, s: &IMFSample, p: &Placed, f: &Frame) -> Result<IMFSample> {
@@ -1247,7 +1255,7 @@ impl Vp {
             bail!(tr!("la GPU no puede girar la imagen", "the GPU can't rotate the picture", "a GPU não consegue girar a imagem"));
         }
         self.load(0, s)?;
-        let (w, h) = (self.in_size.0 as f32, self.in_size.1 as f32);
+        let (w, h) = (self.in_sizes[0].0 as f32, self.in_sizes[0].1 as f32);
         let px = |r: [f32; 4], (w, h): (f32, f32)| windows::Win32::Foundation::RECT {
             left: (r[0] * w).round() as i32,
             top: (r[1] * h).round() as i32,
@@ -1275,12 +1283,17 @@ impl Vp {
     }
 }
 
-/// El procesador de video que recibe cuadros de `in_size` y entrega del tamaño de la salida, creado la primera vez
-/// que hace falta.
-unsafe fn vp<'a>(all: &'a mut HashMap<(u32, u32), Vp>, mgr: &IMFDXGIDeviceManager, in_size: (u32, u32), out_size: (u32, u32), streams: u32) -> Result<&'a Vp> {
-    Ok(match all.entry(in_size) {
+/// El procesador de video que recibe cuadros de esos tamaños y entrega del tamaño de la salida, creado la
+/// primera vez que hace falta. Con un solo stream, el segundo tamaño queda libre (solo completa la clave).
+type Vps = HashMap<((u32, u32), (u32, u32)), Vp>;
+
+unsafe fn vp<'a>(all: &'a mut Vps, mgr: &IMFDXGIDeviceManager, in_sizes: [(u32, u32); 2], out_size: (u32, u32)) -> Result<&'a Vp> {
+    Ok(match all.entry((in_sizes[0], in_sizes[1])) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(e) => e.insert(Vp::new(mgr, in_size, out_size, streams)?),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let sizes = if in_sizes[1] == (0, 0) { vec![in_sizes[0]] } else { in_sizes.to_vec() };
+            e.insert(Vp::new(mgr, sizes, out_size)?)
+        }
     })
 }
 
@@ -1369,6 +1382,40 @@ fn place_nv12(src: &[u8], (sw, sh): (u32, u32), p: &Placed, (tw, th): (u32, u32)
     out
 }
 
+/// La imagen NV12 compacta `src` (`sw`×`sh`) mezclada con `acc` (lienzo NV12 `tw`×`th`) solo dentro del rect
+/// `p.dst`, con opacidad `alpha`: afuera, `acc` queda como estaba (la cámara no tapa el resto del cuadro).
+/// El mismo muestreo del píxel más cercano que usa `place_nv12`.
+fn mix_placed_nv12(acc: &mut [u8], src: &[u8], (sw, sh): (u32, u32), p: &Placed, (tw, th): (u32, u32), alpha: f32) {
+    let k = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    if k == 0 {
+        return;
+    }
+    let (sw, sh, tw, th) = (sw as usize, sh as usize, tw as usize, th as usize);
+    let [l, t, r, b] = p.dst;
+    let (x0, y0, x1, y1) = (l.round() as usize, t.round() as usize, (r.round() as usize).min(tw), (b.round() as usize).min(th));
+    // El píxel del archivo que cae en el punto (x, y) del lienzo.
+    let at = |x: f32, y: f32| {
+        let [u, v] = p.uv_at((x - l) / (r - l), (y - t) / (b - t));
+        (((u * sw as f32) as usize).min(sw - 1), ((v * sh as f32) as usize).min(sh - 1))
+    };
+    let mix = |a: u8, s: u8| ((a as u32 * (256 - k) + s as u32 * k) >> 8) as u8;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (sx, sy) = at(x as f32 + 0.5, y as f32 + 0.5);
+            acc[y * tw + x] = mix(acc[y * tw + x], src[sy * sw + sx]);
+        }
+    }
+    // Color: U y V juntos, uno cada 2×2 píxeles.
+    for y in y0 / 2..y1.div_ceil(2).min(th / 2) {
+        for x in x0 / 2..x1.div_ceil(2).min(tw / 2) {
+            let (sx, sy) = at(x as f32 * 2.0 + 1.0, y as f32 * 2.0 + 1.0);
+            let (si, di) = (sw * sh + sy / 2 * sw + sx / 2 * 2, tw * th + y * tw + x * 2);
+            acc[di] = mix(acc[di], src[si]);
+            acc[di + 1] = mix(acc[di + 1], src[si + 1]);
+        }
+    }
+}
+
 /// Un cuadro que no cambió no se vuelve a escribir (un clip de 30 fps sale a 60 sin cuadros de más), salvo cada
 /// tanto: una imagen congelada también tiene que seguir teniendo cuadros.
 const REPEAT_EVERY: i64 = 5_000_000;
@@ -1387,86 +1434,68 @@ impl Fit {
     }
 }
 
-/// Qué cámara toca en `t`: el overlay (si hay), el tramo del video principal que cubre `t` y el instante del
-/// `.cam.mp4` que va con él. Nada de nada si no hay cámara, está oculta en `t` o el tramo no lleva cámara.
+/// Qué cámara toca en `t`: el overlay (si hay) y la pieza de la pista de cámara que cubre `t` (si dos se
+/// superponen, la de arriba, como en las demás pistas). Nada de nada si no hay cámara o en `t` no se ve (los
+/// huecos y recortes de sus piezas mandan). El instante del `.cam.mp4` sale del `src_in` de la pieza, con el
+/// corrimiento que anotó la grabadora ya adentro.
 pub fn cam_info(edit: &Edit, t: i64) -> Option<(&Overlay, &Clip, i64)> {
     let ov = edit.cam.as_ref()?;
-    if !ov.on(t) {
-        return None;
-    }
-    let c = edit.video.iter().flatten().find(|c| c.cam_src.is_some() && c.covers(t))?;
-    Some((ov, c, c.cam_src_at(t)?.max(0)))
+    let c = edit.cam_clips.iter().filter(|c| c.covers(t)).max_by_key(|c| c.start)?;
+    Some((ov, c, c.src_at(t).max(0)))
 }
 
-/// El decodificador del `.cam.mp4` del tramo activo: se abre la primera vez que toca y vive hasta el final
-/// de la exportación, pero se reabre cuando cambia de archivo o el instante va hacia atrás (`seek_to` solo
-/// avanza): piezas reordenadas, cortadas al medio o de otro par principal/cámara.
-struct CamRead {
-    f: Frames,
-    size: (u32, u32),
-    path: PathBuf,
-    /// Último instante que se le pidió: el próximo se compara contra acá y no contra el cuadro que quedó
-    /// decodificado, que puede estar hasta `fdur/2` más allá (a velocidad baja eso volvería a abrir el
-    /// decodificador en cada cuadro).
-    at: i64,
-}
-
-/// Qué cámara toca en `t` y con qué leerla: el overlay, el instante `src` del `.cam.mp4` y su lector,
-/// abierto (o reabierto, si cambió de pieza o de archivo) donde hace falta. Nada de nada si no hay cámara,
-/// está oculta en `t` o el tramo no lleva cámara.
-unsafe fn cam_read<'e, 'r>(
+/// El cuadro de la cámara que toca en `t`: su pieza y su decodificador (abierto la primera vez que toca;
+/// `open` va por pieza, así que reordenar o volver hacia atrás no obliga a reabrir nada).
+unsafe fn cam_frame<'e, 'o>(
     edit: &'e Edit,
     t: i64,
-    reader: &'r mut Option<CamRead>,
+    fdur: i64,
+    open: &'o mut [Option<Frames>],
+    probes: &HashMap<PathBuf, Probe>,
     gpu: Option<&IMFDXGIDeviceManager>,
-) -> Result<Option<(&'e Overlay, i64, &'r mut CamRead)>> {
+) -> Result<Option<(&'e Overlay, &'e Clip, &'o mut Frames)>> {
     let Some((ov, c, src)) = cam_info(edit, t) else { return Ok(None) };
-    // El `.cam.mp4` vive al lado del clip principal del tramo (de ahí sale su nombre).
-    let Some(cam) = cam_path(&c.path) else { return Ok(None) };
-    let back = reader.as_ref().is_some_and(|r| r.path != cam || r.at > src);
-    if back {
-        *reader = None;
-    }
-    if reader.is_none() {
-        let pr = probe(&cam)?;
+    let ci = edit.cam_clips.iter().position(|x| std::ptr::eq(x, c)).unwrap_or(usize::MAX);
+    if open.get_mut(ci).is_none_or(|f| f.is_none()) {
+        let pr = probes.get(&c.path).ok_or_else(|| anyhow!("sin información de {}", c.path.display()))?;
         let size = (pr.width.max(2) & !1, pr.height.max(2) & !1);
-        *reader = Some(CamRead { f: Frames::open_path(&cam, src, size, gpu)?, size, path: cam, at: src });
+        open[ci] = Some(Frames::open(c, src, size, gpu)?);
     }
-    let r = reader.as_mut().unwrap();
-    r.at = src;
-    Ok(Some((ov, src, r)))
+    let f = open[ci].as_mut().unwrap();
+    f.seek_to(src, fdur / 2)?;
+    if f.sample().is_none() {
+        return Ok(None);
+    }
+    Ok(Some((ov, c, f)))
 }
 
-/// El cuadro de la cámara que toca en `t`, ya en el lienzo (por GPU): se decodifica del `.cam.mp4`, se mete en
-/// la caja del overlay y vuelve como muestra NV12 del tamaño de la salida.
-unsafe fn cam_layer(
+/// La cámara de `t` encima de `base` (por GPU): su cuadro escalado a la caja del overlay, con la opacidad de
+/// su pieza. Solo dentro de la caja: el resto de `base` queda como estaba.
+#[allow(clippy::too_many_arguments)]
+unsafe fn cam_over_gpu(
     edit: &Edit,
     t: i64,
     fdur: i64,
-    reader: &mut Option<CamRead>,
-    gpu: Option<&IMFDXGIDeviceManager>,
+    open: &mut [Option<Frames>],
+    probes: &HashMap<PathBuf, Probe>,
+    base: &IMFSample,
+    gpu: &IMFDXGIDeviceManager,
     out: (u32, u32),
-    placers: &mut HashMap<(u32, u32), Vp>,
-) -> Result<Option<IMFSample>> {
-    let Some((ov, src, r)) = cam_read(edit, t, reader, gpu)? else { return Ok(None) };
-    r.f.seek_to(src, fdur / 2)?;
-    let Some(s) = r.f.sample() else { return Ok(None) };
-    // La caja del overlay en px del lienzo: el cuadro cuadrado entra entero.
-    let dst = ov.place((out.0 as f32, out.1 as f32));
-    let placed = Placed { dst, uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
-    let Some(m) = gpu else { return Ok(None) };
-    let v = vp(placers, m, r.size, out, 1)?;
-    Ok(Some(v.place(s, &placed, &Frame::default())?))
+    placers: &mut Vps,
+) -> Result<IMFSample> {
+    let Some((ov, c, f)) = cam_frame(edit, t, fdur, open, probes, Some(gpu))? else { return Ok(base.clone()) };
+    let s = f.sample().unwrap();
+    let v = vp(placers, gpu, [out, f.size], out)?;
+    v.pip(base, s, ov.place((out.0 as f32, out.1 as f32)), c.alpha(t))
 }
 
-/// La cámara de `t` pisada encima de `acc` (NV12 del lienzo) por CPU, si toca en `t` y se deja leer.
-unsafe fn mix_cam(edit: &Edit, t: i64, fdur: i64, reader: &mut Option<CamRead>, size: (u32, u32), acc: Vec<u8>) -> Result<Vec<u8>> {
-    let Some((ov, src, r)) = cam_read(edit, t, reader, None)? else { return Ok(acc) };
-    r.f.seek_to(src, fdur / 2)?;
-    let px = r.f.bytes()?;
-    let dst = ov.place((size.0 as f32, size.1 as f32));
-    let placed = Placed { dst, uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
-    Ok(mix_nv12(&acc, &place_nv12(&px, r.size, &placed, size), 1.0))
+/// La cámara de `t` encima de `acc` (NV12 del lienzo, por CPU): mezclada solo dentro de la caja del overlay,
+/// con la opacidad de su pieza. Afuera, `acc` queda como estaba.
+unsafe fn mix_cam(edit: &Edit, t: i64, fdur: i64, open: &mut [Option<Frames>], probes: &HashMap<PathBuf, Probe>, size: (u32, u32), acc: &mut [u8]) -> Result<()> {
+    let Some((ov, c, f)) = cam_frame(edit, t, fdur, open, probes, None)? else { return Ok(()) };
+    let placed = Placed { dst: ov.place((size.0 as f32, size.1 as f32)), uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] };
+    mix_placed_nv12(acc, &f.bytes()?, f.size, &placed, size, c.alpha(t));
+    Ok(())
 }
 
 /// El `.cam.mp4` que acompaña a `p`, si está al lado (o el `.cam` a secas de las versiones viejas; el
@@ -1482,10 +1511,10 @@ pub fn cam_path(p: &Path) -> Option<PathBuf> {
 }
 
 /// El cuadro actual de `f` ya en el lienzo (por GPU).
-unsafe fn canvas_sample(f: &Frames, fit: &Fit, frame: &Frame, mgr: &IMFDXGIDeviceManager, placers: &mut HashMap<(u32, u32), Vp>, size: (u32, u32)) -> Result<IMFSample> {
+unsafe fn canvas_sample(f: &Frames, fit: &Fit, frame: &Frame, mgr: &IMFDXGIDeviceManager, placers: &mut Vps, size: (u32, u32)) -> Result<IMFSample> {
     let s = f.sample().ok_or_else(|| anyhow!("sin cuadro"))?;
     match &fit.placed {
-        Some(p) if !fit.direct => vp(placers, mgr, f.size, size, 1)?.place(s, p, frame),
+        Some(p) if !fit.direct => vp(placers, mgr, [f.size, (0, 0)], size)?.place(s, p, frame),
         _ => same_image(s),
     }
 }
@@ -1567,13 +1596,12 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
                 .collect()
         })
         .collect();
-    let mut blend_gpu: HashMap<(u32, u32), Vp> = HashMap::new();
-    let mut placers: HashMap<(u32, u32), Vp> = HashMap::new();
-    // Decodificador de la cámara del .cam.mp4 (se abre la primera vez que toca; si cambia de pieza o de
-    // archivo, o el instante va hacia atrás, se reabre).
-    let mut cam_reader: Option<CamRead> = None;
-    // Lo que se está leyendo de cada pieza de video (se abre al llegar a ella y se cierra al pasarla).
+    let mut blend_gpu: Vps = HashMap::new();
+    let mut placers: Vps = HashMap::new();
+    // Lo que se está leyendo de cada pieza de video y de cada pieza de cámara (se abre al llegar a ella y se
+    // cierra al pasarla).
     let mut open: Vec<Vec<Option<Frames>>> = edit.video.iter().map(|t| t.iter().map(|_| None).collect()).collect();
+    let mut cam_open: Vec<Option<Frames>> = edit.cam_clips.iter().map(|_| None).collect();
     let mut t = 0i64;
     while t < len {
         prog.check()?;
@@ -1582,6 +1610,11 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
                 if c.end() <= t {
                     *f = None;
                 }
+            }
+        }
+        for (c, f) in edit.cam_clips.iter().zip(&mut cam_open) {
+            if c.end() <= t {
+                *f = None;
             }
         }
         // Lo que se ve en `t`, de abajo hacia arriba (con lo que todavía no tiene cuadro, afuera).
@@ -1609,20 +1642,16 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
                 } else {
                     f.written = Some((ts, t));
                     let (fit, frame) = (&fits[ti][i], &edit.video[ti][i].frame);
-                    let base = match gpu {
-                        Some(m) => canvas_sample(f, fit, frame, m, &mut placers, size)?,
+                    match gpu {
+                        // Encima de la base, la cámara de la segunda pantalla en su caja, si toca.
+                        Some(m) => Some(cam_over_gpu(edit, t, fdur, &mut cam_open, probes, &canvas_sample(f, fit, frame, m, &mut placers, size)?, m, size, &mut placers)?),
+                        // Por CPU: la base en bytes y la cámara encima antes de volver a muestra.
                         None => {
-                            // Por CPU: la base en bytes y, si toca, la cámara encima antes de volver a muestra.
-                            let acc = canvas_bytes(f, fit, size)?;
-                            let acc = mix_cam(edit, t, fdur, &mut cam_reader, size, acc)?;
-                            mem_sample(&acc)?
+                            let mut acc = canvas_bytes(f, fit, size)?;
+                            mix_cam(edit, t, fdur, &mut cam_open, probes, size, &mut acc)?;
+                            Some(mem_sample(&acc)?)
                         }
-                    };
-                    // Encima, la cámara de la segunda pantalla si toca (por CPU ya se compuso arriba).
-                    Some(match cam_layer(edit, t, fdur, &mut cam_reader, gpu, size, &mut placers)? {
-                        Some(cam) => vp(&mut blend_gpu, gpu.unwrap(), size, size, 2)?.blend(&base, &cam, 1.0)?,
-                        None => base,
-                    })
+                    }
                 }
             }
             // Cada capa encima de lo de abajo con su opacidad, empezando por negro si lo de abajo no tapa todo.
@@ -1632,31 +1661,27 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
                     for &(ti, i, a) in &ready {
                         let f = open[ti][i].as_ref().unwrap();
                         let s = canvas_sample(f, &fits[ti][i], &edit.video[ti][i].frame, m, &mut placers, size)?;
-                        let b = vp(&mut blend_gpu, m, size, size, 2)?;
+                        let b = vp(&mut blend_gpu, m, [size, size], size)?;
                         acc = Some(match acc {
                             None if a >= 1.0 => s,
                             None => b.blend(&b.black()?, &s, a)?,
                             Some(under) => b.blend(&under, &s, a)?,
                         });
                     }
-                    let mut acc = match acc {
+                    let acc = match acc {
                         Some(s) => s,
-                        None => vp(&mut blend_gpu, m, size, size, 2)?.black()?,
+                        None => vp(&mut blend_gpu, m, [size, size], size)?.black()?,
                     };
-                    // Encima de todo, la cámara de la segunda pantalla en su esquina, si toca.
-                    if let Some(cam) = cam_layer(edit, t, fdur, &mut cam_reader, gpu, size, &mut placers)? {
-                        let b = vp(&mut blend_gpu, m, size, size, 2)?;
-                        acc = b.blend(&acc, &cam, 1.0)?;
-                    }
-                    acc
+                    // Encima de todo, la cámara de la segunda pantalla en su caja, si toca.
+                    cam_over_gpu(edit, t, fdur, &mut cam_open, probes, &acc, m, size, &mut placers)?
                 }
                 None => {
                     let mut acc = black_nv12(tw, th);
                     for &(ti, i, a) in &ready {
                         acc = mix_nv12(&acc, &canvas_bytes(open[ti][i].as_ref().unwrap(), &fits[ti][i], size)?, a);
                     }
-                    // Sin GPU también se compone la cámara: se lee su cuadro por software y se pisa encima.
-                    let acc = mix_cam(edit, t, fdur, &mut cam_reader, size, acc)?;
+                    // Sin GPU también se compone la cámara: se lee su cuadro por software y se mezcla en su caja.
+                    mix_cam(edit, t, fdur, &mut cam_open, probes, size, &mut acc)?;
                     mem_sample(&acc)?
                 }
             }),

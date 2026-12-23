@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{tr, trf};
+use super::library;
 use super::media::{self, Clip, Curve, Edit, Frame, Overlay, Ratio};
 use super::EditorApp;
 
@@ -42,6 +43,15 @@ fn push_capped(stack: &mut Vec<Snapshot>, v: Snapshot) {
 pub(super) enum TrackKind {
     Video,
     Audio,
+}
+
+/// Para qué sirve una pista de video: las piezas normales, o la cámara de la segunda pantalla (que va
+/// encima de todo como imagen en caja, no como capa del lienzo). Las sesiones viejas no lo guardan.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(super) enum TrackRole {
+    #[default]
+    Normal,
+    Camera,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -112,6 +122,9 @@ impl Piece {
 pub(super) struct Track {
     pub(super) id: u64,
     pub(super) kind: TrackKind,
+    /// Las pistas de video de cámara van encima de todo (ver `TrackRole`); las viejas sesiones no lo traen.
+    #[serde(default)]
+    pub(super) role: TrackRole,
     /// Pista de video oculta: no se ve.
     pub(super) hidden: bool,
     /// Pista de audio muda: no suena.
@@ -122,7 +135,7 @@ pub(super) struct Track {
 
 impl Track {
     pub(super) fn new(id: u64, kind: TrackKind) -> Self {
-        Track { id, kind, hidden: false, muted: false, clips: Vec::new() }
+        Track { id, kind, role: TrackRole::Normal, hidden: false, muted: false, clips: Vec::new() }
     }
 
     pub(super) fn end(&self) -> i64 {
@@ -438,7 +451,6 @@ impl EditorApp {
         self.markers = s.markers;
         self.ratio = s.ratio;
         self.cam = s.cam;
-        self.cam_sync();
         now
     }
 
@@ -447,6 +459,67 @@ impl EditorApp {
         self.restore(s);
         let ids = self.tracks.iter().flat_map(|t| std::iter::once(t.id).chain(t.clips.iter().flat_map(|p| [p.id, p.link])));
         self.next_id = ids.fold(self.next_id, u64::max);
+        self.migrate_cam();
+    }
+
+    /// Pasa una sesión vieja a la pista de cámara de verdad: cada tramo visible del overlay se cruzaba con las
+    /// piezas de video que tienen su `.cam.mp4` al lado y cada cruce se vuelve una pieza de la pista Camera,
+    /// con el corrimiento anotado por la grabadora adentro de su `src_in` (si la pieza principal está
+    /// reordenada o recortada, lo mismo queda la cámara). Los tramos se limpian: una sesión migrada no vuelve
+    /// a migrar. Una sesión sin cámara no cambia nada (la pista, si algún día la hay, nace oculta).
+    fn migrate_cam(&mut self) {
+        let Some(ov) = self.cam.clone() else { return };
+        if ov.visible.is_empty() {
+            return;
+        }
+        if let Some(o) = &mut self.cam {
+            o.visible.clear();
+        }
+        // Ya hay pista de cámara: sus piezas son la verdad, no se toca nada más.
+        if self.cam_track().is_some() {
+            return;
+        }
+        let mut clips: Vec<Piece> = Vec::new();
+        // Las piezas de video normales primero (después se piden números y se mira la caché).
+        let mains: Vec<Piece> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
+            .flat_map(|t| t.clips.iter().cloned())
+            .collect();
+        for p in &mains {
+            let Some(cam) = media::cam_path(&p.path) else { continue };
+            let off = self.loader.cam_src(&p.path).unwrap_or(0);
+            for &(a, b) in &ov.visible {
+                let (i, j) = (a.max(p.start), b.min(p.end()));
+                if j - i < MIN_LEN {
+                    continue;
+                }
+                clips.push(Piece {
+                    id: self.new_id(),
+                    path: cam.clone(),
+                    start: i,
+                    len: j - i,
+                    src_in: p.src_at(i) + off,
+                    speed: p.speed,
+                    gain: 1.0,
+                    muted: false,
+                    link: 0,
+                    fade_in: 0,
+                    fade_out: 0,
+                    curves: (Curve::Even, Curve::Even),
+                    frame: Frame::default(),
+                });
+            }
+        }
+        if !clips.is_empty() {
+            let mut track = Track::new(self.new_id(), TrackKind::Video);
+            track.role = TrackRole::Camera;
+            track.clips = clips;
+            // Visible: en la sesión vieja la cámara se veía en esos tramos.
+            let at = self.tracks.iter().rposition(|t| t.kind == TrackKind::Video).map_or(0, |i| i + 1);
+            self.tracks.insert(at, track);
+        }
     }
 
     /// Empieza una edición nueva: la línea de tiempo vacía, sin marcadores y con la proporción del primer clip.
@@ -460,6 +533,7 @@ impl EditorApp {
         self.tracks = vec![Track::new(v, TrackKind::Video), Track::new(a, TrackKind::Audio)];
         self.markers.clear();
         self.ratio = None;
+        self.cam = None;
         self.selected.clear();
         self.zoom = 1.0;
         self.zoom_to = None;
@@ -491,7 +565,8 @@ impl EditorApp {
         for t in &mut self.tracks {
             for i in (0..t.clips.len()).rev() {
                 if gone.contains(&t.clips[i].path) {
-                    t.take(i, magnet);
+                    // En la pista de cámara el imán nunca corre: sus huecos son a propósito.
+                    t.take(i, magnet && t.role != TrackRole::Camera);
                 }
             }
         }
@@ -504,11 +579,22 @@ impl EditorApp {
         self.after_edit(pos);
     }
 
-    /// Un archivo cambió de lugar (`from` -> `to`): las piezas que lo usan lo siguen.
+    /// Un archivo cambió de lugar (`from` -> `to`): las piezas que lo usan lo siguen. Su cámara (el `.cam.mp4`
+    /// que lo acompaña y se movió con él) también, en las pistas y en el historial.
     pub(super) fn moved_file(&mut self, from: &Path, to: &Path) {
+        // `cam_pair` va de un principal a su .cam (al revés devolvería el principal: no es lo que se movió).
+        let (cam_from, cam_to) = if library::is_cam(from) {
+            (None, None)
+        } else {
+            (Some(library::cam_pair(from)), Some(library::cam_pair(to)))
+        };
         let fix = |t: &mut Vec<Track>| {
-            for p in t.iter_mut().flat_map(|t| t.clips.iter_mut()).filter(|p| p.path == from) {
-                p.path = to.to_path_buf();
+            for p in t.iter_mut().flat_map(|t| t.clips.iter_mut()) {
+                if p.path == from {
+                    p.path = to.to_path_buf();
+                } else if cam_from.as_ref().is_some_and(|c| p.path == *c) {
+                    p.path = cam_to.clone().unwrap_or_default();
+                }
             }
         };
         fix(&mut self.tracks);
@@ -543,6 +629,7 @@ impl EditorApp {
     }
 
     /// Agrega el clip al final de la primera pista de video, con su sonido unido en la primera de audio.
+    /// Si tiene su `.cam.mp4` al lado, su cámara entra a la pista Camera (oculta, como si no estuviera).
     pub(super) fn add_to_timeline(&mut self, path: &Path) {
         let Some((mut p, a)) = self.clip_pieces(path, 0) else { return };
         self.push_undo();
@@ -557,7 +644,8 @@ impl EditorApp {
             self.tracks[at].put(vec![a], false);
         }
         self.select_only(p.id);
-        self.tracks[vt].clips.push(p);
+        self.tracks[vt].clips.push(p.clone());
+        self.add_cam_for(&p);
         self.loader.want_strip(path);
         self.after_edit(start);
         self.message = None;
@@ -636,6 +724,14 @@ impl EditorApp {
         }
         let first = ids.first().map_or(0, |n| n.0);
         self.select_only(first);
+        // Las cámaras de los videos que tienen su `.cam.mp4`, alineadas con cada pieza nueva (ocultas).
+        for (id, _) in &ids {
+            let at = self.find(*id).filter(|(tj, _)| self.tracks[*tj].kind == TrackKind::Video && self.tracks[*tj].role == TrackRole::Normal);
+            if let Some((tj, j)) = at {
+                let p = self.tracks[tj].clips[j].clone();
+                self.add_cam_for(&p);
+            }
+        }
         let pos = self.find(first).map_or(0, |(ti, i)| self.tracks[ti].clips[i].start);
         self.after_edit(pos);
         self.message = None;
@@ -643,11 +739,15 @@ impl EditorApp {
     }
 
     /// Las piezas (una por clip, cada una con su pareja) que se editan con el cursor: las elegidas que están en el
-    /// cursor; si no hay, la de más arriba ahí. Con `video`, solo las que tienen imagen. Por id: editar una corre
+    /// cursor; si no hay, la de más arriba ahí. Con `video`, solo las que tienen imagen (las de cámara no:
+    /// congelar o tocarles la imagen no aplica al PiP). Por id: editar una corre
     /// los lugares de las otras.
     fn at_cursor(&self, video: bool) -> Vec<u64> {
         let t = self.pos();
-        let ok = |&(ti, i): &(usize, usize)| self.tracks[ti].clips[i].covers(t) && (!video || self.tracks[ti].kind == TrackKind::Video);
+        let ok = |&(ti, i): &(usize, usize)| {
+            self.tracks[ti].clips[i].covers(t)
+                && (!video || (self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Normal))
+        };
         let mut at: Vec<(usize, usize)> = self.selected_groups().into_iter().filter_map(|g| g.into_iter().find(ok)).collect();
         if at.is_empty() {
             at.extend(self.display_order().into_iter().find_map(|ti| self.tracks[ti].clips.iter().rposition(|p| p.covers(t)).map(|i| (ti, i))).filter(ok));
@@ -770,7 +870,9 @@ impl EditorApp {
         let magnet = self.prefs.magnet;
         // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
         for &(tj, j) in sel.iter().rev() {
-            self.tracks[tj].take(j, magnet);
+            // En la pista de cámara el imán nunca corre: sus huecos son a propósito.
+            let cam = self.tracks[tj].role == TrackRole::Camera;
+            self.tracks[tj].take(j, magnet && !cam);
         }
         let track = &self.tracks[ti];
         self.selected = track.clips.get(i).or(track.clips.last()).map(|p| p.id).into_iter().collect();
@@ -818,7 +920,7 @@ impl EditorApp {
         for (tj, t) in self.tracks.iter_mut().enumerate() {
             let run: Vec<Piece> = copies.iter().filter(|c| c.0 == tj).map(|c| c.1.clone()).collect();
             if !run.is_empty() {
-                t.put(run, magnet);
+                t.put(run, magnet && t.role != TrackRole::Camera);
             }
         }
         let start = self.selection().iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
@@ -831,10 +933,13 @@ impl EditorApp {
         self.group(self.tracks[ti].clips[i].id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Audio)
     }
 
-    /// La pieza de video del clip elegido (ella misma o su pareja), si hay uno solo y tiene.
+    /// La pieza de video normal del clip elegido (ella misma o su pareja), si hay uno solo y tiene: las de
+    /// cámara no (su imagen no se toca: van en su caja tal cual).
     pub(super) fn selected_video(&self) -> Option<(usize, usize)> {
         let (ti, i) = self.single()?;
-        self.group(self.tracks[ti].clips[i].id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Video)
+        self.group(self.tracks[ti].clips[i].id)
+            .into_iter()
+            .find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Normal)
     }
 
     /// Las piezas de audio de lo elegido (ellas mismas o sus parejas).
@@ -873,7 +978,7 @@ impl EditorApp {
             p.speed = speed;
             p.len = ((span / speed).round() as i64).max(MIN_LEN);
             p.fit_fades();
-            if magnet {
+            if magnet && track.role != TrackRole::Camera {
                 track.relayout(&ov);
             }
         }
@@ -900,110 +1005,222 @@ impl EditorApp {
         }
     }
 
-    /// El overlay de la cámara, si el primer clip de video tiene su `.cam.mp4` al lado.
+    /// El estilo de la cámara (esquina y tamaño de su caja), si alguna vez se encendió.
     pub(super) fn cam_of(&self) -> Option<&Overlay> {
         self.cam.as_ref()
     }
 
-    /// Si alguna pieza de video visible tiene su `.cam.mp4` al lado: de cualquiera puede salir la cámara,
+    /// Si alguna pieza de video normal tiene su `.cam.mp4` al lado: de cualquiera puede salir la cámara,
     /// no solo de la primera.
     pub(super) fn has_cam(&self) -> bool {
-        self.edit().video.iter().flatten().any(|c| media::cam_path(&c.path).is_some())
+        self.tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
+            .any(|t| t.clips.iter().any(|p| media::cam_path(&p.path).is_some()))
     }
 
-    /// Enciende la cámara (si alguna pieza de video tiene su `.cam.mp4`) y le aplica `f` (posición, tamaño).
-    pub(super) fn set_cam(&mut self, f: impl FnOnce(&mut Overlay)) {
+    /// La pista de cámara (índice), si ya está.
+    pub(super) fn cam_track(&self) -> Option<usize> {
+        self.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Camera)
+    }
+
+    /// La pista de cámara, creada si no está (encima de las de video normales; como toda pista de video,
+    /// hasta MAX_TRACKS). `hidden`: cómo nace una pista nueva. None si no hay lugar (y avisa).
+    fn cam_track_new(&mut self, hidden: bool) -> Option<usize> {
+        if let Some(ti) = self.cam_track() {
+            return Some(ti);
+        }
+        if self.count(TrackKind::Video) >= MAX_TRACKS {
+            self.message = Some((
+                false,
+                trf!(
+                    "No queda lugar para la pista de la cámara (hasta {MAX_TRACKS} de video)",
+                    "There's no room for the camera track (up to {MAX_TRACKS} video tracks)",
+                    "Não há espaço para a faixa da câmera (até {MAX_TRACKS} de vídeo)"
+                ),
+                None,
+            ));
+            return None;
+        }
+        let mut t = Track::new(self.new_id(), TrackKind::Video);
+        t.role = TrackRole::Camera;
+        t.hidden = hidden;
         if self.cam.is_none() {
-            if !self.has_cam() {
-                return;
-            }
-            self.push_undo();
-            let mut ov = Overlay::new();
-            f(&mut ov);
-            // Arranca viendo todo el clip.
-            if ov.visible.is_empty() {
-                ov.visible.push((0, self.total()));
-            }
-            self.cam = Some(ov);
-            self.cam_sync();
+            self.cam = Some(Overlay::new());
+        }
+        let at = self.tracks.iter().rposition(|t| t.kind == TrackKind::Video).map_or(0, |i| i + 1);
+        self.tracks.insert(at, t);
+        Some(at)
+    }
+
+    /// La pieza de cámara de `main` (recién llegada a la línea), en el mismo lugar y tramo del archivo, con
+    /// el corrimiento que anotó la grabadora en la caché del `.cam.mp4`. Sin audio.
+    fn cam_piece(&mut self, main: &Piece) -> Option<Piece> {
+        let cam = media::cam_path(&main.path)?;
+        self.loader.probe(&cam)?;
+        let off = self.loader.cam_src(&main.path).unwrap_or(0);
+        Some(Piece {
+            id: self.new_id(),
+            path: cam,
+            start: main.start,
+            len: main.len,
+            src_in: off + main.src_in,
+            speed: main.speed,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Even, Curve::Even),
+            frame: Frame::default(),
+        })
+    }
+
+    /// La cámara que acompaña a la pieza `main` de video (recién agregada), a la pista Camera (creada oculta
+    /// si no estaba: como hasta ahora, agregar un clip con segunda pantalla no la muestra solo).
+    fn add_cam_for(&mut self, main: &Piece) {
+        let Some(p) = self.cam_piece(main) else { return };
+        if let Some(ct) = self.cam_track_new(true) {
+            self.tracks[ct].clips.push(p);
+            self.tracks[ct].sort();
+        }
+    }
+
+    /// Enciende la cámara: la pista Camera a la vista y, si no tiene ninguna pieza, una por cada tramo de
+    /// video principal con su `.cam.mp4`. Lo que la pista ya tiene no se toca: los recortes quedan.
+    pub(super) fn cam_enable(&mut self) {
+        if !self.has_cam() {
             return;
         }
         self.push_undo();
-        if let Some(ov) = &mut self.cam {
-            f(ov);
+        let empty = self.cam_track().is_none_or(|ti| self.tracks[ti].clips.is_empty());
+        let Some(ct) = self.cam_track_new(false) else { return };
+        self.tracks[ct].hidden = false;
+        if empty {
+            self.cam_fill(0, self.total());
         }
-        self.cam_sync();
+        let pos = self.pos();
+        self.after_edit(pos);
     }
 
-    /// Apaga la cámara del todo (no queda en la edición y no se compone al exportar).
-    pub(super) fn clear_cam(&mut self) {
-        if self.cam.take().is_some() {
-            self.push_undo();
-            self.cam = None;
-        }
-    }
-
-    /// Ajusta la cámara a lo que hay en la línea: sin clips, afuera; con el `.cam.mp4` que ya no está, afuera.
-    /// Se llama después de cada cambio de pistas (deshacer, borrar, abrir sesión).
-    pub(super) fn cam_sync(&mut self) {
-        let has_video = self.tracks.iter().any(|t| t.kind == TrackKind::Video && !t.clips.is_empty());
-        let end = self.total();
-        let keep = has_video.then_some(()).is_some();
-        let Some(ov) = &mut self.cam else { return };
-        if !keep {
-            self.cam = None;
-            return;
-        }
-        for (a, b) in ov.visible.iter_mut() {
-            *a = (*a).min(end);
-            *b = (*b).min(end);
-        }
-        ov.visible.retain(|(a, b)| b > a);
-        if ov.visible.is_empty() {
-            self.cam = None;
-        }
-    }
-
-    /// Muestra u oculta la cámara en el tramo que va de `a` a `b` (los bordes caen en el cuadro más cercano).
-    /// Con `on=false` saca ese tramo de los visibles (cortando los que se pisen); con true lo agrega.
-    pub(super) fn cam_show(&mut self, a: i64, b: i64, on: bool) {
+    /// Cambia el estilo de la caja de la cámara (esquina, tamaño) cuando está encendida.
+    pub(super) fn set_cam(&mut self, f: impl FnOnce(&mut Overlay)) {
         if self.cam.is_none() {
             return;
         }
+        self.push_undo();
+        if let Some(ov) = self.cam.as_mut() {
+            f(ov);
+        }
+    }
+
+    /// Esconde la cámara: la pista queda (con sus piezas y recortes), se vuelve a ver con su botón del ojo o
+    /// con «Mostrar la cámara».
+    pub(super) fn clear_cam(&mut self) {
+        let Some(ct) = self.cam_track() else { return };
+        if !self.tracks[ct].hidden {
+            self.push_undo();
+            self.tracks[ct].hidden = true;
+        }
+        let pos = self.pos();
+        self.after_edit(pos);
+    }
+
+    /// La cámara en el tramo [a, b] de la línea (sin undo): donde un video principal con su `.cam.mp4` se ve
+    /// y la pista de cámara no tiene nada, una pieza nueva alineada con él. Lo que ya hay no se toca.
+    fn cam_fill(&mut self, a: i64, b: i64) {
+        let Some(ct) = self.cam_track_new(false) else { return };
+        self.tracks[ct].hidden = false;
+        // Los huecos de [a, b]: lo que ninguna pieza de cámara cubre.
+        let mut spans: Vec<(i64, i64)> = self.tracks[ct]
+            .clips
+            .iter()
+            .map(|p| (p.start.clamp(a, b), p.end().clamp(a, b)))
+            .filter(|&(x, y)| y > x)
+            .collect();
+        spans.sort_unstable();
+        let mut holes = Vec::new();
+        let mut cur = a;
+        for (s, e) in spans {
+            if s > cur {
+                holes.push((cur, s.min(b)));
+            }
+            cur = cur.max(e);
+        }
+        if cur < b {
+            holes.push((cur, b));
+        }
+        let mut added: Vec<Piece> = Vec::new();
+        // Las piezas de video normales primero (después se piden números y se mira la caché).
+        let mains: Vec<Piece> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
+            .flat_map(|t| t.clips.iter().cloned())
+            .collect();
+        for p in &mains {
+            let Some(base) = self.cam_piece(p) else { continue };
+            for &(x, y) in &holes {
+                let (i, j) = (x.max(p.start), y.min(p.end()));
+                if j - i < MIN_LEN {
+                    continue;
+                }
+                let mut q = base.clone();
+                q.id = self.new_id();
+                q.start = i;
+                q.len = j - i;
+                q.src_in = p.src_at(i) + (base.src_in - p.src_in);
+                added.push(q);
+            }
+        }
+        self.tracks[ct].clips.extend(added);
+        self.tracks[ct].sort();
+    }
+
+    /// Saca la cámara del tramo [a, b] de la línea (sin undo): las piezas que caen adentro se recortan o se
+    /// van; lo de antes y lo de después quedan como estaban.
+    fn cam_cut(&mut self, a: i64, b: i64) {
+        let Some(ct) = self.cam_track() else { return };
+        let mut out: Vec<Piece> = Vec::new();
+        for p in std::mem::take(&mut self.tracks[ct].clips) {
+            let (s, e) = (p.start, p.end());
+            if a - s >= MIN_LEN {
+                let mut l = p.clone();
+                l.len = a - s;
+                l.fit_fades();
+                out.push(l);
+            }
+            if e - b.max(s) >= MIN_LEN {
+                let mut r = p.clone();
+                r.id = self.new_id();
+                r.start = b.max(s);
+                r.len = e - r.start;
+                r.src_in = p.src_at(r.start);
+                r.fade_in = 0;
+                r.fit_fades();
+                out.push(r);
+            }
+        }
+        self.tracks[ct].clips = out;
+        self.tracks[ct].sort();
+    }
+
+    /// Muestra (`on`) u oculta la cámara en el tramo [a, b] de la línea: mostrar agrega piezas donde falta
+    /// (sin tocar las que ya hay); ocultar las recorta o las saca. Se deshace de una.
+    pub(super) fn cam_show(&mut self, a: i64, b: i64, on: bool) {
         let end = self.total();
         let (a, b) = (a.max(0), b.min(end));
         if b <= a {
             return;
         }
         self.push_undo();
-        let Some(ov) = &mut self.cam else { return };
         if on {
-            let mut merged = vec![(a, b)];
-            for &(x, y) in &ov.visible {
-                merged.push((x, y));
-            }
-            merged.sort();
-            let mut out: Vec<(i64, i64)> = Vec::new();
-            for (x, y) in merged {
-                match out.last_mut() {
-                    Some(last) if x <= last.1 => last.1 = last.1.max(y),
-                    _ => out.push((x, y)),
-                }
-            }
-            ov.visible = out;
+            self.cam_fill(a, b);
         } else {
-            let mut out = Vec::new();
-            for &(x, y) in &ov.visible {
-                if x < a {
-                    out.push((x, y.min(a)));
-                }
-                if y > b {
-                    out.push((x.max(b), y));
-                }
-            }
-            ov.visible = out;
+            self.cam_cut(a, b);
         }
-        self.cam_sync();
+        let pos = self.pos();
+        self.after_edit(pos);
     }
 
     /// El marcador a menos de `tol` de `t`, si hay.
@@ -1126,7 +1343,13 @@ impl EditorApp {
         }
         self.push_undo();
         let id = self.new_id();
-        self.tracks.push(Track::new(id, kind));
+        let t = Track::new(id, kind);
+        // Una pista de video nueva entra debajo de la de cámara, para que la cámara siga arriba.
+        let at = (kind == TrackKind::Video)
+            .then(|| self.cam_track())
+            .flatten()
+            .unwrap_or(self.tracks.len());
+        self.tracks.insert(at, t);
     }
 
     /// Quita la pista y lo que tiene (lo que estaba unido a eso queda suelto). Siempre queda una de video.
@@ -1158,14 +1381,16 @@ impl EditorApp {
     }
 
     /// Lo que se mueve al arrastrar la pieza `id`: todo lo elegido si ella está elegida; si no, ella con su
-    /// pareja. Cada pieza (ordenadas por pista y lugar) con la pista adonde va si la arrastrada cae en `to`: las de
-    /// su tipo se corren las mismas pistas que ella (si alguna no entra, ninguna cambia) y las otras quedan en la suya.
+    /// pareja. Cada pieza (ordenadas por pista y lugar) con la pista adonde va si la arrastrada cae en `to`: las
+    /// de su tipo se corren las mismas pistas que ella (si alguna no entra, ninguna cambia) y las otras quedan en la suya.
+    /// Las de cámara solo van a la pista de cámara, y las normales solo a las normales.
     pub(super) fn moved_with(&self, id: u64, to: usize) -> Vec<((usize, usize), usize)> {
         let Some((ti, i)) = self.find(id) else { return Vec::new() };
         let mut parts = if self.is_selected(&self.tracks[ti].clips[i]) { self.selection() } else { self.group(id) };
         parts.sort_unstable();
+        let role = self.tracks[ti].role;
         let kind = self.tracks[ti].kind;
-        let same: Vec<usize> = (0..self.tracks.len()).filter(|&k| self.tracks[k].kind == kind).collect();
+        let same: Vec<usize> = (0..self.tracks.len()).filter(|&k| self.tracks[k].kind == kind && self.tracks[k].role == role).collect();
         let rank = |t: usize| same.iter().position(|&k| k == t);
         let d = rank(to).zip(rank(ti)).map_or(0, |(a, b)| a as isize - b as isize);
         let dest = |t: usize| match rank(t) {
@@ -1191,7 +1416,8 @@ impl EditorApp {
         // no, las de la derecha se correrían a ocupar el hueco y un clip movido apenas pasaría detrás del siguiente.
         let mut slots: Vec<(usize, usize)> = Vec::new();
         for &((tj, j), dest) in &parts {
-            if magnet && !slots.iter().any(|s| s.0 == dest) {
+            // En la pista de cámara el imán no corre: sus huecos son a propósito.
+            if magnet && self.tracks[dest].role != TrackRole::Camera && !slots.iter().any(|s| s.0 == dest) {
                 let p = &self.tracks[tj].clips[j];
                 let skip = |k: usize| parts.iter().any(|&(at, _)| at == (dest, k));
                 slots.push((dest, self.tracks[dest].slot(p.start + shift + p.len / 2, skip)));
@@ -1201,7 +1427,8 @@ impl EditorApp {
         let mut moved: Vec<(usize, Piece)> = Vec::new();
         // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
         for &((tj, j), dest) in parts.iter().rev() {
-            let mut p = self.tracks[tj].take(j, magnet);
+            let cam = self.tracks[tj].role == TrackRole::Camera;
+            let mut p = self.tracks[tj].take(j, magnet && !cam);
             p.start += shift;
             moved.push((dest, p));
         }
@@ -1259,15 +1486,17 @@ impl EditorApp {
 
     /// Mueve el borde izquierdo (`left`) o derecho de las piezas que se recortan `dt` desde donde estaban,
     /// hasta donde dejen todas. Con el imán, las que siguen en cada pista se corren y cada unión queda como
-    /// antes; sin él, nada más se mueve.
+    /// antes; sin él, nada más se mueve. En la pista de cámara el imán no corre: sus huecos son a propósito
+    /// (recortar por la izquierda corre la pieza, como en cualquier pista sin imán).
     pub(super) fn trim(&mut self, parts: &[Trimmed], left: bool, dt: i64) {
         let magnet = self.prefs.magnet;
         let (mut lo, mut hi) = (i64::MIN, i64::MAX);
         for t in parts {
             let o = &t.orig;
+            let cam = self.tracks[t.at.0].role == TrackRole::Camera;
             if left {
                 // Hasta el comienzo del archivo; sin el imán, tampoco antes del inicio de la línea.
-                let room = if magnet { o.line_len(o.src_in) } else { o.line_len(o.src_in).min(o.start) };
+                let room = if magnet && !cam { o.line_len(o.src_in) } else { o.line_len(o.src_in).min(o.start) };
                 lo = lo.max(-room);
                 hi = hi.min(o.len - MIN_LEN);
             } else {
@@ -1278,19 +1507,20 @@ impl EditorApp {
         let dt = dt.clamp(lo, hi.max(lo));
         for t in parts {
             let track = &mut self.tracks[t.at.0];
+            let cam = track.role == TrackRole::Camera;
             let p = &mut track.clips[t.at.1];
             let o = &t.orig;
             if left {
                 p.src_in = o.src_at(o.start + dt);
                 p.len = o.len - dt;
-                if !magnet {
+                if !magnet || cam {
                     p.start = o.start + dt;
                 }
             } else {
                 p.len = o.len + dt;
             }
             p.fit_fades();
-            if magnet {
+            if magnet && !cam {
                 track.relayout(&t.ov);
             }
         }
@@ -1334,6 +1564,7 @@ impl EditorApp {
     /// ella). Un fundido cruzado no pasa de la mitad de la pieza más corta.
     pub(super) fn fade(&mut self, f: &Faded, out: bool, dt: i64) {
         let magnet = self.prefs.magnet;
+        let cam = self.tracks[f.at.0].role == TrackRole::Camera;
         let o = &f.orig;
         // Hacia afuera de la pieza es positivo.
         let d = if out { dt } else { -dt };
@@ -1371,11 +1602,11 @@ impl EditorApp {
         } else {
             p.src_in = o.src_at(o.start - grow);
             p.fade_in = (-s).max(0);
-            if !magnet {
+            if !magnet || cam {
                 p.start = o.start - grow - shift;
             }
         }
-        if magnet {
+        if magnet && !cam {
             let mut ov = f.ov.clone();
             if let Some(x) = ov.get_mut(k) {
                 *x = s.max(0);
@@ -1394,9 +1625,12 @@ impl EditorApp {
 
     /// Funde la pieza elegida con la siguiente de su pista (y su pareja con la pareja de esa) en un fundido
     /// cruzado de XFADE_LEN, como si se arrastrara su esquina derecha (ver `fade`). Un hueco entre las dos se
-    /// cierra corriendo la siguiente.
+    /// cierra corriendo la siguiente. En la pista de cámara no: el fundido cruzado del PiP no se ve.
     pub(super) fn crossfade_next(&mut self) {
         let Some((ti, i)) = self.single() else { return };
+        if self.tracks[ti].role == TrackRole::Camera {
+            return;
+        }
         let Some((next, link)) = self.next_of_selected().map(|n| (n.id, n.link)) else { return };
         let before = self.tracks.clone();
         for (tj, j) in self.group(self.tracks[ti].clips[i].id) {
@@ -1436,8 +1670,9 @@ impl EditorApp {
         self.after_edit(pos);
     }
 
-    /// Lo que hay que exportar: las pistas de video visibles y las de audio, con sus fundidos (y la cámara de
-    /// la segunda pantalla, si alguna pieza de video tiene su `.cam.mp4`).
+    /// Lo que hay que exportar: las pistas de video visibles y las de audio, con sus fundidos. La cámara de
+    /// la segunda pantalla va aparte (`cam_clips`): sus piezas no son capas del lienzo, se componen encima
+    /// de todo dentro de la caja del overlay.
     pub(super) fn edit(&self) -> Edit {
         let mut e = Edit { ratio: self.ratio, cam: self.cam.clone(), ..Edit::default() };
         for t in &self.tracks {
@@ -1447,19 +1682,8 @@ impl EditorApp {
                 .zip(t.overlaps())
                 .map(|(p, xfade)| {
                     let gain = if t.sounds() { p.eff_gain() } else { 0.0 };
-                    // Cuánto va atrasado el .cam.mp4 respecto de esta pieza: arranca en el fotograma clave
-                    // anterior al primer cuadro del clip principal (mismo t0 de grabación). El corrimiento
-                    // real lo anotó el grabador en la caché del .cam.mp4; si no está, 0 (una cámara que
-                    // arranca junto con la pieza, no "sin cámara"). Solo las piezas de video pueden llevar
-                    // cámara; sin su .cam.mp4 al lado tampoco. El instante de la pieza en el archivo
-                    // (src_in) corre también el de la cámara, como en el principal.
-                    let cam_src = match (&e.cam, t.kind == TrackKind::Video, media::cam_path(&p.path)) {
-                        (Some(_), true, Some(_)) => Some(self.loader.cam_src(&p.path).unwrap_or(0) + p.src_in),
-                        _ => None,
-                    };
                     Clip {
                         id: p.id,
-                        cam_src,
                         path: p.path.clone(),
                         start: p.start,
                         len: p.len,
@@ -1473,11 +1697,16 @@ impl EditorApp {
                     }
                 })
                 .collect();
-            match t.kind {
-                TrackKind::Video if !t.hidden => e.video.push(clips),
-                TrackKind::Video => {}
-                TrackKind::Audio => e.audio.push(clips),
+            match (t.kind, t.role) {
+                (TrackKind::Video, TrackRole::Normal) if !t.hidden => e.video.push(clips),
+                (TrackKind::Video, TrackRole::Camera) if !t.hidden => e.cam_clips.extend(clips),
+                (TrackKind::Video, _) => {}
+                (TrackKind::Audio, _) => e.audio.push(clips),
             }
+        }
+        // La pista de cámara sin estilo (una sesión manualmente editada, por ejemplo) igual se ve.
+        if !e.cam_clips.is_empty() && e.cam.is_none() {
+            e.cam = Some(Overlay::new());
         }
         e
     }

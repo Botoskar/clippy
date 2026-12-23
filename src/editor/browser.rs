@@ -733,16 +733,30 @@ impl EditorApp {
         busy
     }
 
+    /// `paths` y, además, las cámaras `.cam` que los acompañan: se mueven o sueltan junto con ellos (la
+    /// exportación también las lee).
+    fn with_cams(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let mut all = paths.to_vec();
+        for p in paths {
+            let cam = library::cam_pair(p);
+            if !library::is_cam(p) && cam.exists() && !all.contains(&cam) {
+                all.push(cam);
+            }
+        }
+        all
+    }
+
     /// Mueve los videos a la carpeta `dir`. Los importados se copian (en segundo plano): el original no se toca.
     fn move_assets(&mut self, paths: Vec<PathBuf>, dir: &Path) {
         let (imported, own): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| self.imported.contains(p));
-        if self.busy_with(&own) {
+        let all = self.with_cams(&own);
+        if self.busy_with(&all) {
             return;
         }
         for p in imported {
             self.copy_imported(p, dir);
         }
-        self.release_files(&own);
+        self.release_files(&all);
         let mut failed = Vec::new();
         for p in &own {
             match library::move_into(p, dir) {
@@ -896,10 +910,11 @@ impl EditorApp {
         match rename {
             Some(from) => {
                 let inside: Vec<PathBuf> = library::scan(&from, None, &[]).1.into_iter().map(|a| a.path).collect();
-                if self.busy_with(&inside) {
+                let all = self.with_cams(&inside);
+                if self.busy_with(&all) {
                     return Ok(());
                 }
-                self.release_files(&inside);
+                self.release_files(&all);
                 let moved = library::rename_folder(&from, &to).map_err(|_| {
                     tr!(
                         "No se pudo cambiar el nombre: algo de adentro está abierto en otro programa.",

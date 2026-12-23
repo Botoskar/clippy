@@ -251,16 +251,22 @@ impl EditorApp {
         }
     }
 
-    /// La cámara en el tiempo del cursor: qué tramo la lleva y en qué instante de su `.cam.mp4` sale de
-    /// `cam_info`, lo mismo que usa la exportación. Abre su reproductor si hace falta (y existe el
-    /// `.cam.mp4`), busca y publica su cuadro en `cam_layer`. Mismo reloj que el principal, sin sonido
-    /// propio. Si en este instante no se ve, suelta el cuadro anterior. Al cruzar a otra pieza reabre (o
-    /// rebusca, si comparten archivo); si nada cambió, no se toca el reproductor.
+    /// La cámara en el tiempo del cursor: qué pieza de la pista de cámara lo cubre y en qué instante de su
+    /// `.cam.mp4` sale de `cam_info`, lo mismo que usa la exportación (sus huecos y recortes mandan).
+    /// Abre su reproductor si hace falta (el archivo de la pieza), busca y publica su cuadro en `cam_layer`,
+    /// con la opacidad de sus fundidos en `cam_alpha`. Mismo reloj que el principal, sin sonido propio. Si en
+    /// este instante no se ve, suelta el cuadro anterior. Al cruzar a otra pieza reabre (o rebusca, si
+    /// comparten archivo); si nada cambió, no se toca el reproductor.
     fn cam_tick(&mut self, reseek: bool) {
         let t = self.pos();
         let edit = self.edit();
+        self.cam_alpha = 1.0;
         let Some((_, c, src)) = media::cam_info(&edit, t) else {
-            if let Some((_, pr)) = self.cam_voice.as_mut() {
+            self.cam_alpha = 0.0;
+            if edit.cam_clips.is_empty() {
+                // Sin ninguna pieza de cámara, el reproductor no hace falta: se suelta el archivo.
+                self.cam_voice = None;
+            } else if let Some((_, pr)) = self.cam_voice.as_mut() {
                 pr.pause();
             }
             self.cam_layer = None;
@@ -269,8 +275,9 @@ impl EditorApp {
             self.cam_error = None;
             return;
         };
-        // El `.cam.mp4` del tramo activo (el mismo archivo puede acompañar a varias piezas).
-        let Some(cam) = media::cam_path(&c.path) else { return };
+        self.cam_alpha = c.alpha(t);
+        // El archivo de la pieza de cámara (el mismo puede acompañar a varias piezas).
+        let cam = c.path.clone();
         if self.cam_voice.as_ref().is_none_or(|(p, _)| p != &cam) {
             // Ya avisó que este archivo no se deja abrir: no reintentar en cada cuadro.
             if self.cam_error.as_ref().is_some_and(|(bad, _)| bad == &cam) {

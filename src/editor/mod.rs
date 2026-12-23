@@ -111,6 +111,8 @@ struct EditorApp {
     cam_error: Option<(PathBuf, String)>,
     /// Último cuadro de la cámara y el gen que lo produjo.
     cam_layer: Option<(egui::TextureHandle, u64)>,
+    /// Cuánto se ve la cámara en el cursor (los fundidos de su pieza).
+    cam_alpha: f32,
     next_id: u64,
     /// Las piezas elegidas (sus parejas unidas también lo están, aunque no figuren acá).
     selected: BTreeSet<u64>,
@@ -289,6 +291,7 @@ impl EditorApp {
             cam_seeked: None,
             cam_error: None,
             cam_layer: None,
+            cam_alpha: 1.0,
             crop: None,
             fullscreen: None,
             zoom: 1.0,

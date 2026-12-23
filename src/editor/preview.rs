@@ -101,18 +101,14 @@ fn biggest(aspect: f32, size: (f32, f32)) -> [f32; 4] {
 }
 
 impl EditorApp {
-    /// La cámara de la segunda pantalla sobre el lienzo (si toca en el cursor): la caja del overlay con el
-    /// cuadro que su reproductor publicó.
+    /// La cámara de la segunda pantalla sobre el lienzo (si la pieza de cámara cubre el cursor): la caja del
+    /// overlay con el cuadro que su reproductor publicó y la opacidad de sus fundidos.
     fn cam_paint(&self, clip: &egui::Painter, canvas: Rect, scale: f32, cw: f32, ch: f32) {
         let (Some(ov), Some((tex, _))) = (self.cam_of(), self.cam_layer.as_ref()) else { return };
-        let t = self.pos();
-        if !ov.on(t) {
-            return;
-        }
         let dst_px = ov.place((cw, ch));
         let dst = Rect::from_min_max(canvas.min + Vec2::new(dst_px[0], dst_px[1]) * scale, canvas.min + Vec2::new(dst_px[2], dst_px[3]) * scale);
         let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        clip.add(image_mesh(tex.id(), dst, uv, 1.0));
+        clip.add(image_mesh(tex.id(), dst, uv, self.cam_alpha));
     }
 }
 

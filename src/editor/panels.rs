@@ -15,7 +15,7 @@ use super::shortcuts;
 use super::library;
 use super::inspector::{fmt_speed, SPEEDS};
 use super::media::Curve;
-use super::timeline::{Faded, Piece, TrackKind, Trimmed, MAX_TRACKS};
+use super::timeline::{Faded, Piece, TrackKind, TrackRole, Trimmed, MAX_TRACKS};
 use super::browser::{Dragged, Target};
 use super::{EditorApp, HelpTab};
 
@@ -100,8 +100,6 @@ pub(super) enum Menu {
     Marker(usize),
     /// La regla, en ese momento.
     Ruler(i64),
-    /// Un tramo con la cámara encendida, en ese momento de la línea.
-    Cam(i64),
 }
 
 /// Medio ancho de un marcador en la regla (también lo que se puede errar al tocarlo).
@@ -579,40 +577,26 @@ impl EditorApp {
             .collect()
     }
 
-    /// Clic derecho sobre un clip (ya elegido): lo que se le puede hacer, con sus atajos; con varios clips elegidos,
-    /// lo que vale para todos. `fades`: los fundidos que había donde se tocó.
-    /// Menú sobre un tramo con la cámara visible: ocultarla desde acá hasta el final del clip, mostrarla de
-    /// nuevo (si se había ocultado) o quitarla del todo.
-    fn cam_menu(&mut self, ui: &mut egui::Ui, t: i64) {
-        let visible_now = self.cam_of().is_some_and(|ov| ov.on(t));
-        if visible_now && ui.button(tr!("Ocultar la cámara desde acá", "Hide camera from here", "Esconder a câmera daqui")).clicked() {
-            self.cam_show(t, self.total(), false);
-            ui.close_menu();
-        }
-        if !visible_now && ui.button(tr!("Mostrar la cámara desde acá", "Show camera from here", "Mostrar a câmera daqui")).clicked() {
-            self.cam_show(t, self.total(), true);
-            ui.close_menu();
-        }
-        if visible_now && ui.button(tr!("Mostrar la cámara todo el tiempo", "Show camera all the time", "Mostrar a câmera o tempo todo")).clicked() {
-            // De punta a punta, también los tramos que quedaron ocultos en el medio.
-            self.cam_show(0, self.total(), true);
-            ui.close_menu();
-        }
-        if ui.button(tr!("Quitar la cámara del clip", "Remove camera from clip", "Remover a câmera do clipe")).clicked() {
-            self.clear_cam();
-            ui.close_menu();
-        }
-    }
-
+    /// Clic derecho sobre un clip (ya elegido): lo que se le puede hacer, con sus atajos; con varios clips
+    /// elegidos, lo que vale para todos. `fades`: los fundidos que había donde se tocó. Las piezas de la
+    /// pista de cámara (el PiP) no ofrecen lo que no aplica a una imagen en caja: congelar, fundir con la
+    /// siguiente o tocar su imagen; en cambio sí pueden mostrarse u ocultarse desde donde se tocó.
     fn clip_menu(&mut self, ui: &mut egui::Ui, fades: &[(u64, bool)]) {
         let sel = self.selection();
         if sel.is_empty() {
             return;
         }
+        // Todo lo elegido son piezas de la pista de cámara (el PiP): el menú se arma distinto.
+        let pip = sel.iter().all(|&(tj, _)| self.tracks[tj].role == TrackRole::Camera);
         let single = self.single().map(|(ti, i)| self.tracks[ti].clips[i].clone());
         let t = self.pos();
         let at_cursor = sel.iter().any(|&(tj, j)| self.tracks[tj].clips[j].covers(t));
-        let videos: Vec<&Piece> = sel.iter().filter(|&&(tj, _)| self.tracks[tj].kind == TrackKind::Video).map(|&(tj, j)| &self.tracks[tj].clips[j]).filter(|p| !p.still()).collect();
+        let videos: Vec<&Piece> = sel
+            .iter()
+            .filter(|&&(tj, _)| self.tracks[tj].kind == TrackKind::Video && self.tracks[tj].role == TrackRole::Normal)
+            .map(|&(tj, j)| &self.tracks[tj].clips[j])
+            .filter(|p| !p.still())
+            .collect();
         let (freezable, freeze_here) = (!videos.is_empty(), videos.iter().any(|p| p.covers(t)));
         let audio: Vec<bool> = self.selected_audios().into_iter().map(|(ta, ia)| &self.tracks[ta].clips[ia]).filter(|p| !p.still()).map(|p| p.muted).collect();
         let keys = self.prefs.keys.clone();
@@ -650,7 +634,8 @@ impl EditorApp {
         let away = tr!("Llevá el cursor sobre el clip", "Move the playhead over the clip", "Leve o cursor até o clipe");
         item(ui, Act::Split, tr!("Dividir", "Split", "Dividir"), at_cursor, away);
         item(ui, Act::Duplicate, tr!("Duplicar", "Duplicate", "Duplicar"), true, "");
-        if self.next_of_selected().is_some() {
+        // El PiP no se funde con el siguiente: la caja no cambia de contenido a la mitad.
+        if !pip && self.next_of_selected().is_some() {
             item(ui, Act::CrossfadeNext, tr!("Fundir con el siguiente", "Crossfade into next", "Fundir com o próximo"), true, "");
         }
         if freezable {
@@ -694,6 +679,35 @@ impl EditorApp {
         }
         ui.separator();
         item(ui, Act::Delete, tr!("Eliminar", "Delete", "Excluir"), true, "");
+        // La cámara: mostrar u ocultar desde donde se tocó (sus piezas se recortan o se agregan, como
+        // cualquier clip, y todo se deshace junto).
+        if pip {
+            ui.separator();
+            let cover = sel.iter().any(|&(tj, j)| self.tracks[tj].clips[j].covers(t));
+            if cover && ui.button(tr!("Ocultar la cámara desde acá", "Hide camera from here", "Esconder a câmera daqui")).clicked() {
+                self.cam_show(t, self.total(), false);
+                ui.close_menu();
+            }
+            if !cover && ui.button(tr!("Mostrar la cámara desde acá", "Show camera from here", "Mostrar a câmera daqui")).clicked() {
+                self.cam_show(t, self.total(), true);
+                ui.close_menu();
+            }
+            if ui.button(tr!("Mostrarla en todo el video", "Show it for the whole video", "Mostrá-la em todo o vídeo")).clicked() {
+                self.cam_show(0, self.total(), true);
+                ui.close_menu();
+            }
+            if ui.button(tr!("Ocultar la cámara", "Hide camera", "Esconder a câmera"))
+                .on_hover_text(tr!(
+                    "Esconde la pista de la cámara; sus recortes quedan. Se vuelve a mostrar con su botón del ojo o con «Mostrar la cámara» del panel.",
+                    "Hides the camera track; its trims stay. Show it again with its eye button or the panel's “Show camera”.",
+                    "Esconde a faixa da câmera; seus cortes ficam. Mostre de novo com o botão do olho ou com «Mostrar a câmera» do painel."
+                ))
+                .clicked()
+            {
+                self.clear_cam();
+                ui.close_menu();
+            }
+        }
         if let Some(act) = run {
             self.run_action(act);
         }
@@ -962,14 +976,15 @@ impl EditorApp {
 
     /// Adónde va cada parte de un video de la biblioteca soltado a la altura `y`: la de su tipo, a la pista bajo el
     /// mouse, y la otra a la primera de su tipo (como con «+»); fuera de las pistas, cada una a la más cercana de su
-    /// tipo. Devuelve la pista de la imagen y la del sonido (None: no hay pistas de audio).
+    /// tipo. La pista de cámara no recibe videos de la biblioteca: sus piezas se crean solas, junto con las
+    /// principales. Devuelve la pista de la imagen y la del sonido (None: no hay pistas de audio).
     fn drop_tracks(&self, rows: &[(usize, Rangef)], y: f32) -> (usize, Option<usize>) {
         let over = rows.iter().find(|r| r.1.contains(y)).map(|r| r.0);
         let away = |r: &Rangef| (r.min - y).max(y - r.max).max(0.0);
         let pick = |kind: TrackKind| match over {
-            Some(ti) if self.tracks[ti].kind == kind => Some(ti),
-            Some(_) => self.tracks.iter().position(|t| t.kind == kind),
-            None => rows.iter().filter(|r| self.tracks[r.0].kind == kind).min_by(|a, b| away(&a.1).total_cmp(&away(&b.1))).map(|r| r.0),
+            Some(ti) if self.tracks[ti].kind == kind && self.tracks[ti].role == TrackRole::Normal => Some(ti),
+            Some(_) => self.tracks.iter().position(|t| t.kind == kind && t.role == TrackRole::Normal),
+            None => rows.iter().filter(|r| self.tracks[r.0].kind == kind && self.tracks[r.0].role == TrackRole::Normal).min_by(|a, b| away(&a.1).total_cmp(&away(&b.1))).map(|r| r.0),
         };
         (pick(TrackKind::Video).unwrap_or(0), pick(TrackKind::Audio))
     }
@@ -1230,9 +1245,9 @@ impl EditorApp {
                 Drag::Move { id, grab_dx } => {
                     if let (Some(h), Some((ti, i))) = (pointer, self.find(id)) {
                         let a = h.x - grab_dx;
-                        // Va a la pista del mismo tipo que esté bajo el mouse (si no, se queda en la suya).
-                        let kind = self.tracks[ti].kind;
-                        let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind).map_or(ti, |r| r.0);
+                        // Va a la pista del mismo tipo y rol que esté bajo el mouse (si no, se queda en la suya).
+                        let (kind, role) = (self.tracks[ti].kind, self.tracks[ti].role);
+                        let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind && self.tracks[*k].role == role).map_or(ti, |r| r.0);
                         // Dónde se ve cada pieza al soltar (lo que se movía, corrido como la arrastrada bajo el mouse).
                         let dx = a - xs[ti][i].0;
                         let moving: Vec<(usize, usize)> = self.moved_with(id, to).into_iter().map(|p| p.0).collect();
@@ -1290,12 +1305,7 @@ impl EditorApp {
                         if !self.is_selected(p) {
                             self.select_only(p.id);
                         }
-                        // Con cámara en el clip, el menú suma mostrar/ocultar desde el punto tocado.
-                        if self.cam_of().is_some() {
-                            Menu::Cam(xt(h.x).clamp(0, self.total()))
-                        } else {
-                            Menu::Clip { fades: self.fade_at(&rows, &xs, h.x, h.y, xt(h.x)) }
-                        }
+                        Menu::Clip { fades: self.fade_at(&rows, &xs, h.x, h.y, xt(h.x)) }
                     }
                     None => Menu::None,
                 },
@@ -1305,7 +1315,6 @@ impl EditorApp {
         if !matches!(self.menu, Menu::None) {
             resp.context_menu(|ui| match self.menu.clone() {
                 Menu::Clip { fades } => self.clip_menu(ui, &fades),
-                Menu::Cam(t) => self.cam_menu(ui, t),
                 Menu::Marker(k) => {
                     if ui.button(tr!("Ir al marcador", "Go to marker", "Ir para o marcador")).clicked() {
                         if let Some(&m) = self.markers.get(k) {
@@ -1393,8 +1402,8 @@ impl EditorApp {
         // Lo que se está moviendo, cada pieza con la pista donde caería: se dibuja aparte, siguiendo al mouse.
         let moved = match (&self.drag, pointer) {
             (&Drag::Move { id, grab_dx }, Some(h)) => self.find(id).map(|(ti, i)| {
-                let kind = self.tracks[ti].kind;
-                let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind).map_or(ti, |r| r.0);
+                let (kind, role) = (self.tracks[ti].kind, self.tracks[ti].role);
+                let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind && self.tracks[*k].role == role).map_or(ti, |r| r.0);
                 (self.moved_with(id, to), h.x - grab_dx - xs[ti][i].0)
             }),
             _ => None,
@@ -1454,9 +1463,9 @@ impl EditorApp {
             }
         }
         // Con el imán, una barra marca dónde queda una pieza cuyo centro cae en `center` de la pista `dest` (sin contar las
-        // piezas `skip`, que se están moviendo).
+        // piezas `skip`, que se están moviendo). En la pista de cámara no: ahí los huecos son a propósito.
         let magnet_bar = |dest: usize, center: i64, skip: &[(usize, usize)], row: Rect| {
-            if !self.prefs.magnet {
+            if !self.prefs.magnet || self.tracks[dest].role == TrackRole::Camera {
                 return;
             }
             let others: Vec<usize> = (0..self.tracks[dest].clips.len()).filter(|&k| !skip.contains(&(dest, k))).collect();

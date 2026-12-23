@@ -901,6 +901,38 @@ fn test_session(clip: &Path) -> i32 {
         "y se deshace",
         spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
     );
+    // Ocultar un tramo no toca lo que está antes o después: la pieza de antes no se estira hasta el
+    // tramo (el hueco queda), la de después conserva su id y su fundido de entrada, y la que pisa el
+    // tramo se parte como al dividir.
+    let ct = k.cam_track().unwrap();
+    let at = k.tracks[ct].clips.iter().position(|p| p.start == secs("6")).unwrap();
+    k.tracks[ct].clips[at].fade_in = secs("1");
+    let (id_after, id_mid) = (k.tracks[ct].clips[at].id, k.tracks[ct].clips.iter().find(|p| p.start == secs("2")).unwrap().id);
+    k.cam_show(secs("7"), secs("10"), false);
+    check(
+        "ocultar un tramo no estira la pieza de antes ni borra el hueco",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("7"))],
+    );
+    k.undo();
+    k.cam_show(secs("3"), secs("4"), false);
+    let after: Vec<(u64, i64)> = k.tracks[k.cam_track().unwrap()]
+        .clips
+        .iter()
+        .filter(|p| p.start == secs("6"))
+        .map(|p| (p.id, p.fade_in))
+        .collect();
+    let left: Vec<u64> = k.tracks[k.cam_track().unwrap()].clips.iter().filter(|p| p.start == secs("2")).map(|p| p.id).collect();
+    check(
+        "solo la pieza que pisa el tramo se parte; la de después conserva id y fundido",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("3")), (secs("4"), secs("5")), (secs("6"), secs("10"))]
+            && after == vec![(id_after, secs("1"))]
+            && left == vec![id_mid],
+    );
+    k.undo();
+    check(
+        "y también se deshace",
+        spans(&k) == vec![(0, secs("1")), (secs("2"), secs("5")), (secs("6"), secs("10"))],
+    );
     drop(k);
 
     // Un JSON roto: arranca vacío y lo anota en clippy.log.

@@ -1177,25 +1177,33 @@ impl EditorApp {
         self.tracks[ct].sort();
     }
 
-    /// Saca la cámara del tramo [a, b] de la línea (sin undo): las piezas que caen adentro se recortan o se
-    /// van; lo de antes y lo de después quedan como estaban.
+    /// Saca la cámara del tramo [a, b] de la línea (sin undo): solo se recorta la pieza que pisa el tramo
+    /// (lo de cada lado, si alcanza a ser pieza, como al dividir); las de antes y de después del tramo quedan
+    /// exactamente como estaban (mismo id y fundidos) y los huecos no se rellenan.
     fn cam_cut(&mut self, a: i64, b: i64) {
         let Some(ct) = self.cam_track() else { return };
         let mut out: Vec<Piece> = Vec::new();
         for p in std::mem::take(&mut self.tracks[ct].clips) {
             let (s, e) = (p.start, p.end());
+            // Fuera del tramo: sin tocar.
+            if e <= a || s >= b {
+                out.push(p);
+                continue;
+            }
+            // Pisa el tramo: la mitad izquierda sigue siendo la misma pieza; la de después, nueva como al
+            // dividir; lo de adentro, afuera.
             if a - s >= MIN_LEN {
                 let mut l = p.clone();
                 l.len = a - s;
                 l.fit_fades();
                 out.push(l);
             }
-            if e - b.max(s) >= MIN_LEN {
+            if e - b >= MIN_LEN {
                 let mut r = p.clone();
                 r.id = self.new_id();
-                r.start = b.max(s);
-                r.len = e - r.start;
-                r.src_in = p.src_at(r.start);
+                r.start = b;
+                r.len = e - b;
+                r.src_in = p.src_at(b);
                 r.fade_in = 0;
                 r.fit_fades();
                 out.push(r);

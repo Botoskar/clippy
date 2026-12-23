@@ -274,6 +274,8 @@ impl EditorApp {
             self.cam_seeked = None;
             // Sin cámara en este instante no hay error vigente: si vuelve a verse, se reintenta.
             self.cam_error = None;
+            self.cam_warn = None;
+            self.cam_warn_of = None;
             return;
         };
         self.cam_alpha = c.alpha(t);
@@ -338,18 +340,23 @@ impl EditorApp {
         }
         self.cam_error = None;
         // Sincronización aproximada: la caché del .cam que acompaña a la pieza principal de este instante no
-        // dice el corrimiento que anotó la grabadora (la pieza quedó alineada sin él). Se avisa mientras se ve.
-        let main = edit.video.iter().flatten().find(|m| m.covers(t) && media::cam_path(&m.path).as_deref() == Some(cam.as_path()));
-        if let Some(m) = main {
-            if self.loader.cam_src(&m.path).is_none() {
-                self.cam_warn = Some(
-                    tr!(
-                        "La segunda pantalla está sincronizada de forma aproximada: la grabadora no anotó su corrimiento.",
-                        "The second screen is only roughly in sync: the recorder didn't note its offset.",
-                        "A segunda tela está aproximadamente sincronizada: a gravadora não anotou o deslocamento."
-                    )
-                    .into(),
-                );
+        // dice el corrimiento que anotó la grabadora (la pieza quedó alineada sin él). Se avisa mientras se
+        // ve esa pieza: se mira una sola vez por pieza, no en cada cuadro (cam_path y cam_src leen archivos).
+        if self.cam_warn_of != Some(c.id) {
+            self.cam_warn_of = Some(c.id);
+            self.cam_warn = None;
+            let main = edit.video.iter().flatten().find(|m| m.covers(t) && media::cam_path(&m.path).as_deref() == Some(cam.as_path()));
+            if let Some(m) = main {
+                if self.loader.cam_src(&m.path).is_none() {
+                    self.cam_warn = Some(
+                        tr!(
+                            "La segunda pantalla está sincronizada de forma aproximada: la grabadora no anotó su corrimiento.",
+                            "The second screen is only roughly in sync: the recorder didn't note its offset.",
+                            "A segunda tela está aproximadamente sincronizada: a gravadora não anotou o deslocamento."
+                        )
+                        .into(),
+                    );
+                }
             }
         }
         let Some((_, player)) = &mut self.cam_voice else { return };

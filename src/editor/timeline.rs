@@ -1151,7 +1151,8 @@ impl EditorApp {
     /// exactamente como estaba (mismo id, fundidos, curvas y marco). Devuelve (cambió, aproximado):
     /// aproximado = alguna caché del `.cam` no dice el corrimiento y quedó alineada sin él.
     pub(super) fn cam_resync(&mut self) -> (bool, bool) {
-        // Cómo quedaría: una pieza por cada principal con `.cam`, en el tramo del principal.
+        // Cómo quedaría: una pieza por cada principal con `.cam`, en el tramo del principal, ordenadas por
+        // el inicio (la comparación con lo que hay no depende de en qué pista quedó cada principal).
         let mains: Vec<Piece> = self
             .tracks
             .iter()
@@ -1185,17 +1186,27 @@ impl EditorApp {
                 frame: Frame::default(),
             });
         }
-        let same = |a: &Piece, b: &Piece| a.path == b.path && a.start == b.start && a.len == b.len && a.src_in == b.src_in;
-        let cur: Vec<&Piece> = self.cam_track().map(|ti| self.tracks[ti].clips.iter().collect()).unwrap_or_default();
-        let changed = cur.len() != want.len() || cur.iter().zip(&want).any(|(a, b)| !same(a, b));
-        if !changed {
+        want.sort_by_key(|p| (p.start, p.end(), p.src_in));
+        // Lo que hay ahora, como multiconjunto de (archivo, tramo, instante): da lo mismo el orden y las
+        // repeticiones, así que dos principales que pisan el mismo tramo no hacen creer que cambió algo.
+        let key = |p: &Piece| (p.path.clone(), p.start, p.len, p.src_in);
+        let mut cur_keys: Vec<(PathBuf, i64, i64, i64)> = self
+            .cam_track()
+            .map(|ti| self.tracks[ti].clips.iter().map(key).collect())
+            .unwrap_or_default();
+        let mut want_keys: Vec<(PathBuf, i64, i64, i64)> = want.iter().map(key).collect();
+        cur_keys.sort();
+        want_keys.sort();
+        if cur_keys == want_keys {
             return (false, approx);
         }
         self.push_undo();
-        // Lo que coincidía conserva todo lo que el usuario le hizo (id, fundidos, curvas, marco).
-        let old: Vec<Piece> = self.cam_track().map(|ti| std::mem::take(&mut self.tracks[ti].clips)).unwrap_or_default();
+        // Lo que coincidía conserva todo lo que el usuario le hizo (id, fundidos, curvas, marco); cada
+        // vieja se empareja una sola vez, para no repetir su id en dos piezas.
+        let mut old: Vec<Piece> = self.cam_track().map(|ti| std::mem::take(&mut self.tracks[ti].clips)).unwrap_or_default();
         for w in &mut want {
-            if let Some(p) = old.iter().find(|p| same(p, w)) {
+            if let Some(i) = old.iter().position(|p| key(p) == key(w)) {
+                let p = old.remove(i);
                 w.id = p.id;
                 w.fade_in = p.fade_in;
                 w.fade_out = p.fade_out;
@@ -1203,14 +1214,17 @@ impl EditorApp {
                 w.frame = p.frame;
             }
         }
+        let pos = self.pos();
         if want.is_empty() {
-            // Ya no hay ninguna cámara: la pista queda, vacía.
+            // Ya no hay ninguna cámara: la pista queda, vacía (y el cambio se guarda como cualquier otro).
+            self.after_edit(pos);
             return (true, false);
         }
-        let Some(ct) = self.cam_track_new(true) else { return (false, approx) };
+        // La pista, creada si no estaba (a la vista: el usuario pidió resincronizar, no la auto-detección
+        // de un clip nuevo, que es la que nace oculta).
+        let Some(ct) = self.cam_track_new(false) else { return (false, approx) };
         self.tracks[ct].clips = want;
         self.tracks[ct].sort();
-        let pos = self.pos();
         self.after_edit(pos);
         (true, approx)
     }

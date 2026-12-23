@@ -50,6 +50,9 @@ pub struct Info {
     pub keyframes: Option<Vec<i64>>,
     /// Corrimiento del `.cam.mp4` que acompaña (lo sabe el que grabó), si hay y está en la caché.
     pub cam_src: Option<i64>,
+    /// Tamaño y fecha del `.cam.mp4` cuando se leyó su corrimiento: si cambian (o no se leyó nunca), se
+    /// vuelve a leer. También recuerda la falta: sin corrimiento no se reabre la caché por cada consulta.
+    cam_stamp: Option<(u64, SystemTime)>,
     /// Tamaño y fecha del archivo cuando se leyó: si cambian, se vuelve a leer.
     stamp: Option<(u64, SystemTime)>,
     cover_requested: bool,
@@ -140,13 +143,21 @@ impl Loader {
     }
 
     /// El corrimiento anotado para la cámara de `path` (lo grabó la grabadora en la caché del `.cam.mp4`).
+    /// Se recuerda por tamaño y fecha del `.cam` (también la falta de corrimiento): mirar la caché en cada
+    /// consulta la lee y le cambia la fecha, y esto se pregunta hasta por cuadro de la vista previa.
     pub fn cam_src(&self, path: &Path) -> Option<i64> {
         let cam = media::cam_path(path)?;
-        if let Some(c) = self.info.lock().unwrap().get(&cam).and_then(|i| i.cam_src) {
-            return Some(c);
+        let stamp = std::fs::metadata(&cam).ok().map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+        if let Some(e) = self.info.lock().unwrap().get(&cam) {
+            if e.cam_stamp == stamp {
+                return e.cam_src;
+            }
         }
-        let (_, _, c) = crate::clipcache::load(&cam)?;
-        self.info.lock().unwrap().entry(cam).or_default().cam_src = c;
+        let c = crate::clipcache::load(&cam).and_then(|(_, _, c)| c);
+        let mut info = self.info.lock().unwrap();
+        let e = info.entry(cam).or_default();
+        e.cam_src = c;
+        e.cam_stamp = stamp;
         c
     }
 
@@ -543,15 +554,23 @@ pub fn rename_cam_pair(from: &Path, to: &Path) -> Option<PathBuf> {
         to.to_path_buf()
     };
     let cache = crate::clipcache::cache_file(from);
-    retry(|| std::fs::rename(from, &main_to)).ok()?;
-    let _ = std::fs::rename(cache, crate::clipcache::cache_file(&main_to));
+    if retry(|| std::fs::rename(from, &main_to)).is_err() {
+        return None;
+    }
+    let _ = std::fs::rename(&cache, crate::clipcache::cache_file(&main_to));
     if cam.exists() {
         let cam_to = cam_pair(&main_to);
         // Clave de la caché antes del rename: después, la ruta canónica ya no es la misma.
         let cam_cache = crate::clipcache::cache_file(&cam);
-        if std::fs::rename(&cam, &cam_to).is_ok() {
-            let _ = std::fs::rename(cam_cache, crate::clipcache::cache_file(&cam_to));
+        if std::fs::rename(&cam, &cam_to).is_err() {
+            // Sin la cámara junto al nuevo nombre el par queda roto: el principal vuelve a su lugar (con su
+            // caché) y no se cambia nada.
+            let _ = std::fs::rename(&main_to, from);
+            let _ = std::fs::rename(crate::clipcache::cache_file(&main_to), &cache);
+            crate::log::log(&format!("biblioteca: no se pudo mover la cámara de {} junto a su nuevo nombre", from.display()));
+            return None;
         }
+        let _ = std::fs::rename(cam_cache, crate::clipcache::cache_file(&cam_to));
     }
     Some(main_to)
 }
@@ -628,6 +647,8 @@ pub fn copy_into(p: &Path, dir: &Path, mut progress: impl FnMut(f32)) -> std::io
                     if !cam_to.exists() {
                         let _ = std::fs::copy(&cam, &cam_to);
                         let _ = std::fs::copy(crate::clipcache::cache_file(&cam), crate::clipcache::cache_file(&cam_to));
+                    } else {
+                        crate::log::log(&format!("biblioteca: la copia de {} quedó sin su cámara: {} ya existía", to.display(), cam_to.display()));
                     }
                 }
                 return Ok(to);

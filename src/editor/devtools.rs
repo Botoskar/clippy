@@ -11,6 +11,7 @@ use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
 use super::panels::CORNER_IN;
 use crate::mf::Mf;
 use super::player::Player;
+use super::media::Curve;
 use super::timeline::{Piece, Track, TrackKind, TrackRole};
 use super::{EditorApp, HelpTab};
 
@@ -944,6 +945,7 @@ fn test_session(clip: &Path) -> i32 {
     // Primera pasada: deja las piezas de cámara alineadas con los principales (la sesión puede traer
     // piezas de más de las pruebas anteriores). La segunda ya no tiene nada que cambiar.
     let (changed, approx) = r.cam_resync();
+    check("la primera resincronización no queda aproximada", !approx);
     let mains: Vec<Piece> = r
         .tracks
         .iter()
@@ -968,6 +970,48 @@ fn test_session(clip: &Path) -> i32 {
     check("con el corrimiento que anotó la grabadora", srcs == offs);
     r.undo();
     drop(r);
+
+    // Principales en dos pistas de video (pisan el mismo tramo): la comparación con lo que hay es de
+    // multiconjunto, así que resincronizar dos veces seguidas deja la segunda sin cambios (idempotente).
+    let mut m = open(None);
+    m.cam_resync();
+    m.add_track(TrackKind::Video);
+    let vt2 = m.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal && t.clips.is_empty()).unwrap();
+    let pr = m.loader.probe(clip).unwrap();
+    m.next_id += 1;
+    m.tracks[vt2].clips.push(Piece {
+        id: m.next_id,
+        path: clip.to_path_buf(),
+        start: secs("2"),
+        len: pr.duration.min(secs("8")),
+        src_in: 0,
+        speed: 1.0,
+        gain: 1.0,
+        muted: false,
+        link: 0,
+        fade_in: 0,
+        fade_out: 0,
+        curves: (Curve::Linear, Curve::Linear),
+        frame: Frame::default(),
+    });
+    m.tracks[vt2].clips.sort_by_key(|p| p.start);
+    let (changed, _) = m.cam_resync();
+    check("resincronizar con principales en dos pistas alinea las dos", changed);
+    let before = edit(&m);
+    let (changed, approx) = m.cam_resync();
+    check("y resincronizar de nuevo no cambia nada", !changed && !approx && edit(&m) == before);
+    drop(m);
+
+    // Sin pista de cámara, resincronizar (la acción manual del usuario) la crea a la vista; no como la
+    // auto-detección de un clip nuevo, que nace oculta.
+    let mut n = open(None);
+    n.tracks.retain(|t| t.role != TrackRole::Camera);
+    let (changed, _) = n.cam_resync();
+    check(
+        "resincronizar sin pista la crea y a la vista",
+        changed && n.cam_track().is_some_and(|ti| !n.tracks[ti].hidden && !n.tracks[ti].clips.is_empty()),
+    );
+    drop(n);
 
     // La biblioteca mueve y renombra el par (principal + .cam) junto: la cámara toma el nombre final del
     // principal (nunca un "Y.cam (2).mp4" que la biblioteca no entendería) y sus cachés van con ellos.

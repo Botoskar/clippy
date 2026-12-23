@@ -111,6 +111,8 @@ struct EditorApp {
     cam_error: Option<(PathBuf, String)>,
     /// Aviso mientras se ve la cámara (por ahora, la sincronización aproximada sin corrimiento anotado).
     cam_warn: Option<String>,
+    /// La pieza de cámara de la que ya se miró el aviso: no se vuelve a mirar (lee archivos) por cuadro.
+    cam_warn_of: Option<u64>,
     /// Último cuadro de la cámara y el gen que lo produjo.
     cam_layer: Option<(egui::TextureHandle, u64)>,
     /// Cuánto se ve la cámara en el cursor (los fundidos de su pieza).
@@ -293,6 +295,7 @@ impl EditorApp {
             cam_seeked: None,
             cam_error: None,
             cam_warn: None,
+            cam_warn_of: None,
             cam_layer: None,
             cam_alpha: 1.0,
             crop: None,

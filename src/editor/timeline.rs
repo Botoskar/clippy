@@ -1004,6 +1004,17 @@ impl EditorApp {
         }
     }
 
+    /// Escribe el frame de la pieza `id` sin tocar deshacer (lo usan los arrastres y controles continuos,
+    /// que ya guardaron cómo estaba antes de empezar). Las piezas de la pista de cámara no se tocan: su
+    /// imagen va en su caja tal cual.
+    pub(super) fn set_frame(&mut self, id: u64, frame: Frame) {
+        if let Some((ti, i)) = self.find(id) {
+            if self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Normal {
+                self.tracks[ti].clips[i].frame = frame;
+            }
+        }
+    }
+
     /// Cambia la proporción del lienzo (None = la del primer clip).
     pub(super) fn set_ratio(&mut self, ratio: Option<Ratio>) {
         if ratio != self.ratio {

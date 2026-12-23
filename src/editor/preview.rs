@@ -34,10 +34,14 @@ const CROP_SHAPES_W: f32 = 340.0;
 const CROP_SHAPES_MIN: f32 = 140.0;
 /// Espacio entre los botones de la barra del recorte.
 const CROP_GAP: f32 = 8.0;
-/// Agarradera de un borde o una esquina del recorte.
-const CROP_GRIP: f32 = 14.0;
+/// Agarradera de un borde o una esquina (del recorte y del encuadre).
+const GRIP: f32 = 14.0;
 /// Lo mínimo que puede quedar del recorte (px de pantalla).
 const CROP_MIN: f32 = 32.0;
+/// Cuántos puntos de pantalla tiene que moverse el mouse para que un clic sobre el clip cuente como arrastre.
+pub(super) const FRAME_DRAG_THRESHOLD: f32 = 3.0;
+/// La franja (px de pantalla) de un clip que siempre queda visible, por mucho que se lo corra.
+pub(super) const KEEP_VISIBLE: f32 = 24.0;
 /// En pantalla completa, segundos con el mouse quieto hasta que se esconden la barra y el cursor.
 const IDLE_HIDE: f64 = 2.5;
 /// Alto de la barra de pantalla completa (con la sombra que la separa del video) y margen de sus controles.
@@ -64,6 +68,212 @@ pub(super) struct CropEdit {
     shape: usize,
     /// Mientras se arrastra: qué bordes se mueven (izquierda, arriba, derecha, abajo) y cómo estaba el recorte.
     drag: Option<([bool; 4], [f32; 4])>,
+}
+
+/// Arrastrando un clip del lienzo: moverlo o redimensionarlo por sus bordes y esquinas. El deshacer se anota
+/// un solo paso, recién al cruzar el umbral (`before`); Esc lo cancela sin dejar paso.
+pub(super) struct FrameDrag {
+    pub(super) id: u64,
+    mode: FrameDragMode,
+    /// Dónde se apretó (puntos de pantalla).
+    press: Pos2,
+    /// Cómo estaba el encuadre al apretar.
+    start_frame: Frame,
+    /// Rectángulo completo del encuadre al apretar (px del lienzo).
+    start_full: [f32; 4],
+    /// Tamaño base del encaje (px del lienzo, antes de la escala).
+    base: (f32, f32),
+    /// Puntos de pantalla por px del lienzo.
+    k: f32,
+    /// El lienzo, en px.
+    cw: f32,
+    ch: f32,
+    /// Ya cruzó el umbral: el arrastre está en curso.
+    pub(super) active: bool,
+    /// Cómo estaba la línea al cruzar el umbral (para el paso de deshacer).
+    before: Option<super::Snapshot>,
+}
+
+enum FrameDragMode {
+    Move,
+    /// Qué bordes se mueven: izquierda, arriba, derecha, abajo.
+    Resize([bool; 4]),
+}
+
+/// Una capa visible del lienzo, con su geometría de pantalla: para dibujar y para el hit-test.
+struct LayerGeom {
+    id: u64,
+    placed: super::media::Placed,
+    /// Rectángulo completo en px del lienzo (puede salirse).
+    full: [f32; 4],
+    /// Tamaño del archivo, en px.
+    src: (f32, f32),
+    screen_full: Rect,
+    screen_visible: Rect,
+    tex: egui::TextureId,
+    alpha: f32,
+}
+
+/// A qué se le puede agarrar el mouse sobre el lienzo.
+enum Hit {
+    /// La agarradera de la pieza elegida: qué bordes mueve.
+    Handle(u64, [bool; 4]),
+    /// El cuerpo de una capa.
+    Body(u64),
+}
+
+/// Cómo quedó el lienzo en el último cuadro, para que `--test-canvas` sepa dónde tocar (y qué mostró el recorte).
+#[derive(Clone)]
+#[cfg(feature = "devtools")]
+pub(super) struct TestCanvasLayout {
+    pub(super) area: Rect,
+    pub(super) canvas: Rect,
+    pub(super) scale: f32,
+    pub(super) cw: f32,
+    pub(super) ch: f32,
+    /// Cada capa: la pieza y su rectángulo completo y visible (pantalla).
+    pub(super) layers: Vec<(u64, Rect, Rect)>,
+    /// Las agarraderas de la pieza elegida: el punto de pantalla y qué bordes mueve cada una.
+    pub(super) handles: Vec<(Pos2, [bool; 4])>,
+    /// Recortando: la imagen entera en pantalla y el recuadro del recorte.
+    pub(super) crop_img: Option<Rect>,
+    pub(super) crop_shown: Option<Rect>,
+}
+
+/// Las 8 agarraderas de un rectángulo de pantalla (4 esquinas y 4 puntos medios), con qué bordes mueve cada
+/// una (izquierda, arriba, derecha, abajo); solo las que caen adentro del lienzo (con 1 px de aire).
+fn frame_handles(full: Rect, canvas: Rect) -> Vec<(Pos2, [bool; 4])> {
+    let at = [
+        (full.left_top(), [true, true, false, false]),
+        (full.right_top(), [false, true, true, false]),
+        (full.right_bottom(), [false, false, true, true]),
+        (full.left_bottom(), [true, false, false, true]),
+        (Pos2::new(full.left(), full.center().y), [true, false, false, false]),
+        (Pos2::new(full.center().x, full.top()), [false, true, false, false]),
+        (Pos2::new(full.right(), full.center().y), [false, false, true, false]),
+        (Pos2::new(full.center().x, full.bottom()), [false, false, false, true]),
+    ];
+    at.into_iter().filter(|(p, _)| canvas.expand(1.0).contains(*p)).collect()
+}
+
+/// El cursor de un ajuste de bordes `e` (izquierda, arriba, derecha, abajo), como el del recorte.
+fn resize_cursor(e: [bool; 4]) -> CursorIcon {
+    match e {
+        [true, true, false, false] | [false, false, true, true] => CursorIcon::ResizeNwSe,
+        [true, false, false, true] | [false, true, true, false] => CursorIcon::ResizeNeSw,
+        [true, false, false, false] | [false, false, true, false] => CursorIcon::ResizeHorizontal,
+        _ => CursorIcon::ResizeVertical,
+    }
+}
+
+/// Qué hay bajo el mouse: primero las agarraderas de la pieza elegida (la más cercana a menos de `GRIP`
+/// puntos), después el cuerpo de la capa más arriba.
+fn canvas_hit(pos: Pos2, selected: Option<u64>, canvas: Rect, geoms: &[LayerGeom]) -> Option<Hit> {
+    if let Some(id) = selected {
+        if let Some(g) = geoms.iter().find(|g| g.id == id) {
+            if g.screen_full.intersects(canvas) {
+                let mut best: Option<(f32, [bool; 4])> = None;
+                for (p, e) in frame_handles(g.screen_full, canvas) {
+                    let d = (pos - p).length();
+                    if d <= GRIP && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, e));
+                    }
+                }
+                if let Some((_, e)) = best {
+                    return Some(Hit::Handle(id, e));
+                }
+            }
+        }
+    }
+    geoms.iter().rev().find(|g| g.screen_visible.contains(pos)).map(|g| Hit::Body(g.id))
+}
+
+/// El encuadre que da arrastrar desde `d.start_frame` hasta `pos` (puntos de pantalla). Mover mantiene la
+/// escala y deja siempre visible una franja de `KEEP_VISIBLE`; redimensionar ancla el borde opuesto y
+/// clampea la escala entre [`super::media::SCALE_MIN`] y [`super::media::SCALE_MAX`].
+fn drag_frame(d: &FrameDrag, pos: Pos2) -> Frame {
+    let (dx, dy) = ((pos.x - d.press.x) / d.k, (pos.y - d.press.y) / d.k);
+    match d.mode {
+        FrameDragMode::Move => {
+            let [ox0, oy0] = d.start_frame.safe_offset();
+            let (fw, fh) = (d.start_full[2] - d.start_full[0], d.start_full[3] - d.start_full[1]);
+            let (keep_x, keep_y) = (fw.min(KEEP_VISIBLE / d.k).min(d.cw / 2.0), fh.min(KEEP_VISIBLE / d.k).min(d.ch / 2.0));
+            let (ox_min, ox_max) = ((keep_x - d.cw / 2.0 - fw / 2.0) / d.cw, (d.cw / 2.0 + fw / 2.0 - keep_x) / d.cw);
+            let (oy_min, oy_max) = ((keep_y - d.ch / 2.0 - fh / 2.0) / d.ch, (d.ch / 2.0 + fh / 2.0 - keep_y) / d.ch);
+            Frame {
+                offset: [(ox0 + dx / d.cw).clamp(ox_min, ox_max), (oy0 + dy / d.ch).clamp(oy_min, oy_max)],
+                scale: d.start_frame.safe_scale(),
+                ..d.start_frame
+            }
+        }
+        FrameDragMode::Resize(e) => {
+            let (bw, bh) = d.base;
+            let (w0, h0) = (d.start_full[2] - d.start_full[0], d.start_full[3] - d.start_full[1]);
+            let [sox, soy] = d.start_frame.safe_offset();
+            let [ssx, ssy] = d.start_frame.safe_scale();
+            let mut f = Frame { offset: [sox, soy], scale: [ssx, ssy], ..d.start_frame };
+            // Como al mover: una franja de KEEP_VISIBLE siempre visible. Si el borde anclado quedó afuera
+            // del lienzo, el ancho/alto mínimo crece lo que falta para que esa franja quede adentro.
+            let (keep_x, keep_y) = (w0.min(KEEP_VISIBLE / d.k).min(d.cw / 2.0), h0.min(KEEP_VISIBLE / d.k).min(d.ch / 2.0));
+            let min_w = keep_x
+                + if e[0] {
+                    (d.start_full[2] - d.cw).max(0.0)
+                } else if e[2] {
+                    (-d.start_full[0]).max(0.0)
+                } else {
+                    0.0
+                };
+            let min_h = keep_y
+                + if e[1] {
+                    (d.start_full[3] - d.ch).max(0.0)
+                } else if e[3] {
+                    (-d.start_full[1]).max(0.0)
+                } else {
+                    0.0
+                };
+            if e[0] || e[2] {
+                let sx_min = super::media::SCALE_MIN.max((min_w / bw).min(super::media::SCALE_MAX));
+                let sx = if e[0] {
+                    // Borde derecho fijo en R0: el ancho crece hacia la izquierda.
+                    let sx = (w0 - dx) / bw;
+                    let sx = if sx.is_finite() { sx } else { ssx };
+                    let sx = sx.clamp(sx_min, super::media::SCALE_MAX);
+                    let cx = d.start_full[2] - bw * sx / 2.0;
+                    f.offset[0] = (cx - d.cw / 2.0) / d.cw;
+                    sx
+                } else {
+                    let sx = (w0 + dx) / bw;
+                    let sx = if sx.is_finite() { sx } else { ssx };
+                    let sx = sx.clamp(sx_min, super::media::SCALE_MAX);
+                    let cx = d.start_full[0] + bw * sx / 2.0;
+                    f.offset[0] = (cx - d.cw / 2.0) / d.cw;
+                    sx
+                };
+                f.scale[0] = sx;
+            }
+            if e[1] || e[3] {
+                let sy_min = super::media::SCALE_MIN.max((min_h / bh).min(super::media::SCALE_MAX));
+                let sy = if e[1] {
+                    // Borde inferior fijo en B0: el alto crece hacia arriba.
+                    let sy = (h0 - dy) / bh;
+                    let sy = if sy.is_finite() { sy } else { ssy };
+                    let sy = sy.clamp(sy_min, super::media::SCALE_MAX);
+                    let cy = d.start_full[3] - bh * sy / 2.0;
+                    f.offset[1] = (cy - d.ch / 2.0) / d.ch;
+                    sy
+                } else {
+                    let sy = (h0 + dy) / bh;
+                    let sy = if sy.is_finite() { sy } else { ssy };
+                    let sy = sy.clamp(sy_min, super::media::SCALE_MAX);
+                    let cy = d.start_full[1] + bh * sy / 2.0;
+                    f.offset[1] = (cy - d.ch / 2.0) / d.ch;
+                    sy
+                };
+                f.scale[1] = sy;
+            }
+            f
+        }
+    }
 }
 
 /// Proporciones del recorte: libre, la del lienzo y algunas fijas.
@@ -132,7 +342,9 @@ impl EditorApp {
     }
 
     fn canvas_view(&mut self, ui: &mut egui::Ui, area: Rect) {
-        let resp = ui.interact(area, ui.id().with("canvas"), Sense::click());
+        let editable = self.fullscreen.is_none();
+        let sense = if editable { Sense::click_and_drag() } else { Sense::click() };
+        let resp = ui.interact(area, ui.id().with("canvas"), sense);
         let p = ui.painter_at(area);
         let (cw, ch) = self.canvas_shape();
         let scale = (area.width() / cw).min(area.height() / ch);
@@ -141,6 +353,11 @@ impl EditorApp {
         if self.is_empty() {
             p.text(area.center() - egui::vec2(0.0, 12.0), Align2::CENTER_CENTER, tr!("Tu video aparece acá", "Your video shows up here", "Seu vídeo aparece aqui"), FontId::proportional(20.0), TEXT);
             p.text(area.center() + egui::vec2(0.0, 16.0), Align2::CENTER_CENTER, tr!("Elegí un clip de la biblioteca para empezar", "Pick a clip from the library to start", "Escolha um clipe da biblioteca para começar"), FontId::proportional(14.0), MUTED);
+            self.frame_drag = None;
+            self.frame_click_used = false;
+            if resp.clicked() {
+                self.toggle_play();
+            }
             return;
         }
         if let Some(e) = self.preview_error() {
@@ -148,23 +365,214 @@ impl EditorApp {
             job.halign = Align::Center;
             let g = p.layout_job(job);
             p.galley(Pos2::new(canvas.center().x, canvas.center().y - g.size().y / 2.0), g, MUTED);
-        } else {
-            // Cada imagen como se va a exportar; donde dos piezas se funden, la de arriba encima con su transparencia.
-            let clip = p.with_clip_rect(canvas.intersect(p.clip_rect()));
-            for l in &self.layers {
-                let Some(frame) = self.find(l.piece()).map(|(ti, i)| self.tracks[ti].clips[i].frame) else { continue };
+            self.frame_drag = None;
+            self.frame_click_used = false;
+            if resp.clicked() {
+                self.toggle_play();
+            }
+            return;
+        }
+        if !editable {
+            // En pantalla completa el lienzo no se edita: un arrastre que quedó colgado vuelve a como estaba.
+            if let Some(d) = self.frame_drag.take_if(|d| d.active) {
+                self.set_frame(d.id, d.start_frame);
+            }
+            self.frame_drag = None;
+            self.frame_click_used = false;
+        }
+
+        let (down, pressed, released, pointer, esc, enter) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.latest_pos(),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        // Limpieza defensiva: si el arrastre apunta a una pieza que ya no está, no queda nada colgado.
+        if self.frame_drag.as_ref().is_some_and(|d| self.find(d.id).is_none()) {
+            self.frame_drag = None;
+            self.frame_click_used = false;
+        }
+
+        let collect = |app: &Self| -> Vec<LayerGeom> {
+            let mut geoms = Vec::new();
+            for l in &app.layers {
+                let Some((ti, i)) = app.find(l.piece()) else { continue };
+                let frame = app.tracks[ti].clips[i].frame;
                 let s = l.tex.size_vec2();
-                if let Some(pl) = frame.place((s.x, s.y), (cw, ch)) {
-                    let dst = Rect::from_min_max(canvas.min + Vec2::new(pl.dst[0], pl.dst[1]) * scale, canvas.min + Vec2::new(pl.dst[2], pl.dst[3]) * scale);
-                    clip.add(image_mesh(l.tex.id(), dst, pl.uv, l.alpha));
+                let Some(placed) = frame.place((s.x, s.y), (cw, ch)) else { continue };
+                let Some(full) = frame.bounds((s.x, s.y), (cw, ch)) else { continue };
+                if !full.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let at = |x: f32, y: f32| canvas.min + Vec2::new(x, y) * scale;
+                geoms.push(LayerGeom {
+                    id: l.piece(),
+                    placed,
+                    full,
+                    src: (s.x, s.y),
+                    screen_full: Rect::from_min_max(at(full[0], full[1]), at(full[2], full[3])),
+                    screen_visible: Rect::from_min_max(at(placed.dst[0], placed.dst[1]), at(placed.dst[2], placed.dst[3])),
+                    tex: l.tex.id(),
+                    alpha: l.alpha,
+                });
+            }
+            geoms
+        };
+        let mut geoms = collect(self);
+        let sel = self.selected_video().map(|(ti, i)| self.tracks[ti].clips[i].id);
+
+        let mut click_used = false;
+        if editable {
+            // Apretar: agarrar una agarradera de lo elegido o el cuerpo de la capa más arriba (y elegirlo).
+            if self.frame_drag.is_none() && pressed && down && resp.is_pointer_button_down_on() {
+                let press = ui.input(|i| i.pointer.press_origin()).unwrap_or_default();
+                match canvas_hit(press, sel, canvas, &geoms) {
+                    Some(Hit::Handle(id, e)) => {
+                        if sel != Some(id) {
+                            self.select_only(id);
+                        }
+                        self.grab_frame(id, FrameDragMode::Resize(e), press, (scale, cw, ch), &geoms);
+                        click_used = true;
+                    }
+                    Some(Hit::Body(id)) => {
+                        if sel != Some(id) {
+                            self.select_only(id);
+                        }
+                        self.grab_frame(id, FrameDragMode::Move, press, (scale, cw, ch), &geoms);
+                        click_used = true;
+                    }
+                    None => {}
                 }
             }
-            // Encima de todo, la cámara de la segunda pantalla en su esquina, si toca en el cursor.
-            self.cam_paint(&clip, canvas, scale, cw, ch);
+            // El arrastre en curso: umbral, mover cada cuadro, Esc cancela, Enter confirma y soltar cierra.
+            if let Some(mut d) = self.frame_drag.take() {
+                let pos = pointer.unwrap_or(d.press);
+                if esc && d.active {
+                    // Cancelar: vuelve a como estaba y no queda paso de deshacer (el arrastre se descarta).
+                    self.set_frame(d.id, d.start_frame);
+                    click_used = true;
+                    self.frame_click_used = true;
+                } else if enter && d.active {
+                    // Confirmar: si el encuadre cambió, un solo paso de deshacer.
+                    if self.frame_of(d.id).is_some_and(|f| f != d.start_frame) {
+                        if let Some(b) = d.before.take() {
+                            self.record(b);
+                        }
+                    }
+                    click_used = true;
+                    self.frame_click_used = true;
+                } else if down {
+                    if !d.active && (pos - d.press).length() >= FRAME_DRAG_THRESHOLD {
+                        d.active = true;
+                        d.before = Some(self.snapshot());
+                        self.pause();
+                    }
+                    if d.active {
+                        self.set_frame(d.id, drag_frame(&d, pos));
+                    }
+                    self.frame_drag = Some(d);
+                } else {
+                    if d.active {
+                        self.set_frame(d.id, drag_frame(&d, pos));
+                        if self.frame_of(d.id).is_some_and(|f| f != d.start_frame) {
+                            if let Some(b) = d.before.take() {
+                                self.record(b);
+                            }
+                        }
+                    }
+                    click_used = true;
+                    self.frame_click_used = false;
+                }
+            }
+            if released {
+                click_used |= std::mem::take(&mut self.frame_click_used);
+            }
+            // Los frames cambiaron: la geometría para dibujar sale de lo nuevo.
+            geoms = collect(self);
         }
-        if resp.clicked() {
+        let sel = self.selected_video().map(|(ti, i)| self.tracks[ti].clips[i].id);
+
+        // Cada imagen como se va a exportar; donde dos piezas se funden, la de arriba encima con su transparencia.
+        let clip = p.with_clip_rect(canvas.intersect(p.clip_rect()));
+        for g in &geoms {
+            clip.add(image_mesh(g.tex, g.screen_visible, g.placed.uv, g.alpha));
+        }
+        // Encima de todo, la cámara de la segunda pantalla en su esquina, si toca en el cursor.
+        self.cam_paint(&clip, canvas, scale, cw, ch);
+
+        // La selección: el contorno de lo visible y las agarraderas del rectángulo completo que caen en el lienzo.
+        if editable {
+            if let Some(g) = sel.and_then(|id| geoms.iter().find(|g| g.id == id)).filter(|g| g.screen_full.intersects(canvas)) {
+                let vis = g.screen_full.intersect(canvas);
+                p.rect_stroke(vis, 0.0, Stroke::new(1.5_f32, WHITE));
+                for (pos, _) in frame_handles(g.screen_full, canvas) {
+                    let sq = Rect::from_center_size(pos, Vec2::splat(8.0));
+                    p.rect_filled(sq, 1.0, WHITE);
+                    p.rect_stroke(sq, 1.0, Stroke::new(1.0_f32, BLACK));
+                }
+            }
+            // El cursor: el modo del arrastre en curso o lo que hay bajo el mouse.
+            if let Some(d) = self.frame_drag.as_ref() {
+                ui.ctx().set_cursor_icon(match d.mode {
+                    FrameDragMode::Move => CursorIcon::Grabbing,
+                    FrameDragMode::Resize(e) => resize_cursor(e),
+                });
+            } else if resp.hovered() {
+                if let Some(h) = resp.hover_pos() {
+                    let icon = match canvas_hit(h, sel, canvas, &geoms) {
+                        Some(Hit::Handle(_, e)) => resize_cursor(e),
+                        Some(Hit::Body(_)) => CursorIcon::Grab,
+                        None => CursorIcon::Default,
+                    };
+                    ui.ctx().set_cursor_icon(icon);
+                }
+            }
+        }
+        if resp.clicked() && !click_used {
             self.toggle_play();
         }
+        #[cfg(feature = "devtools")]
+        {
+            let handles = sel.and_then(|id| geoms.iter().find(|g| g.id == id)).map(|g| frame_handles(g.screen_full, canvas)).unwrap_or_default();
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("test_canvas_layout"),
+                    TestCanvasLayout { area, canvas, scale, cw, ch, layers: geoms.iter().map(|g| (g.id, g.screen_full, g.screen_visible)).collect(), handles, crop_img: None, crop_shown: None },
+                )
+            });
+        }
+    }
+
+    /// Arma el arrastre de la pieza `id` desde dónde se apretó (`press`). `view` es la escala (puntos de
+    /// pantalla por px del lienzo) y el lienzo en px.
+    fn grab_frame(&mut self, id: u64, mode: FrameDragMode, press: Pos2, view: (f32, f32, f32), geoms: &[LayerGeom]) {
+        let (scale, cw, ch) = view;
+        let Some(g) = geoms.iter().find(|g| g.id == id) else { return };
+        let Some((ti, i)) = self.find(id) else { return };
+        let frame = self.tracks[ti].clips[i].frame;
+        self.frame_drag = Some(FrameDrag {
+            id,
+            mode,
+            press,
+            start_frame: frame,
+            start_full: g.full,
+            base: frame.fit_size(g.src, (cw, ch)).unwrap_or((g.full[2] - g.full[0], g.full[3] - g.full[1])),
+            k: scale,
+            cw,
+            ch,
+            active: false,
+            before: None,
+        });
+        self.frame_click_used = true;
+    }
+
+    /// El frame actual de la pieza `id`.
+    pub(super) fn frame_of(&self, id: u64) -> Option<Frame> {
+        self.find(id).map(|(ti, i)| self.tracks[ti].clips[i].frame)
     }
 
     /// Barra de abajo: la proporción del lienzo y la pantalla completa.
@@ -363,6 +771,13 @@ impl EditorApp {
     /// Empieza a recortar la imagen de lo elegido, con el cursor sobre esa pieza.
     pub(super) fn start_crop(&mut self) {
         let Some((ti, i)) = self.selected_video() else { return };
+        // El recorte usa el lienzo completo para él: un arrastre de encuadre activo vuelve a como estaba
+        // (sin paso de deshacer) y los pendientes quedan limpios.
+        if let Some(d) = self.frame_drag.take_if(|d| d.active) {
+            self.set_frame(d.id, d.start_frame);
+        }
+        self.frame_drag = None;
+        self.frame_click_used = false;
         let p = &self.tracks[ti].clips[i];
         let [l, t, r, b] = p.frame.crop;
         let (a, z) = (p.frame.view(l, t), p.frame.view(r, b));
@@ -395,12 +810,12 @@ impl EditorApp {
         p.add(image_mesh(l.tex.id(), img, [whole.source(0.0, 0.0), whole.source(1.0, 0.0), whole.source(1.0, 1.0), whole.source(0.0, 1.0)], 1.0));
 
         // Arrastrar un borde, una esquina o todo el recuadro.
-        let resp = ui.interact(img.expand(CROP_GRIP), ui.id().with("crop"), Sense::drag());
+        let resp = ui.interact(img.expand(GRIP), ui.id().with("crop"), Sense::drag());
         let shown = to_screen(img, c.rect);
         let edges_at = |h: Pos2| -> Option<[bool; 4]> {
-            let near = |a: f32, b: f32| (a - b).abs() <= CROP_GRIP;
-            let inside_y = (shown.top() - CROP_GRIP..=shown.bottom() + CROP_GRIP).contains(&h.y);
-            let inside_x = (shown.left() - CROP_GRIP..=shown.right() + CROP_GRIP).contains(&h.x);
+            let near = |a: f32, b: f32| (a - b).abs() <= GRIP;
+            let inside_y = (shown.top() - GRIP..=shown.bottom() + GRIP).contains(&h.y);
+            let inside_x = (shown.left() - GRIP..=shown.right() + GRIP).contains(&h.x);
             let e = [near(h.x, shown.left()) && inside_y, near(h.y, shown.top()) && inside_x, near(h.x, shown.right()) && inside_y, near(h.y, shown.bottom()) && inside_x];
             if e.iter().any(|&x| x) {
                 Some(e)
@@ -435,6 +850,13 @@ impl EditorApp {
 
         // Lo que queda afuera, oscuro; el recuadro con sus tercios y sus esquinas.
         let r = to_screen(img, c.rect);
+        #[cfg(feature = "devtools")]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("test_canvas_layout"),
+                TestCanvasLayout { area, canvas: img, scale: k, cw: vw, ch: vh, layers: Vec::new(), handles: Vec::new(), crop_img: Some(img), crop_shown: Some(r) },
+            )
+        });
         for out in [
             Rect::from_min_max(img.min, Pos2::new(img.right(), r.top())),
             Rect::from_min_max(Pos2::new(img.left(), r.bottom()), img.max),

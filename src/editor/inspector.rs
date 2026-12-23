@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText};
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
 use super::library;
-use super::media::{self, Frame, Overlay, Sizing, SPEED_MAX, SPEED_MIN};
+use super::media::{self, Frame, Overlay, Sizing, SPEED_MAX, SPEED_MIN, SCALE_MAX, SCALE_MIN};
 use super::shortcuts::{self, Act};
 use super::timeline::TrackRole;
 use super::{EditorApp, HelpTab};
@@ -259,6 +259,89 @@ impl EditorApp {
                 self.edit_frame(|f| f.sizing = sizing);
             }
         }
+        // Posición y tamaño en el lienzo: los mismos datos que ajustan los arrastres en la vista previa.
+        let id = self.selected_video().map(|(ti, i)| self.tracks[ti].clips[i].id);
+        let mut f = frame;
+        let mut touched = false;
+        caption(ui, tr!("Posición y tamaño", "Position & size", "Posição e tamanho"));
+        let (cw, ch) = self.canvas_shape();
+        ui.push_id(("frame_size", id.unwrap_or(0)), |ui| {
+            let mut ox = (f.safe_offset()[0] * cw) as f64;
+            let mut oy = (f.safe_offset()[1] * ch) as f64;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                ui.label(tr!("X", "X", "X"));
+                let r = ui.add(egui::DragValue::new(&mut ox).speed(1.0).suffix(" px"));
+                if starts_edit(ui, &r) {
+                    self.push_undo();
+                }
+                if r.changed() && ox.is_finite() {
+                    // En f32 los píxeles de más no representan nada: no se aplica.
+                    let x = (ox as f32) / cw;
+                    if x.is_finite() {
+                        f.offset[0] = x;
+                        touched = true;
+                    }
+                }
+                ui.label(tr!("Y", "Y", "Y"));
+                let r = ui.add(egui::DragValue::new(&mut oy).speed(1.0).suffix(" px"));
+                if starts_edit(ui, &r) {
+                    self.push_undo();
+                }
+                if r.changed() && oy.is_finite() {
+                    let y = (oy as f32) / ch;
+                    if y.is_finite() {
+                        f.offset[1] = y;
+                        touched = true;
+                    }
+                }
+            });
+            let mut pw = (f.safe_scale()[0] * 100.0) as f64;
+            let mut ph = (f.safe_scale()[1] * 100.0) as f64;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                ui.label(tr!("Ancho", "Width", "Largura"));
+                let r = ui.add(egui::DragValue::new(&mut pw).speed(1.0).range((SCALE_MIN as f64 * 100.0)..=(SCALE_MAX as f64 * 100.0)).suffix(" %"));
+                if starts_edit(ui, &r) {
+                    self.push_undo();
+                }
+                if r.changed() && pw.is_finite() {
+                    f.scale[0] = ((pw as f32) / 100.0).clamp(SCALE_MIN, SCALE_MAX);
+                    touched = true;
+                }
+                ui.label(tr!("Alto", "Height", "Altura"));
+                let r = ui.add(egui::DragValue::new(&mut ph).speed(1.0).range((SCALE_MIN as f64 * 100.0)..=(SCALE_MAX as f64 * 100.0)).suffix(" %"));
+                if starts_edit(ui, &r) {
+                    self.push_undo();
+                }
+                if r.changed() && ph.is_finite() {
+                    f.scale[1] = ((ph as f32) / 100.0).clamp(SCALE_MIN, SCALE_MAX);
+                    touched = true;
+                }
+            });
+        });
+        if touched {
+            if let Some(id) = id {
+                self.set_frame(id, f);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if f.offset != [0.0, 0.0]
+                && button(ui, tr!("Centrar", "Center", "Centralizar"), Kind::Ghost)
+                    .on_hover_text(tr!("Volver al centro del lienzo", "Back to the canvas center", "Voltar ao centro da tela"))
+                    .clicked()
+            {
+                self.edit_frame(|fl| fl.offset = [0.0, 0.0]);
+            }
+            if f.scale != [1.0, 1.0]
+                && button(ui, tr!("Tamaño 1×", "Size 1×", "Tamanho 1×"), Kind::Ghost)
+                    .on_hover_text(tr!("Volver al tamaño original", "Back to the original size", "Voltar ao tamanho original"))
+                    .clicked()
+            {
+                self.edit_frame(|fl| fl.scale = [1.0, 1.0]);
+            }
+        });
         if frame != Frame::default() {
             ui.add_space(4.0);
             if button(ui, tr!("Restablecer imagen", "Reset picture", "Restaurar imagem"), Kind::Ghost).clicked() {

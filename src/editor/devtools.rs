@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Pos2, Rangef, Rect};
 
 use super::library;
-use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
+use super::media::{self, Clip, Edit, Frame, Placed, Progress, Sizing};
 use super::panels::CORNER_IN;
+use super::preview::{TestCanvasLayout, KEEP_VISIBLE};
 use crate::mf::Mf;
 use super::player::Player;
 use super::media::Curve;
@@ -19,6 +20,8 @@ use super::{EditorApp, HelpTab};
 /// `--test-export <salida.mp4> <pista> <archivo> <ini_s> <fin_s> [<pista> <archivo> <ini_s> <fin_s> ...]` (ver `parts`)
 /// `--test-frame <archivo> <t_s> <salida.ppm>`
 /// `--test-session <archivo>` (ver `test_session`)
+/// `--test-layout` (ver `test_layout`)
+/// `--test-canvas <archivo>` (ver `test_canvas`)
 /// `--test-copy <archivo> <carpeta>` (como un importado soltado en una carpeta)
 /// `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...` (videos soltados en la línea de tiempo)
 /// Con ventana: `--editor` con `CLIPPY_TEST_POINTER` (ver `test_pointer`) mueve el mouse y aprieta solo.
@@ -26,13 +29,22 @@ fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
 }
 
-/// Con CLIPPY_FRAME="cuartos,espejo,izq,arriba,der,abajo,encaje" (ej. "1,1,0,0,0.5,1,0"; encaje 0 entera,
-/// 1 llenar, 2 estirar), la imagen de todas las piezas girada, espejada, recortada y encajada así.
+/// Con CLIPPY_FRAME="cuartos,espejo,izq,arriba,der,abajo,encaje,offset_x,offset_y,escala_x,escala_y" (ej.
+/// "1,1,0,0,0.5,1,0,0.25,-0.2,0.5,0.5"; encaje 0 entera, 1 llenar, 2 estirar; offset en fracciones del lienzo
+/// y escala como multiplicador del tamaño base), la imagen de todas las piezas girada, espejada, recortada,
+/// encajada y encuadrada así. Con 7 valores funciona como antes (offset [0,0], escala [1,1]).
 fn test_frame() -> Frame {
     let Ok(v) = std::env::var("CLIPPY_FRAME") else { return Frame::default() };
     let n: Vec<f32> = v.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
     let at = |i: usize, d: f32| n.get(i).copied().unwrap_or(d);
-    Frame { turns: at(0, 0.0) as u8, flip: at(1, 0.0) != 0.0, crop: [at(2, 0.0), at(3, 0.0), at(4, 1.0), at(5, 1.0)], sizing: [Sizing::Whole, Sizing::Fill, Sizing::Stretch][(at(6, 0.0) as usize).min(2)] }
+    Frame {
+        turns: at(0, 0.0) as u8,
+        flip: at(1, 0.0) != 0.0,
+        crop: [at(2, 0.0), at(3, 0.0), at(4, 1.0), at(5, 1.0)],
+        sizing: [Sizing::Whole, Sizing::Fill, Sizing::Stretch][(at(6, 0.0) as usize).min(2)],
+        offset: [at(7, 0.0), at(8, 0.0)],
+        scale: [at(9, 1.0), at(10, 1.0)],
+    }
 }
 
 /// Con CLIPPY_RATIO="9:16", el lienzo con esa proporción.
@@ -329,6 +341,463 @@ fn test_ui(steps: &[String]) -> i32 {
     0
 }
 
+/// El lienzo de la vista previa de `CLIPPY_TEST_TIMELINE`... no: de un clip, con un mouse y un teclado de mentira.
+struct SimCanvas {
+    ctx: egui::Context,
+    app: EditorApp,
+    time: f64,
+    mods: egui::Modifiers,
+    at: Pos2,
+}
+
+impl SimCanvas {
+    fn frame(&mut self, events: Vec<egui::Event>) {
+        self.time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 420.0))),
+            time: Some(self.time),
+            predicted_dt: 1.0 / 60.0,
+            modifiers: self.mods,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let _ = self.ctx.run(raw, |ctx| {
+            app.shortcuts(ctx);
+            app.tick();
+            app.update_texture();
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(crate::ui_kit::theme::BG).inner_margin(egui::Margin::same(18.0)))
+                .show(ctx, |ui| app.preview(ui));
+        });
+    }
+
+    fn move_to(&mut self, p: Pos2) {
+        self.at = p;
+        self.frame(vec![egui::Event::PointerMoved(p)]);
+    }
+
+    fn button(&mut self, pressed: bool) {
+        let e = egui::Event::PointerButton { pos: self.at, button: egui::PointerButton::Primary, pressed, modifiers: self.mods };
+        self.frame(vec![e]);
+    }
+
+    fn key(&mut self, combo: &str) {
+        let mut mods = egui::Modifiers::NONE;
+        let mut name = String::new();
+        for part in combo.split('+') {
+            match part {
+                "ctrl" => mods = mods | egui::Modifiers::COMMAND,
+                "shift" => mods = mods | egui::Modifiers::SHIFT,
+                k => name = k[..1].to_uppercase() + &k[1..],
+            }
+        }
+        let key = egui::Key::from_name(&name).expect("tecla desconocida");
+        self.mods = mods;
+        for pressed in [true, false] {
+            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }]);
+        }
+        self.mods = egui::Modifiers::NONE;
+    }
+
+    /// Agarra en `from`, arrastra `delta` en pasos y suelta.
+    fn drag(&mut self, from: Pos2, delta: egui::Vec2, steps: u32) {
+        self.move_to(from);
+        self.button(true);
+        for k in 1..=steps {
+            self.move_to(from + delta * (k as f32 / steps as f32));
+        }
+        self.button(false);
+        self.frame(Vec::new());
+        self.frame(Vec::new());
+    }
+}
+
+/// Dónde quedó el lienzo en el último cuadro.
+fn canvas_layout(sim: &SimCanvas) -> TestCanvasLayout {
+    sim.ctx.data(|d| d.get_temp(egui::Id::new("test_canvas_layout"))).expect("sin lienzo anotado")
+}
+
+/// `--test-canvas <archivo>`: mover, escalar y recortar el clip en el lienzo de la vista previa, sin ventana,
+/// con el mouse y el teclado de mentira. Sale con 1 si algo falla.
+fn test_canvas(clip: &Path) -> i32 {
+    use super::media::{SCALE_MAX, SCALE_MIN};
+    if !clip.exists() {
+        println!("ERROR no se encuentra {clip:?}");
+        return 1;
+    }
+    let ctx = egui::Context::default();
+    crate::ui_kit::theme::setup_style(&ctx);
+    let mut app = EditorApp::new(ctx.clone(), None);
+    app.add_to_timeline(clip);
+    let mut sim = SimCanvas { ctx, app, time: 0.0, mods: egui::Modifiers::NONE, at: Pos2::ZERO };
+    let mut failed = 0;
+    let mut check = |what: &str, ok: bool| {
+        println!("{} {what}", if ok { "OK   " } else { "FALLA" });
+        failed += !ok as i32;
+    };
+    let id = sim.app.selected.iter().copied().next().expect("sin pieza elegida");
+    // Esperar a que el decodificador publique la textura (hasta 5 s).
+    let mut ready = false;
+    for _ in 0..500 {
+        sim.frame(Vec::new());
+        if sim.app.layers.iter().any(|l| l.tex.size()[0] > 0) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    check("el clip se ve en el lienzo", ready);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check("y su capa quedó anotada con su rectángulo", !canvas_layout(&sim).layers.is_empty());
+    let base_undo = sim.app.undo.len();
+    let playing0 = sim.app.playing;
+    let l = canvas_layout(&sim);
+    let tex = sim.app.layers.iter().find(|l| l.piece() == id).map(|l| l.tex.size_vec2()).expect("sin textura");
+    let frame_of = |sim: &SimCanvas, id: u64| sim.app.frame_of(id);
+    let bounds_of = |sim: &SimCanvas, id: u64, l: &TestCanvasLayout| {
+        let f = frame_of(sim, id).unwrap_or_default();
+        f.bounds((tex.x, tex.y), (l.cw, l.ch)).unwrap_or_default()
+    };
+    let (clip_pt, empty_pt) = (l.canvas.center(), Pos2::new((l.area.left() + l.canvas.left()) / 2.0, l.canvas.center().y));
+
+    // 1) Clic en vacío: reproduce y no cambia la selección; otro clic pausa.
+    let sel0 = sim.app.selected.contains(&id);
+    sim.move_to(empty_pt);
+    sim.button(true);
+    sim.button(false);
+    sim.frame(Vec::new());
+    check("clic en vacío reproduce", sim.app.playing != playing0 && sim.app.selected.contains(&id) == sel0);
+    sim.button(true);
+    sim.button(false);
+    sim.frame(Vec::new());
+    check("otro clic en vacío pausa", sim.app.playing == playing0);
+
+    // 2) Clic en el clip: lo elige, no toca el cuadro ni el deshacer ni la reproducción.
+    sim.app.selected.clear();
+    sim.frame(Vec::new());
+    sim.move_to(clip_pt);
+    sim.button(true);
+    sim.frame(Vec::new());
+    let chosen_now = sim.app.selected.contains(&id);
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check(
+        "clic en el clip lo elige y nada más",
+        chosen_now
+            && sim.app.selected.contains(&id)
+            && sim.app.playing == playing0
+            && frame_of(&sim, id) == Some(Frame::default())
+            && sim.app.undo.len() == base_undo
+            && sim.app.frame_drag.is_none(),
+    );
+    // Un micro-movimiento de 2 puntos (menos que el umbral) tampoco cambia nada.
+    sim.move_to(clip_pt);
+    sim.button(true);
+    sim.move_to(clip_pt + egui::vec2(2.0, 0.0));
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check(
+        "un micro-movimiento de 2 puntos no es arrastre",
+        frame_of(&sim, id) == Some(Frame::default()) && sim.app.undo.len() == base_undo && sim.app.playing == playing0 && sim.app.frame_drag.is_none(),
+    );
+
+    // 3) Ctrl+Z mientras se arrastra no deshace: el atajo queda bloqueado; al soltar queda un paso.
+    sim.move_to(clip_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(clip_pt + egui::vec2(40.0 * k as f32 / 12.0, 0.0));
+    }
+    sim.frame(Vec::new());
+    let active_ok = sim.app.frame_drag.as_ref().is_some_and(|d| d.active);
+    let changed_ok = frame_of(&sim, id) != Some(Frame::default());
+    sim.key("ctrl+z");
+    let guarded = sim.app.undo.len() == base_undo && frame_of(&sim, id) != Some(Frame::default());
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check(
+        "ctrl+z durante el arrastre no deshace",
+        active_ok && changed_ok && guarded && sim.app.undo.len() == base_undo + 1 && sim.app.frame_drag.is_none(),
+    );
+    sim.key("ctrl+z");
+    check("y después deshace todo", frame_of(&sim, id) == Some(Frame::default()) && sim.app.undo.len() == base_undo);
+
+    // 4) Mover: el offset va en fracciones del lienzo (40 y -20 puntos de pantalla), la escala no cambia.
+    sim.drag(clip_pt, egui::vec2(40.0, -20.0), 12);
+    let f = frame_of(&sim, id).unwrap_or_default();
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let ok = near(f.offset[0], 40.0 / (l.scale * l.cw)) && near(f.offset[1], -20.0 / (l.scale * l.ch)) && f.scale == [1.0, 1.0];
+    let ok = ok && sim.app.selected.contains(&id) && sim.app.undo.len() == base_undo + 1 && sim.app.frame_drag.is_none();
+    check("arrastrar el cuerpo mueve el encuadre", ok);
+    sim.key("ctrl+z");
+    check("y deshacer lo devuelve al centro", frame_of(&sim, id) == Some(Frame::default()) && sim.app.undo.len() == base_undo);
+
+    // 5) El clamp: por lejos que se arrastre queda una franja visible de KEEP_VISIBLE (o menos si el clip es chico).
+    let keep = |full_w: f32, full_h: f32, k: f32, axis: usize| {
+        let (full, side) = if axis == 0 { (full_w, l.cw) } else { (full_h, l.ch) };
+        full.min(KEEP_VISIBLE / k).min(side / 2.0)
+    };
+    let mut clamp_ok = true;
+    for (delta, axis) in [((-5000.0, 0.0), 0usize), ((5000.0, 0.0), 0), ((0.0, -5000.0), 1), ((0.0, 5000.0), 1)] {
+        sim.drag(clip_pt, egui::vec2(delta.0, delta.1), 6);
+        let b = bounds_of(&sim, id, &l);
+        let full_w = b[2] - b[0];
+        let full_h = b[3] - b[1];
+        let k = keep(full_w, full_h, l.scale, axis);
+        let vis = if axis == 0 { b[2].min(l.cw) - b[0].max(0.0) } else { b[3].min(l.ch) - b[1].max(0.0) };
+        clamp_ok &= vis + 0.01 >= k;
+        sim.key("ctrl+z");
+    }
+    check("por lejos que se corra queda una franja visible", clamp_ok);
+
+    // 6) Esc cancela sin dejar paso; Enter confirma con un solo paso.
+    sim.move_to(clip_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(clip_pt + egui::vec2(60.0 * k as f32 / 12.0, 0.0));
+    }
+    sim.frame(Vec::new());
+    let was_active = sim.app.frame_drag.as_ref().is_some_and(|d| d.active) && frame_of(&sim, id) != Some(Frame::default());
+    sim.key("escape");
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check(
+        "Esc cancela el arrastre",
+        was_active && frame_of(&sim, id) == Some(Frame::default()) && sim.app.frame_drag.is_none() && sim.app.undo.len() == base_undo && sim.app.playing == playing0,
+    );
+    // Enter con el mouse aún apretado: confirma con un solo paso y el soltar no agrega otro ni reproduce.
+    sim.move_to(clip_pt);
+    sim.button(true);
+    for k in 1..=12 {
+        sim.move_to(clip_pt + egui::vec2(60.0 * k as f32 / 12.0, 0.0));
+    }
+    sim.frame(Vec::new());
+    let holding = sim.app.frame_drag.as_ref().is_some_and(|d| d.active) && frame_of(&sim, id) != Some(Frame::default()) && sim.app.undo.len() == base_undo;
+    sim.key("enter");
+    let f = frame_of(&sim, id).unwrap_or_default();
+    let confirmed = sim.app.undo.len() == base_undo + 1 && sim.app.frame_drag.is_none() && near(f.offset[0], 60.0 / (l.scale * l.cw));
+    sim.button(false);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    check(
+        "Enter confirma el arrastre",
+        holding && confirmed && sim.app.undo.len() == base_undo + 1 && sim.app.playing == playing0,
+    );
+    sim.key("ctrl+z");
+    check(
+        "y deshacer lo borra sin pasos de más",
+        frame_of(&sim, id) == Some(Frame::default()) && sim.app.undo.len() == base_undo,
+    );
+
+    // FASE 4
+    // A) Las 8 agarraderas del clip llenando el lienzo; el borde derecho crece hacia la derecha anclando el izquierdo.
+    let handle_at = |l: &TestCanvasLayout, e: [bool; 4]| l.handles.iter().find(|(_, he)| *he == e).map(|(p, _)| *p);
+    check("el clip llenando el lienzo tiene sus 8 agarraderas", l.handles.len() == 8);
+    let h = handle_at(&l, [false, false, true, false]).expect("sin agarradera derecha");
+    sim.drag(h, egui::vec2(40.0, 0.0), 12);
+    let f = frame_of(&sim, id).unwrap_or_default();
+    let b = bounds_of(&sim, id, &l);
+    let ok = near(f.scale[0], 1.0 + 40.0 / (l.scale * l.cw)) && f.scale[1] == 1.0 && near(b[0], 0.0) && near(b[2], l.cw + 40.0 / l.scale) && near(f.offset[0], 40.0 / (l.scale * l.cw) / 2.0) && f.offset[1] == 0.0 && sim.app.undo.len() == base_undo + 1;
+    check("el borde derecho agranda anclando el izquierdo", ok);
+    sim.key("ctrl+z");
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    // B) La esquina de arriba a la izquierda crece en los dos ejes anclando la de abajo a la derecha.
+    if let Some(h) = handle_at(&l, [true, true, false, false]) {
+        sim.drag(h, egui::vec2(-30.0, -18.0), 12);
+        let f = frame_of(&sim, id).unwrap_or_default();
+        let b = bounds_of(&sim, id, &l);
+        let ok = near(f.scale[0], 1.0 + 30.0 / (l.scale * l.cw)) && near(f.scale[1], 1.0 + 18.0 / (l.scale * l.ch)) && near(b[2], l.cw) && near(b[3], l.ch) && f.offset[1] < 0.0 && sim.app.undo.len() == base_undo + 1;
+        check("la esquina agranda los dos ejes anclando la opuesta", ok);
+        sim.key("ctrl+z");
+    } else {
+        check("la esquina agranda los dos ejes anclando la opuesta", false);
+    }
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+
+    // C) El clamp de escala en los bordes.
+    let mut clamp_ok = true;
+    {
+        let mut edge = |sim: &mut SimCanvas, e: [bool; 4], delta: egui::Vec2, want: (f32, f32), anchor: (usize, f32)| {
+            let Some(h) = handle_at(&canvas_layout(sim), e) else {
+                clamp_ok = false;
+                return;
+            };
+            sim.drag(h, delta, 6);
+            let f = frame_of(sim, id).unwrap_or_default();
+            let b = bounds_of(sim, id, &canvas_layout(sim));
+            let ok = (f.scale[0] - want.0).abs() < 1e-5 || (f.scale[1] - want.1).abs() < 1e-5;
+            let ok = ok && (b[anchor.0] - anchor.1).abs() < 0.05;
+            if !ok {
+                println!("      borde {e:?} {delta:?}: scale {:?} bounds {b:?}", f.scale);
+            }
+            clamp_ok &= ok;
+            sim.key("ctrl+z");
+            sim.frame(Vec::new());
+            sim.frame(Vec::new());
+        };
+        edge(&mut sim, [false, false, true, false], egui::vec2(6000.0, 0.0), (SCALE_MAX, 0.0), (0, 0.0));
+        edge(&mut sim, [true, false, false, false], egui::vec2(2000.0, 0.0), (SCALE_MIN, 0.0), (2, l.cw));
+        edge(&mut sim, [false, false, true, false], egui::vec2(-2000.0, 0.0), (SCALE_MIN, 0.0), (0, 0.0));
+        edge(&mut sim, [true, false, false, false], egui::vec2(-6000.0, 0.0), (SCALE_MAX, 0.0), (2, l.cw));
+        edge(&mut sim, [false, false, false, true], egui::vec2(0.0, 6000.0), (0.0, SCALE_MAX), (1, 0.0));
+        // Encoger desde arriba con el borde inferior anclado en el del lienzo: el mínimo pasa a ser la franja
+        // visible (KEEP_VISIBLE), no SCALE_MIN.
+        edge(
+            &mut sim,
+            [false, true, false, false],
+            egui::vec2(0.0, 2000.0),
+            (0.0, (KEEP_VISIBLE / l.scale) / l.ch),
+            (3, l.ch),
+        );
+    }
+    check("la escala se clampea en los bordes", clamp_ok);
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+
+    // D) Un clip al doble: sin agarraderas (todo borde queda afuera) y arrastrando el cuerpo no cambia la escala;
+    // con una parte afuera, solo el borde que queda adentro es agarrable.
+    sim.app.set_frame(id, Frame { scale: [2.0, 2.0], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    let f = frame_of(&sim, id).unwrap_or_default();
+    let p = f.place((tex.x, tex.y), (l.cw, l.ch)).unwrap_or(Placed { dst: [0.0; 4], uv: [[0.0; 2]; 4] });
+    let near_uv = |a: [[f32; 2]; 4], b: [[f32; 2]; 4]| (0..4).all(|i| near(a[i][0], b[i][0]) && near(a[i][1], b[i][1]));
+    let ok = p.dst == [0.0, 0.0, l.cw, l.ch]
+        && near_uv(p.uv, [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]])
+        && l.handles.is_empty();
+    check("al doble llena el lienzo con uv del centro y sin agarraderas", ok);
+    sim.drag(clip_pt, egui::vec2(10.0, 0.0), 6);
+    let f = frame_of(&sim, id).unwrap_or_default();
+    check(
+        "arrastrar el cuerpo al doble conserva la escala",
+        near(f.offset[0], 10.0 / (l.scale * l.cw)) && f.scale == [2.0, 2.0] && sim.app.undo.len() == base_undo + 1,
+    );
+    sim.key("ctrl+z");
+    sim.app.set_frame(id, Frame { offset: [0.75, 0.0], scale: [2.0, 2.0], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let l = canvas_layout(&sim);
+    // El borde izquierdo del recuadro (a 480 px del lienzo) es la única agarradera que quedó adentro.
+    let b_full = frame_of(&sim, id).unwrap_or_default().bounds((tex.x, tex.y), (l.cw, l.ch)).unwrap_or_default();
+    let want = Pos2::new(l.canvas.min.x + b_full[0] * l.scale, l.canvas.center().y);
+    let only_left = l.handles.len() == 1 && l.handles[0].1 == [true, false, false, false] && (l.handles[0].0 - want).length() < 0.5;
+    if only_left {
+        sim.drag(l.handles[0].0, egui::vec2(20.0, 0.0), 6);
+        let f = frame_of(&sim, id).unwrap_or_default();
+        let b = bounds_of(&sim, id, &l);
+        let ok = near(f.scale[0], 2.0 - 20.0 / (l.scale * l.cw)) && f.scale[1] == 2.0 && near(b[2], 2.25 * l.cw) && f.offset[1] == 0.0 && sim.app.undo.len() == base_undo + 1;
+        check("solo el borde adentro del lienzo es agarrable", ok);
+        sim.key("ctrl+z");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        // Encoger fuerte con el borde derecho anclado afuera del lienzo: queda una franja visible de KEEP_VISIBLE.
+        let l2 = canvas_layout(&sim);
+        if let Some(h) = handle_at(&l2, [true, false, false, false]) {
+            let f0 = frame_of(&sim, id).unwrap_or_default();
+            let b0 = f0.bounds((tex.x, tex.y), (l2.cw, l2.ch)).unwrap_or_default();
+            let fw0 = b0[2] - b0[0];
+            let kx = fw0.min(KEEP_VISIBLE / l2.scale).min(l2.cw / 2.0);
+            sim.drag(h, egui::vec2(600.0, 0.0), 6);
+            let b = bounds_of(&sim, id, &l2);
+            let vis = b[2].min(l2.cw) - b[0].max(0.0);
+            if vis + 0.05 < kx {
+                println!("      encoger fuerte: bounds {b:?}, visible {vis}, mínimo {kx}");
+            }
+            check("encoger con el ancla afuera deja una franja visible", vis + 0.05 >= kx);
+            sim.key("ctrl+z");
+            sim.frame(Vec::new());
+            sim.frame(Vec::new());
+        } else {
+            check("encoger con el ancla afuera deja una franja visible", false);
+        }
+    } else {
+        println!("      handles: {:?}", l.handles);
+        check("solo el borde adentro del lienzo es agarrable", false);
+    }
+    sim.app.set_frame(id, Frame::default());
+    sim.frame(Vec::new());
+
+    // E) Recortar convive con el encuadre: se aplica o se cancela sin tocar offset ni escala.
+    sim.app.set_frame(id, Frame { offset: [0.1, -0.05], scale: [1.2, 0.8], ..Frame::default() });
+    sim.frame(Vec::new());
+    sim.frame(Vec::new());
+    let before = frame_of(&sim, id).unwrap_or_default();
+    // Con el mouse apretado sobre el clip (arrastre pendiente), entrar al recorte limpia el arrastre.
+    sim.move_to(clip_pt);
+    sim.button(true);
+    sim.app.start_crop();
+    sim.frame(Vec::new());
+    check(
+        "entrar al recorte limpia el arrastre pendiente",
+        sim.app.frame_drag.is_none() && sim.app.crop.is_some(),
+    );
+    sim.button(false);
+    sim.frame(Vec::new());
+    let mut crop_ready = false;
+    for _ in 0..20 {
+        sim.frame(Vec::new());
+        if canvas_layout(&sim).crop_img.is_some() && canvas_layout(&sim).crop_shown.is_some() {
+            crop_ready = true;
+            break;
+        }
+    }
+    check("el recorte muestra su recuadro", crop_ready);
+    let cl = canvas_layout(&sim);
+    if let Some(shown) = cl.crop_shown {
+        sim.drag(shown.left_top(), egui::vec2(40.0, 25.0), 6);
+        sim.key("enter");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        let f = frame_of(&sim, id).unwrap_or_default();
+        check(
+            "el recorte aplica y conserva el encuadre",
+            sim.app.crop.is_none() && f.crop != [0.0, 0.0, 1.0, 1.0] && f.offset == before.offset && f.scale == before.scale && sim.app.undo.len() == base_undo + 1,
+        );
+        sim.key("ctrl+z");
+        sim.frame(Vec::new());
+    } else {
+        check("el recorte muestra su recuadro", false);
+    }
+    let before2 = frame_of(&sim, id).unwrap_or_default();
+    let undo2 = sim.app.undo.len();
+    sim.app.start_crop();
+    let mut crop_ready = false;
+    for _ in 0..20 {
+        sim.frame(Vec::new());
+        if canvas_layout(&sim).crop_shown.is_some() {
+            crop_ready = true;
+            break;
+        }
+    }
+    if crop_ready {
+        let cl = canvas_layout(&sim);
+        let shown = cl.crop_shown.expect("sin recuadro");
+        sim.drag(shown.left_top(), egui::vec2(30.0, 20.0), 6);
+        sim.key("escape");
+        sim.frame(Vec::new());
+        sim.frame(Vec::new());
+        let f = frame_of(&sim, id).unwrap_or_default();
+        check(
+            "cancelar el recorte no cambia nada",
+            sim.app.crop.is_none() && f == before2 && sim.app.undo.len() == undo2,
+        );
+    } else {
+        check("cancelar el recorte no cambia nada", false);
+    }
+
+    failed.min(1)
+}
+
 /// Un paso de `CLIPPY_TEST_POINTER`.
 #[derive(Clone)]
 enum Step {
@@ -508,6 +977,8 @@ pub fn test_cli(args: &[String]) -> i32 {
     let _mf = Mf::init();
     match args.first().map(|s| s.as_str()) {
         Some("--test-ui") => test_ui(&args[1..]),
+        Some("--test-layout") => test_layout(),
+        Some("--test-canvas") => test_canvas(Path::new(&args[1])),
         Some("--test-export") => {
             let out = PathBuf::from(&args[1]);
             let tracks = parts(&args[2..]);
@@ -1082,11 +1553,250 @@ fn test_session(clip: &Path) -> i32 {
     );
     let _ = std::fs::remove_dir_all(&lib);
 
+    // Posición y tamaño del encuadre (offset/escala del frame): viajan en session.json, un JSON viejo sin
+    // esas claves las completa a los valores neutros, y el deshacer los trata como un solo cambio.
+    let mut s = open(None);
+    let Some(vt) = s.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal && !t.clips.is_empty()) else { panic!("sin pieza de video para la prueba") };
+    let id = s.tracks[vt].clips[0].id;
+    s.select_only(id);
+    s.edit_frame(|f| f.offset = [0.25, -0.125]);
+    s.edit_frame(|f| f.scale = [1.5, 0.75]);
+    s.save_session();
+    let frames: Vec<(u64, [f32; 2], [f32; 2])> = s.tracks.iter().flat_map(|t| t.clips.iter()).map(|p| (p.id, p.frame.offset, p.frame.scale)).collect();
+    drop(s);
+    let r = open(None);
+    check(
+        "el encuadre viaja en session.json",
+        r.tracks.iter().flat_map(|t| t.clips.iter()).all(|p| {
+            frames.iter().filter(|(id2, _, _)| *id2 == p.id).all(|(_, o, sc)| (p.frame.offset[0] - o[0]).abs() < 1e-3 && (p.frame.offset[1] - o[1]).abs() < 1e-3 && (p.frame.scale[0] - sc[0]).abs() < 1e-3 && (p.frame.scale[1] - sc[1]).abs() < 1e-3)
+        }),
+    );
+    // Como lo guardaba la versión vieja: sin "offset" ni "scale" en ningún frame. Reabrir los completa
+    // a neutros sin perder piezas.
+    let n3 = pieces(&r).len();
+    let mut j: serde_json::Value = serde_json::from_str(&saved()).unwrap();
+    fn sin_encuadre(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.remove("offset");
+                m.remove("scale");
+                for (_, x) in m.iter_mut() {
+                    sin_encuadre(x);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for x in a {
+                    sin_encuadre(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    sin_encuadre(&mut j);
+    std::fs::write(&file, j.to_string()).unwrap();
+    drop(r);
+    let r2 = open(None);
+    check(
+        "el JSON viejo vuelve con offset [0,0] y escala [1,1]",
+        pieces(&r2).len() == n3
+            && r2.tracks.iter().flat_map(|t| t.clips.iter()).all(|p| p.frame == Frame::default()),
+    );
+    // Deshacer con el encuadre: un edit_frame es un paso (undo lo restaura, redo lo re-aplica); los
+    // escritos continuos (set_frame) no tocan deshacer hasta que record(before) anota un solo paso.
+    let mut f = r2.find(id).map(|(ti, i)| r2.tracks[ti].clips[i].frame).unwrap_or_default();
+    f.offset = [0.5, 0.0];
+    let mut u = r2;
+    u.select_only(id);
+    let original = u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame).unwrap();
+    u.edit_frame(|fr| *fr = f);
+    u.undo();
+    let back = u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame).unwrap();
+    check("después de cambiar el encuadre, deshacer lo restaura", back == original);
+    u.redo();
+    let again = u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame).unwrap();
+    check("y rehícer lo re-aplica", again == f);
+    let steps = u.undo.len();
+    let mut f2 = f;
+    f2.offset = [0.6, 0.0];
+    for _ in 0..5 {
+        u.set_frame(id, f2);
+    }
+    check("los escritos continuos no tocan deshacer", u.undo.len() == steps && u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame).unwrap() == f2);
+    let before = u.snapshot();
+    let mut f3 = f2;
+    f3.offset = [0.7, 0.0];
+    u.set_frame(id, f3);
+    u.record(before);
+    check("record(before) anota un solo paso", u.undo.len() == steps + 1);
+    u.undo();
+    check("y deshacer lo devuelve al antes", u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame).unwrap() == f2);
+    // Resets: centrar, tamaño 1× y restablecer la imagen, cada uno un paso de deshacer.
+    let mut f4 = f2;
+    f4.offset = [0.3, 0.2];
+    f4.scale = [2.0, 2.0];
+    u.set_frame(id, f4);
+    u.record(u.snapshot());
+    u.edit_frame(|fr| fr.offset = [0.0, 0.0]);
+    check(
+        "centrar deja el offset en [0,0] y suma un paso",
+        u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame.offset) == Some([0.0, 0.0]) && u.undo.len() == steps + 2,
+    );
+    u.edit_frame(|fr| fr.scale = [1.0, 1.0]);
+    check(
+        "tamaño 1× deja la escala en [1,1] y suma un paso",
+        u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame.scale) == Some([1.0, 1.0]) && u.undo.len() == steps + 3,
+    );
+    u.edit_frame(|fr| *fr = Frame::default());
+    check("restablecer la imagen deja el frame default", u.find(id).map(|(ti, i)| u.tracks[ti].clips[i].frame) == Some(Frame::default()));
+    drop(u);
+    // La pista de cámara: su frame no se toca ni por set_frame ni por edit_frame con ella elegida, ni
+    // suman deshacer.
+    let mut k = open(None);
+    let cam_id = k.tracks.iter().filter(|t| t.role == TrackRole::Camera).flat_map(|t| t.clips.iter()).next().map(|p| p.id);
+    let Some(cam_id) = cam_id else { panic!("sin pieza de cámara para la prueba") };
+    let cam_before = k.find(cam_id).map(|(ti, i)| k.tracks[ti].clips[i].frame).unwrap();
+    let steps = k.undo.len();
+    k.set_frame(cam_id, Frame { offset: [0.25, 0.0], scale: [2.0, 2.0], ..Frame::default() });
+    check(
+        "set_frame no toca la pieza de cámara",
+        k.find(cam_id).map(|(ti, i)| k.tracks[ti].clips[i].frame) == Some(cam_before) && k.undo.len() == steps,
+    );
+    k.select_only(cam_id);
+    k.edit_frame(|fr| fr.offset = [0.25, 0.0]);
+    check(
+        "edit_frame con la cámara elegida no toca nada",
+        k.find(cam_id).map(|(ti, i)| k.tracks[ti].clips[i].frame) == Some(cam_before) && k.undo.len() == steps,
+    );
+    drop(k);
+
     // Un JSON roto: arranca vacío y lo anota en clippy.log.
     let _ = std::fs::write(&file, "{roto");
     let f = open(None);
     let log = std::fs::read_to_string(crate::log::app_dir().join("clippy.log")).unwrap_or_default();
     check("con el JSON roto arranca vacío", f.is_empty() && f.message.is_none());
     check("y lo anota en clippy.log", log.contains("session.json no se entiende"));
+    failed.min(1)
+}
+
+/// `--test-layout`: asserts puros de la geometría de `Frame` (encaje, offset, escala, recorte y giro),
+/// de serde (JSON viejo y round-trip) y de la copia sin recodificar. Sin ventana ni archivos.
+fn test_layout() -> i32 {
+    use super::media::{SCALE_MAX, SCALE_MIN};
+    let mut failed = 0;
+    let mut check = |what: &str, ok: bool| {
+        println!("{} {what}", if ok { "OK   " } else { "FALLA" });
+        failed += !ok as i32;
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let near2 = |a: [f32; 2], b: [f32; 2]| near(a[0], b[0]) && near(a[1], b[1]);
+    let near4 = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b.iter()).all(|(x, y)| near(*x, *y));
+    let near_uv = |a: [[f32; 2]; 4], b: [[f32; 2]; 4]| (0..4).all(|i| near2(a[i], b[i]));
+    let uv_full = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+    // 1) Default: en un lienzo el doble de ancho, entera y centrada.
+    let d = Frame::default();
+    let (src, canvas) = ((100.0, 100.0), (200.0, 100.0));
+    check("fit_size default entera cuadrada", d.fit_size(src, canvas) == Some((100.0, 100.0)));
+    let p = d.place(src, canvas).unwrap();
+    check("default place centrada", near4(p.dst, [50.0, 0.0, 150.0, 100.0]) && near_uv(p.uv, uv_full));
+
+    // 2) Offset y escala en fracciones del lienzo: la mitad, corrida a la derecha y arriba.
+    let f = Frame { offset: [0.25, -0.2], scale: [0.5, 0.5], ..Frame::default() };
+    let s = (1920.0, 1080.0);
+    check("fit_size coincide con el lienzo", d.fit_size(s, s) == Some(s));
+    check("fit_size con escala no cambia la base", f.fit_size(s, s) == Some(s));
+    check("bounds a media escala corrida", f.bounds(s, s).is_some_and(|b| near4(b, [960.0, 54.0, 1920.0, 594.0])));
+    check("place ídem, uv completa", f.place(s, s).is_some_and(|p| near4(p.dst, [960.0, 54.0, 1920.0, 594.0]) && near_uv(p.uv, uv_full)));
+
+    // 3) El offset es fracción del lienzo: en un lienzo del doble, el encuadre escala igual.
+    check("offset normalizado por lienzo", f.place(s, (3840.0, 2160.0)).is_some_and(|p| near4(p.dst, [1920.0, 108.0, 3840.0, 1188.0]) && near_uv(p.uv, f.place(s, s).unwrap().uv)));
+
+    // 4) Un clip corrido que se sale del lienzo: dst recortado y uv de la parte visible; del todo afuera, None.
+    let f = Frame { offset: [0.6, 0.0], ..Frame::default() };
+    check("bounds afuera a la derecha", f.bounds(src, canvas).is_some_and(|b| near4(b, [170.0, 0.0, 270.0, 100.0])));
+    check("place recorta al lienzo", f.place(src, canvas).is_some_and(|p| near4(p.dst, [170.0, 0.0, 200.0, 100.0])));
+    check("uv de la parte visible", f.place(src, canvas).is_some_and(|p| near_uv(p.uv, [[0.0, 0.0], [0.3, 0.0], [0.3, 1.0], [0.0, 1.0]])));
+    check("muy corrido a la derecha, nada visible", Frame { offset: [2.0, 0.0], ..Frame::default() }.place(src, canvas).is_none());
+    check("muy corrido a la izquierda, nada visible", Frame { offset: [-2.0, 0.0], ..Frame::default() }.place(src, canvas).is_none());
+    check("muy corrido abajo, nada visible", Frame { offset: [0.0, 2.0], ..Frame::default() }.place(src, canvas).is_none());
+
+    // 5) La escala se clampea entre SCALE_MIN y SCALE_MAX (0 y 100 inclusive).
+    let f = Frame { scale: [100.0, 0.0], ..Frame::default() };
+    check("escala 100 y 0 se clampean", f.safe_scale() == [SCALE_MAX, SCALE_MIN]);
+    check("ancho clamp alto mínimo", f.place(src, canvas).is_some_and(|p| near4(p.dst, [0.0, 47.5, 200.0, 52.5])));
+    check("uv de franja horizontal", f.place(src, canvas).is_some_and(|p| near_uv(p.uv, [[0.375, 0.0], [0.625, 0.0], [0.625, 1.0], [0.375, 1.0]])));
+    let f = Frame { scale: [0.0, 100.0], ..Frame::default() };
+    check("bounds franja vertical", f.bounds(src, canvas).is_some_and(|b| near4(b, [97.5, -350.0, 102.5, 450.0])));
+    check("uv de franja vertical", f.place(src, canvas).is_some_and(|p| near4(p.dst, [97.5, 0.0, 102.5, 100.0]) && near_uv(p.uv, [[0.0, 0.4375], [1.0, 0.4375], [1.0, 0.5625], [0.0, 0.5625]])));
+
+    // 6) NaN e inf no rompen nada: caen a los valores seguros.
+    let f = Frame { offset: [f32::NAN, f32::INFINITY], scale: [f32::NAN, f32::NEG_INFINITY], ..Frame::default() };
+    check("no finitos caen a valores seguros", f.safe_offset() == [0.0, 0.0] && f.safe_scale() == [1.0, 1.0]);
+    check("place sin pánico es la centrada", match (f.place(src, canvas), d.place(src, canvas)) {
+        (Some(a), Some(b)) => near4(a.dst, b.dst) && near_uv(a.uv, b.uv),
+        (None, None) => true,
+        _ => false,
+    });
+
+    // 7) Llenar y estirar.
+    let f = Frame { sizing: Sizing::Fill, ..Frame::default() };
+    check("fill llena el lienzo", f.fit_size(src, canvas) == Some((200.0, 200.0)));
+    check("fill recorta arriba y abajo", f.place(src, canvas).is_some_and(|p| near4(p.dst, [0.0, 0.0, 200.0, 100.0]) && near_uv(p.uv, [[0.0, 0.25], [1.0, 0.25], [1.0, 0.75], [0.0, 0.75]])));
+    let f = Frame { sizing: Sizing::Stretch, ..Frame::default() };
+    check("stretch toma la forma del lienzo", f.fit_size(src, canvas) == Some(canvas) && f.place(src, canvas).is_some_and(|p| near_uv(p.uv, uv_full)));
+
+    // 8) Con recorte y giro, la uv coincide con lo que dice uv_at y src_rect.
+    let f = Frame { turns: 1, flip: true, crop: [0.0, 0.0, 0.5, 1.0], offset: [0.25, 0.0], scale: [2.0, 1.0], ..Frame::default() };
+    if let Some(p) = f.place(src, canvas) {
+        check("uv_at coincide con las esquinas", near2(p.uv_at(0.0, 0.0), p.uv[0]) && near2(p.uv_at(1.0, 0.0), p.uv[1]) && near2(p.uv_at(1.0, 1.0), p.uv[2]) && near2(p.uv_at(0.0, 1.0), p.uv[3]));
+        check("src_rect cubre la uv", {
+            let r = p.src_rect();
+            p.uv.iter().all(|u| u[0] >= r[0] - 1e-3 && u[0] <= r[2] + 1e-3 && u[1] >= r[1] - 1e-3 && u[1] <= r[3] + 1e-3)
+        });
+    } else {
+        check("uv_at coincide con las esquinas", false);
+    }
+
+    // 9) is_plain: solo lo que no mueve ni escala la imagen.
+    check("default es plain", d.is_plain());
+    check("con offset no es plain", !Frame { offset: [0.25, 0.0], ..Frame::default() }.is_plain());
+    check("con escala no es plain", !Frame { scale: [1.5, 1.5], ..Frame::default() }.is_plain());
+    check("llenar con forma igual sigue plain", Frame { sizing: Sizing::Fill, ..Frame::default() }.is_plain());
+    check("girada no es plain", !Frame { turns: 1, ..Frame::default() }.is_plain());
+    check("recortada no es plain", !Frame { crop: [0.0, 0.0, 0.5, 1.0], ..Frame::default() }.is_plain());
+
+    // 10) Serde: un JSON viejo (sin offset/escala) completa los defaults, y el nuevo viaja y vuelve igual.
+    let old = serde_json::from_str::<Frame>(r#"{"turns":1,"flip":true,"crop":[0.0,0.0,0.5,1.0],"sizing":"Whole"}"#).unwrap();
+    check("JSON viejo completa offset y escala", old == Frame { turns: 1, flip: true, crop: [0.0, 0.0, 0.5, 1.0], ..Frame::default() });
+    let f = Frame { turns: 2, flip: false, crop: [0.25, 0.0, 0.75, 1.0], sizing: Sizing::Fill, offset: [0.1, -0.3], scale: [1.5, 0.25] };
+    check("round-trip con los campos nuevos", serde_json::from_str::<Frame>(&serde_json::to_string(&f).unwrap()).unwrap() == f);
+
+    // 11) Copia sin recodificar: con offset o escala hay que recodificar; con la cámara, también.
+    let clip = |frame: Frame| Clip {
+        id: 1,
+        path: PathBuf::from("clip.mp4"),
+        start: 0,
+        len: 10_000_000,
+        src_in: 0,
+        speed: 1.0,
+        fade: (0, 0),
+        xfade: (0, 0),
+        gain: 1.0,
+        curves: Default::default(),
+        frame,
+    };
+    let edit = |frame: Frame, cam: bool| Edit {
+        video: vec![vec![clip(frame)]],
+        audio: Vec::new(),
+        cam_clips: if cam { vec![clip(Frame::default())] } else { Default::default() },
+        ratio: None,
+        cam: cam.then(media::Overlay::new),
+    };
+    check("plain y sin cámara: copia", edit(Frame::default(), false).copy_parts((1920, 1080)).is_some());
+    check("con offset: no copia", edit(Frame { offset: [0.25, 0.0], ..Frame::default() }, false).copy_parts((1920, 1080)).is_none());
+    check("con escala: no copia", edit(Frame { scale: [1.5, 1.5], ..Frame::default() }, false).copy_parts((1920, 1080)).is_none());
+    check("llenar con forma igual: copia", edit(Frame { sizing: Sizing::Fill, ..Frame::default() }, false).copy_parts((1920, 1080)).is_some());
+    check("con cámara: no copia", edit(Frame::default(), true).copy_parts((1920, 1080)).is_none());
+
     failed.min(1)
 }

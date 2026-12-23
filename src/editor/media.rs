@@ -265,8 +265,13 @@ pub enum Sizing {
     Stretch,
 }
 
-/// Cómo se ve la imagen de una pieza: girada, espejada, recortada y cómo ocupa el lienzo.
+/// Escala mínima y máxima (multiplicador del tamaño base del encaje).
+pub const SCALE_MIN: f32 = 0.05;
+pub const SCALE_MAX: f32 = 8.0;
+
+/// Cómo se ve la imagen de una pieza: girada, espejada, recortada, cómo ocupa el lienzo y dónde, a qué tamaño.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Frame {
     /// Cuartos de vuelta en el sentido del reloj (0 a 3).
     pub turns: u8,
@@ -275,11 +280,16 @@ pub struct Frame {
     /// Lo que se ve del cuadro del archivo, de 0 a 1: izquierda, arriba, derecha, abajo.
     pub crop: [f32; 4],
     pub sizing: Sizing,
+    /// Desplazamiento del centro del recuadro respecto del centro del lienzo, en fracciones del lienzo:
+    /// x positivo a la derecha, y positivo hacia abajo. [0, 0] = centrado.
+    pub offset: [f32; 2],
+    /// Multiplicador del tamaño base que da `sizing`: [ancho, alto]. [1, 1] = tamaño base.
+    pub scale: [f32; 2],
 }
 
 impl Default for Frame {
     fn default() -> Self {
-        Frame { turns: 0, flip: false, crop: [0.0, 0.0, 1.0, 1.0], sizing: Sizing::Whole }
+        Frame { turns: 0, flip: false, crop: [0.0, 0.0, 1.0, 1.0], sizing: Sizing::Whole, offset: [0.0, 0.0], scale: [1.0, 1.0] }
     }
 }
 
@@ -351,21 +361,51 @@ impl Frame {
         }
     }
 
-    /// Dónde va, en un lienzo de `canvas` px, la imagen de un archivo de `src` px: centrada, entera, llenándolo o estirada.
-    /// Solo la parte que queda adentro del lienzo; None si no se ve nada.
-    pub fn place(&self, src: (f32, f32), canvas: (f32, f32)) -> Option<Placed> {
+    /// Desplazamiento sanitizado: lo no finito cae a 0 (centrado).
+    pub fn safe_offset(&self) -> [f32; 2] {
+        [if self.offset[0].is_finite() { self.offset[0] } else { 0.0 }, if self.offset[1].is_finite() { self.offset[1] } else { 0.0 }]
+    }
+
+    /// Escala sanitizada: lo no finito cae a 1 y lo finito queda entre [`SCALE_MIN`] y [`SCALE_MAX`].
+    pub fn safe_scale(&self) -> [f32; 2] {
+        [
+            if self.scale[0].is_finite() { self.scale[0].clamp(SCALE_MIN, SCALE_MAX) } else { 1.0 },
+            if self.scale[1].is_finite() { self.scale[1].clamp(SCALE_MIN, SCALE_MAX) } else { 1.0 },
+        ]
+    }
+
+    /// Tamaño base (px del lienzo) que ocupa la imagen según `sizing`, antes de `scale`.
+    pub fn fit_size(&self, src: (f32, f32), canvas: (f32, f32)) -> Option<(f32, f32)> {
         let (vw, vh) = self.view_size(src);
         if vw < 1.0 || vh < 1.0 {
             return None;
         }
         let (sx, sy) = (canvas.0 / vw, canvas.1 / vh);
-        let (dw, dh) = match self.sizing {
+        Some(match self.sizing {
             Sizing::Whole => (vw * sx.min(sy), vh * sx.min(sy)),
             Sizing::Fill => (vw * sx.max(sy), vh * sx.max(sy)),
             Sizing::Stretch => canvas,
-        };
-        let (x0, y0) = ((canvas.0 - dw) / 2.0, (canvas.1 - dh) / 2.0);
-        let (l, t, r, b) = (x0.max(0.0), y0.max(0.0), (x0 + dw).min(canvas.0), (y0 + dh).min(canvas.1));
+        })
+    }
+
+    /// Rectángulo completo (px del lienzo; puede salirse del lienzo) donde cae la imagen, con el offset
+    /// del centro y el multiplicador de tamaño aplicados.
+    pub fn bounds(&self, src: (f32, f32), canvas: (f32, f32)) -> Option<[f32; 4]> {
+        let (bw, bh) = self.fit_size(src, canvas)?;
+        let [ox, oy] = self.safe_offset();
+        let [sx, sy] = self.safe_scale();
+        let (dw, dh) = (bw * sx, bh * sy);
+        let (cx, cy) = (canvas.0 / 2.0 + ox * canvas.0, canvas.1 / 2.0 + oy * canvas.1);
+        Some([cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0])
+    }
+
+    /// Dónde va, en un lienzo de `canvas` px, la imagen de un archivo de `src` px: centrada (o corrida por
+    /// `offset`), entera, llenándolo o estirada, a la escala de `scale`.
+    /// Solo la parte que queda adentro del lienzo; None si no se ve nada.
+    pub fn place(&self, src: (f32, f32), canvas: (f32, f32)) -> Option<Placed> {
+        let [x0, y0, x1, y1] = self.bounds(src, canvas)?;
+        let (dw, dh) = (x1 - x0, y1 - y0);
+        let (l, t, r, b) = (x0.max(0.0), y0.max(0.0), x1.min(canvas.0), y1.min(canvas.1));
         if r - l < 0.5 || b - t < 0.5 {
             return None;
         }

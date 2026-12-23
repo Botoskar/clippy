@@ -44,7 +44,7 @@ use export::{ExportDialog, ExportJob};
 use panels::{Drag, Menu};
 use browser::Browser;
 use media::Overlay;
-use preview::{CropEdit, Fullscreen};
+use preview::{CropEdit, FrameDrag, Fullscreen};
 
 /// Tamaño mínimo de la ventana: entran los paneles en su tamaño mínimo y la vista previa, y entra en lo que deja
 /// maximizada una pantalla de 1366×768 al 125 % (1093×543).
@@ -133,6 +133,10 @@ struct EditorApp {
     layers: Vec<Layer>,
     /// Recortando la imagen de una pieza en la vista previa.
     crop: Option<CropEdit>,
+    /// Arrastrando un clip (moverlo o redimensionarlo) en el lienzo de la vista previa.
+    frame_drag: Option<FrameDrag>,
+    /// El clic del lienzo se lo llevó el clip (seleccionarlo o un arrastre): no reproduce ni pausa.
+    frame_click_used: bool,
     /// La vista previa en pantalla completa.
     fullscreen: Option<Fullscreen>,
 
@@ -299,6 +303,8 @@ impl EditorApp {
             cam_layer: None,
             cam_alpha: 1.0,
             crop: None,
+            frame_drag: None,
+            frame_click_used: false,
             fullscreen: None,
             zoom: 1.0,
             zoom_to: None,
@@ -387,7 +393,7 @@ impl EditorApp {
             }
             // Mientras el mouse arrastra un clip o un borde, el arrastre apunta a una pieza:
             // editar con el teclado en ese momento la movería o borraría debajo del mouse.
-            if act.edits_timeline() && !matches!(self.drag, Drag::None) {
+            if act.edits_timeline() && (!matches!(self.drag, Drag::None) || self.frame_drag.is_some()) {
                 continue;
             }
             // Supr con lo último tocado en la biblioteca borra lo elegido ahí (con confirmación).
@@ -589,9 +595,9 @@ impl EditorApp {
             (
                 tr!("Velocidad, imagen y proporción", "Speed, picture and aspect ratio", "Velocidade, imagem e proporção"),
                 tr!(
-                    "En el panel de la derecha cambiás la velocidad del clip y su imagen. Debajo de la vista previa elegís la proporción del video: horizontal, vertical para el celular o cuadrado. Si un clip no tiene esa forma, elegís si entra entero o llena el cuadro.",
-                    "In the right panel you change the clip's speed and picture. Below the preview you pick the video's aspect ratio: landscape, portrait for phones or square. If a clip doesn't have that shape, you choose whether it fits whole or fills the frame.",
-                    "No painel da direita você muda a velocidade do clipe e sua imagem. Abaixo da prévia você escolhe a proporção do vídeo: horizontal, vertical para o celular ou quadrado. Se um clipe não tiver esse formato, você escolhe se ele cabe inteiro ou preenche o quadro."
+                    "En el panel de la derecha cambiás la velocidad del clip y su imagen. En la vista previa arrastrá el clip para moverlo, sus bordes para cambiar el ancho o el alto y sus esquinas para los dos; un clic en el vacío del lienzo reproduce o pausa. En el panel también podés centrarlo, volverlo a 1× o restablecer la imagen. Debajo de la vista previa elegís la proporción del video: horizontal, vertical para el celular o cuadrado. Si un clip no tiene esa forma, elegís si entra entero o llena el cuadro.",
+                    "In the right panel you change the clip's speed and picture. In the preview, drag the clip to move it, its edges to change the width or height and its corners for both; a click on the empty canvas plays or pauses. In the panel you can also center it, set it back to 1× or reset the picture. Below the preview you pick the video's aspect ratio: landscape, portrait for phones or square. If a clip doesn't have that shape, you choose whether it fits whole or fills the frame.",
+                    "No painel da direita você muda a velocidade do clipe e sua imagem. Na prévia, arraste o clipe para movê-lo, as bordas para mudar a largura ou a altura e os cantos para as duas; um clique no vazio da tela reproduz ou pausa. No painel também pode centralizá-lo, voltá-lo para 1× ou restaurar a imagem. Abaixo da prévia você escolhe a proporção do vídeo: horizontal, vertical para o celular ou quadrado. Se um clipe não tiver esse formato, você escolhe se ele cabe inteiro ou preenche o quadro."
                 )
                 .to_string(),
             ),

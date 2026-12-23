@@ -10,7 +10,7 @@
 //!   escribe un informe de rendimiento y fugas (ver `perf`).
 //! - `--test-restart [vueltas] <carpeta>`: arranca y cierra la grabadora varias veces en el mismo proceso y cuenta los
 //!   hilos y handles que quedan después de cada vuelta (ver `perf::restart`).
-//! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session`, `--test-ui`, `--test-copy`, `--test-drop`: ver `editor::devtools`.
+//! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-session`, `--test-layout`, `--test-canvas`, `--test-ui`, `--test-copy`, `--test-drop`: ver `editor::devtools`.
 //! - `--test-fullscreen <ancho>x<alto> <segundos> [alttab] [carga[=<pasadas>]]`: un juego de mentira en pantalla
 //!   completa exclusiva (D3D11, cambia el modo de video como una resolución estirada) que cambia de color en cada
 //!   cuadro; con `alttab`, cada 6 s sale 2 s y vuelve; con `carga`, lleva la placa al 100 % como un juego sin límite de
@@ -47,7 +47,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     if at("--test-mic").is_some() {
         return Some(test_mic());
     }
-    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers" || a == "--test-session" || a == "--test-ui" || a == "--test-copy" || a == "--test-drop") {
+    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers" || a == "--test-session" || a == "--test-layout" || a == "--test-canvas" || a == "--test-ui" || a == "--test-copy" || a == "--test-drop") {
         return Some(crate::editor::devtools::test_cli(&args[i..]));
     }
     at("--test").map(|i| test_mode(&args[i + 1..]))

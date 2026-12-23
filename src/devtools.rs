@@ -47,7 +47,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     if at("--test-mic").is_some() {
         return Some(test_mic());
     }
-    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers" || a == "--test-session" || a == "--test-layout" || a == "--test-canvas" || a == "--test-ui" || a == "--test-copy" || a == "--test-drop") {
+    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers" || a == "--test-session" || a == "--test-layout" || a == "--test-canvas" || a == "--test-ui" || a == "--test-copy" || a == "--test-drop" || a == "--test-seek") {
         return Some(crate::editor::devtools::test_cli(&args[i..]));
     }
     at("--test").map(|i| test_mode(&args[i + 1..]))

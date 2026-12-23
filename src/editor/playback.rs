@@ -228,7 +228,11 @@ impl EditorApp {
         self.layers.truncate(self.shown.len());
         for (k, &(id, alpha)) in self.shown.iter().enumerate() {
             let Some(v) = self.voices.iter().find(|v| v.piece == id) else { continue };
-            let src = (id, v.player.shared.gen.load(Ordering::Relaxed));
+            let gen = v.player.shared.gen.load(Ordering::Acquire);
+            if v.player.shared.frame_gen.load(Ordering::Acquire) < v.player.latest_seek_gen() {
+                continue;
+            }
+            let src = (id, gen);
             if let Some(l) = self.layers.get_mut(k) {
                 l.alpha = alpha;
                 if l.src == src {
@@ -366,10 +370,13 @@ impl EditorApp {
         let src = src.clamp(0, player.duration);
         // Buscar solo si cambia el tramo, el cursor salta o (en pausa) se movió: en marcha sigue su
         // reloj, que arrancó en el mismo t0 que el principal; quieta, no se repite la misma búsqueda.
+        let frame_idx = src / player.frame_dur.max(1);
         let new_piece = self.cam_seeked.is_none_or(|(id, _)| id != c.id);
-        if reseek || new_piece || (!self.playing && self.cam_seeked != Some((c.id, src))) {
+        let same_frame = self.cam_seeked == Some((c.id, frame_idx));
+        let need_seek = new_piece || (self.playing && reseek) || (!self.playing && !same_frame);
+        if need_seek {
             player.seek(src);
-            self.cam_seeked = Some((c.id, src));
+            self.cam_seeked = Some((c.id, frame_idx));
             if self.playing {
                 if !player.playing() {
                     player.play();
@@ -377,13 +384,19 @@ impl EditorApp {
             } else {
                 player.pause();
             }
+        } else if !self.playing && player.playing() {
+            player.pause();
         }
-        let gen = player.shared.gen.load(Ordering::Relaxed);
-        let need = self.cam_layer.as_ref().is_none_or(|(_, g)| *g != gen);
+        let gen = player.shared.gen.load(Ordering::Acquire);
+        let fresh = player.shared.frame_gen.load(Ordering::Acquire) >= player.latest_seek_gen();
+        let need = fresh && self.cam_layer.as_ref().is_none_or(|(_, g)| *g != gen);
         if need {
             if let Some(img) = player.shared.frame.lock().unwrap().clone() {
                 match &mut self.cam_layer {
-                    Some((tex, _)) => tex.set(img, egui::TextureOptions::LINEAR),
+                    Some((tex, g)) => {
+                        tex.set(img, egui::TextureOptions::LINEAR);
+                        *g = gen;
+                    }
                     None => {
                         let tex = self.ctx.load_texture("cam", img, egui::TextureOptions::LINEAR);
                         self.cam_layer = Some((tex, gen));
@@ -416,5 +429,32 @@ impl EditorApp {
         }
         let t = self.pos() + dt;
         self.seek(t);
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn test_main_gen(&self) -> Option<u64> {
+        let &(id, _) = self.shown.last()?;
+        let v = self.voices.iter().find(|v| v.piece == id)?;
+        Some(v.player.shared.gen.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn test_cam_gen(&self) -> Option<u64> {
+        let (_, p) = self.cam_voice.as_ref()?;
+        Some(p.shared.gen.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn test_main_state(&self) -> Option<(u64, u64, u64, i64)> {
+        let &(id, _) = self.shown.last()?;
+        let v = self.voices.iter().find(|v| v.piece == id)?;
+        let p = &v.player;
+        Some((p.shared.gen.load(Ordering::Acquire), p.shared.frame_gen.load(Ordering::Acquire), p.latest_seek_gen(), p.shared.frame_ts.load(Ordering::Acquire)))
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn test_cam_state(&self) -> Option<(u64, u64, u64, i64)> {
+        let (_, p) = self.cam_voice.as_ref()?;
+        Some((p.shared.gen.load(Ordering::Acquire), p.shared.frame_gen.load(Ordering::Acquire), p.latest_seek_gen(), p.shared.frame_ts.load(Ordering::Acquire)))
     }
 }

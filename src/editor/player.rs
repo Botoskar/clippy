@@ -1,8 +1,9 @@
 //! Reproductor de vista previa: video decodificado por GPU (si se puede) y audio por WASAPI.
 //! Dos hilos (video y audio) siguen un mismo reloj.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +19,15 @@ use super::media::{self, d3d_manager, pack, reader, seek, AUDIO, EOS, VIDEO};
 use super::stretch::Stretch;
 use crate::i18n::tr;
 use crate::mf::{self, frames_at, Mf};
+
+/// Límites de la caché LRU local del hilo de video (por reproductor).
+const CACHE_MAX_FRAMES: usize = 32;
+const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Si el destino está adelante dentro de este margen, se decodifica sin re-seek.
+const SAME_GOP_MAX_AHEAD: i64 = 6_000_000;
+/// Cuadros extra a pre-decodificar en pausa tras un seek sin comandos pendientes.
+const LOOKAHEAD_FRAMES: usize = 2;
+const LOOKAHEAD_DELAY: Duration = Duration::from_millis(8);
 
 /// Reloj de reproducción compartido (100 ns): si avanza, desde dónde y cuándo, y a qué velocidad (1 = normal).
 pub struct Clock(Mutex<(bool, Instant, i64, f64)>);
@@ -53,16 +63,31 @@ impl Clock {
     }
 }
 
-#[derive(Default)]
 pub struct Shared {
     /// Último cuadro, ya en el formato de egui: la textura lo comparte sin copiarlo.
     pub frame: Mutex<Option<Arc<egui::ColorImage>>>,
     pub gen: AtomicU64,
+    /// Generación de búsqueda (`seek_gen`) que produjo el último cuadro publicado.
+    pub frame_gen: AtomicU64,
+    /// Marca de tiempo (100 ns) del último cuadro publicado (-1 si todavía no hay).
+    pub frame_ts: AtomicI64,
     pub error: Mutex<Option<String>>,
 }
 
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            frame: Mutex::new(None),
+            gen: AtomicU64::new(0),
+            frame_gen: AtomicU64::new(0),
+            frame_ts: AtomicI64::new(-1),
+            error: Mutex::new(None),
+        }
+    }
+}
+
 enum VCmd {
-    Seek(i64),
+    Seek(i64, u64),
     Play,
     Pause,
 }
@@ -76,6 +101,9 @@ pub struct Player {
     pub clock: Arc<Clock>,
     pub shared: Arc<Shared>,
     pub duration: i64,
+    /// Duración estimada de un cuadro en unidades de 100 ns.
+    pub frame_dur: i64,
+    seek_gen: Arc<AtomicU64>,
     gain: Arc<AtomicU32>,
     /// Velocidad (bits de un f64): el sonido dura más o menos sin cambiar de tono.
     speed: Arc<AtomicU64>,
@@ -88,14 +116,17 @@ impl Player {
     pub fn open(path: PathBuf, probe: &media::Probe, ctx: egui::Context, video: bool) -> Player {
         let clock = Arc::new(Clock::new());
         let shared = Arc::new(Shared::default());
+        let seek_gen = Arc::new(AtomicU64::new(0));
+        let fps = probe.fps();
+        let frame_dur = if fps >= 1.0 { (1e7 / fps).round() as i64 } else { 166_667 };
         // Vista previa a 960 px de ancho como máximo: alcanza y es liviana.
         let pw = probe.width.clamp(2, 960) & !1;
         let ph = ((pw as u64 * probe.height as u64 / probe.width.max(1) as u64) as u32).max(2) & !1;
 
         let vtx = video.then(|| {
             let (vtx, vrx) = mpsc::channel();
-            let (path, clock, shared, ctx) = (path.clone(), clock.clone(), shared.clone(), ctx.clone());
-            std::thread::spawn(move || video_thread(path, pw, ph, clock, vrx, shared, ctx));
+            let (path, clock, shared, seek_gen, ctx) = (path.clone(), clock.clone(), shared.clone(), seek_gen.clone(), ctx.clone());
+            std::thread::spawn(move || video_thread(path, pw, ph, clock, vrx, shared, seek_gen, ctx));
             vtx
         });
         let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
@@ -108,7 +139,7 @@ impl Player {
         } else {
             None
         };
-        Player { clock, shared, duration: probe.duration, gain, speed, vtx, atx }
+        Player { clock, shared, duration: probe.duration, frame_dur, seek_gen, gain, speed, vtx, atx }
     }
 
     pub fn pos(&self) -> i64 {
@@ -117,6 +148,10 @@ impl Player {
 
     pub fn playing(&self) -> bool {
         self.clock.playing()
+    }
+
+    pub fn latest_seek_gen(&self) -> u64 {
+        self.seek_gen.load(Ordering::Acquire)
     }
 
     pub fn play(&self) {
@@ -159,7 +194,8 @@ impl Player {
         let t = t.clamp(0, self.duration);
         let playing = self.playing();
         self.clock.set(t, playing);
-        self.send(VCmd::Seek(t));
+        let gen = self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.send(VCmd::Seek(t, gen));
         if playing {
             if let Some(a) = &self.atx {
                 let _ = a.send(ACmd::Play(t));
@@ -169,6 +205,58 @@ impl Player {
 }
 
 // --- Video ------------------------------------------------------------------------
+
+struct CacheEntry {
+    ts: i64,
+    end: i64,
+    img: Arc<egui::ColorImage>,
+    bytes: usize,
+}
+
+/// Caché LRU local del hilo de video, acotada por cantidad de cuadros y bytes.
+struct FrameCache {
+    entries: VecDeque<CacheEntry>,
+    bytes: usize,
+}
+
+impl FrameCache {
+    fn new() -> Self {
+        Self { entries: VecDeque::with_capacity(CACHE_MAX_FRAMES), bytes: 0 }
+    }
+
+    fn get(&mut self, t: i64) -> Option<(i64, Arc<egui::ColorImage>)> {
+        let idx = self.entries.iter().position(|e| e.ts <= t && t < e.end)?;
+        let e = self.entries.remove(idx)?;
+        let out = (e.ts, Arc::clone(&e.img));
+        self.entries.push_back(e);
+        Some(out)
+    }
+
+    fn insert(&mut self, ts: i64, d: i64, img: Arc<egui::ColorImage>) {
+        let end = ts.saturating_add(d.max(1));
+        if let Some(idx) = self.entries.iter().position(|e| e.ts == ts) {
+            let mut e = self.entries.remove(idx).unwrap();
+            e.end = e.end.max(end);
+            e.img = img;
+            self.entries.push_back(e);
+            return;
+        }
+        let bytes = img.pixels.len().saturating_mul(std::mem::size_of::<egui::Color32>());
+        while self.entries.len() >= CACHE_MAX_FRAMES || (self.bytes + bytes > CACHE_MAX_BYTES && !self.entries.is_empty()) {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.bytes += bytes;
+        self.entries.push_back(CacheEntry { ts, end, img, bytes });
+    }
+}
+
+enum DecodeResult {
+    Frame(i64, i64, egui::ColorImage),
+    None,
+    Cancelled,
+}
 
 pub(super) struct Video {
     r: IMFSourceReader,
@@ -307,15 +395,67 @@ impl Video {
         }
         last.map(|s| self.to_image(&s)).transpose()
     }
+
+    /// Decodifica hasta `t` cancelando enseguida si `seek_gen` cambia.
+    /// Si el decodificador ya está justo antes de `t` dentro de `SAME_GOP_MAX_AHEAD`, avanza sin re-seek.
+    fn seek_to_cancel(&mut self, t: i64, seek_gen: &AtomicU64, gen: u64) -> Result<DecodeResult> {
+        if seek_gen.load(Ordering::Acquire) != gen {
+            return Ok(DecodeResult::Cancelled);
+        }
+        let forward_ok = self.read.is_some_and(|r| r <= t && t - r <= SAME_GOP_MAX_AHEAD);
+        if !forward_ok {
+            unsafe { seek(&self.r, t)? };
+            self.read = None;
+        }
+        let mut last: Option<(i64, i64, IMFSample)> = None;
+        while let Some((ts, d, s)) = self.next()? {
+            if seek_gen.load(Ordering::Acquire) != gen {
+                return Ok(DecodeResult::Cancelled);
+            }
+            let hit = ts + d > t;
+            last = Some((ts, d, s));
+            if hit {
+                break;
+            }
+        }
+        if seek_gen.load(Ordering::Acquire) != gen {
+            return Ok(DecodeResult::Cancelled);
+        }
+        match last {
+            Some((ts, d, s)) => Ok(DecodeResult::Frame(ts, d, self.to_image(&s)?)),
+            None => Ok(DecodeResult::None),
+        }
+    }
 }
 
-fn publish(shared: &Shared, ctx: &egui::Context, img: egui::ColorImage) {
-    *shared.frame.lock().unwrap() = Some(Arc::new(img));
-    shared.gen.fetch_add(1, Ordering::Relaxed);
+/// Si la búsqueda `g` sigue siendo la última y no publicó cuadro (fin del archivo o error), marca
+/// `frame_gen` para que la vista previa deje de esperar un cuadro que no va a llegar. No toca `gen`
+/// ni el cuadro guardado: se sigue mostrando el último publicado, sin volver a subir nada.
+fn mark_seek_done(shared: &Shared, seek_gen: &AtomicU64, g: u64) {
+    if seek_gen.load(Ordering::Acquire) == g {
+        shared.frame_gen.fetch_max(g, Ordering::Release);
+    }
+}
+
+fn publish(shared: &Shared, ctx: &egui::Context, img: Arc<egui::ColorImage>, gen: u64, ts: i64) {
+    *shared.frame.lock().unwrap() = Some(img);
+    shared.frame_ts.store(ts, Ordering::Release);
+    shared.frame_gen.store(gen, Ordering::Release);
+    shared.gen.fetch_add(1, Ordering::Release);
     ctx.request_repaint();
 }
 
-fn video_thread(path: PathBuf, w: u32, h: u32, clock: Arc<Clock>, rx: Receiver<VCmd>, shared: Arc<Shared>, ctx: egui::Context) {
+#[allow(clippy::too_many_arguments)]
+fn video_thread(
+    path: PathBuf,
+    w: u32,
+    h: u32,
+    clock: Arc<Clock>,
+    rx: Receiver<VCmd>,
+    shared: Arc<Shared>,
+    seek_gen: Arc<AtomicU64>,
+    ctx: egui::Context,
+) {
     let _mf = Mf::init();
     let mut v = match Video::open(&path, w, h, false) {
         Ok(v) => v,
@@ -325,11 +465,22 @@ fn video_thread(path: PathBuf, w: u32, h: u32, clock: Arc<Clock>, rx: Receiver<V
             return;
         }
     };
-    if let Ok(Some(f)) = v.frame_at(0) {
-        publish(&shared, &ctx, f);
+    let mut cache = FrameCache::new();
+    let mut cur_gen = 0u64;
+    if seek_gen.load(Ordering::Acquire) == 0 {
+        if let Ok(DecodeResult::Frame(ts, d, f)) = v.seek_to_cancel(0, &seek_gen, 0) {
+            let img = Arc::new(f);
+            cache.insert(ts.min(0), d.max(1), Arc::clone(&img));
+            if seek_gen.load(Ordering::Acquire) == 0 {
+                publish(&shared, &ctx, img, 0, ts);
+            }
+        }
     }
     let mut playing = false;
     let mut pending: Option<(i64, i64, IMFSample)> = None;
+    let mut needs_decoder_seek: Option<i64> = None;
+    let mut lookahead_left: usize = 0;
+
     loop {
         let first = if playing {
             let wait = match &pending {
@@ -341,31 +492,112 @@ fn video_thread(path: PathBuf, w: u32, h: u32, clock: Arc<Clock>, rx: Receiver<V
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+        } else if lookahead_left > 0 {
+            match rx.recv_timeout(LOOKAHEAD_DELAY) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => {
+                    if seek_gen.load(Ordering::Acquire) == cur_gen {
+                        match v.next() {
+                            Ok(Some((ts, d, s))) => {
+                                if seek_gen.load(Ordering::Acquire) == cur_gen {
+                                    if let Ok(img) = v.to_image(&s) {
+                                        cache.insert(ts, d, Arc::new(img));
+                                    }
+                                    lookahead_left -= 1;
+                                } else {
+                                    lookahead_left = 0;
+                                }
+                            }
+                            Ok(None) | Err(_) => lookahead_left = 0,
+                        }
+                    } else {
+                        lookahead_left = 0;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         } else {
             match rx.recv() {
                 Ok(c) => Some(c),
                 Err(_) => return,
             }
         };
-        let mut seek_to = None;
+
+        let mut seek_to: Option<(i64, u64)> = None;
         for c in first.into_iter().chain(rx.try_iter()) {
             match c {
                 VCmd::Play => playing = true,
                 VCmd::Pause => playing = false,
-                VCmd::Seek(t) => seek_to = Some(t),
+                VCmd::Seek(t, g) => {
+                    if seek_to.is_none_or(|(_, prev)| g >= prev) {
+                        seek_to = Some((t, g));
+                    }
+                }
             }
         }
-        if let Some(t) = seek_to {
+
+        if let Some((t, g)) = seek_to {
             pending = None;
-            match v.frame_at(t) {
-                Ok(Some(f)) => publish(&shared, &ctx, f),
-                Ok(None) => {}
-                Err(e) => crate::log::log(&format!("editor: seek: {e}")),
+            lookahead_left = 0;
+            if g < seek_gen.load(Ordering::Acquire) {
+                continue;
+            }
+            cur_gen = g;
+            if let Some((ts, img)) = cache.get(t) {
+                if seek_gen.load(Ordering::Acquire) == g {
+                    publish(&shared, &ctx, img, g, ts);
+                    needs_decoder_seek = Some(t);
+                }
+            } else {
+                needs_decoder_seek = None;
+                match v.seek_to_cancel(t, &seek_gen, g) {
+                    Ok(DecodeResult::Frame(ts, d, f)) => {
+                        let img = Arc::new(f);
+                        cache.insert(ts, d, Arc::clone(&img));
+                        if seek_gen.load(Ordering::Acquire) == g {
+                            publish(&shared, &ctx, img, g, ts);
+                            if !playing {
+                                lookahead_left = LOOKAHEAD_FRAMES;
+                            }
+                        }
+                    }
+                    Ok(DecodeResult::None) => mark_seek_done(&shared, &seek_gen, g),
+                    Ok(DecodeResult::Cancelled) => {}
+                    Err(e) => {
+                        crate::log::log(&format!("editor: seek: {e}"));
+                        mark_seek_done(&shared, &seek_gen, g);
+                    }
+                }
             }
         }
+
         if !playing {
             continue;
         }
+        lookahead_left = 0;
+
+        if let Some(pos) = needs_decoder_seek.take() {
+            pending = None;
+            let target = clock.pos().max(pos);
+            match v.seek_to_cancel(target, &seek_gen, cur_gen) {
+                Ok(DecodeResult::Frame(ts, d, f)) => {
+                    let img = Arc::new(f);
+                    cache.insert(ts, d, Arc::clone(&img));
+                    if seek_gen.load(Ordering::Acquire) == cur_gen {
+                        publish(&shared, &ctx, img, cur_gen, ts);
+                    }
+                }
+                // El cuadro de la caché ya se publicó con esta generación; se reafirma por si acaso.
+                Ok(DecodeResult::None) => mark_seek_done(&shared, &seek_gen, cur_gen),
+                Ok(DecodeResult::Cancelled) => {}
+                Err(e) => {
+                    crate::log::log(&format!("editor: seek al reanudar: {e}"));
+                    mark_seek_done(&shared, &seek_gen, cur_gen);
+                }
+            }
+        }
+
         if pending.is_none() {
             match v.next() {
                 Ok(Some(x)) => pending = Some(x),
@@ -379,11 +611,15 @@ fn video_thread(path: PathBuf, w: u32, h: u32, clock: Arc<Clock>, rx: Receiver<V
         let now = clock.pos();
         if let Some((ts, _, _)) = &pending {
             if *ts <= now + 20_000 {
-                let (ts, _, s) = pending.take().unwrap();
+                let (ts, d, s) = pending.take().unwrap();
                 // Si vamos muy atrasados, se salta el cuadro sin convertirlo.
-                if now - ts < 500_000 {
+                if now - ts < 500_000 && seek_gen.load(Ordering::Acquire) == cur_gen {
                     if let Ok(img) = v.to_image(&s) {
-                        publish(&shared, &ctx, img);
+                        let img = Arc::new(img);
+                        cache.insert(ts, d, Arc::clone(&img));
+                        if seek_gen.load(Ordering::Acquire) == cur_gen {
+                            publish(&shared, &ctx, img, cur_gen, ts);
+                        }
                     }
                 }
             }

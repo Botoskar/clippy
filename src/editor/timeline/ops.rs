@@ -1,0 +1,907 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use super::{Faded, Piece, Track, TrackKind, TrackRole, Trimmed, FREEZE_LEN, MAX_TRACKS, MIN_LEN, XFADE_LEN};
+use crate::editor::media::{self, Clip, Curve, Edit, Frame, Overlay, Ratio};
+use crate::i18n::tr;
+use crate::editor::EditorApp;
+impl EditorApp {
+    /// Cómo entra un clip entero en `start`: su imagen y, si tiene, su sonido (sin número ni unión todavía).
+    /// None si no se puede leer o es demasiado corto.
+    fn clip_pieces(&self, path: &Path, start: i64) -> Option<(Piece, Option<Piece>)> {
+        let pr = self.loader.probe(path).filter(|pr| pr.duration > MIN_LEN)?;
+        let p = Piece {
+            id: 0,
+            path: path.to_path_buf(),
+            start,
+            len: pr.duration,
+            src_in: 0,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Linear, Curve::Linear),
+            frame: Frame::default(),
+        };
+        let a = pr.audio.is_some().then(|| Piece { curves: (Curve::Even, Curve::Even), ..p.clone() });
+        Some((p, a))
+    }
+
+    /// Agrega el clip al final de la primera pista de video, con su sonido unido en la primera de audio.
+    /// Si tiene su `.cam.mp4` al lado, su cámara entra a la pista Camera (oculta, como si no estuviera).
+    pub(in crate::editor) fn add_to_timeline(&mut self, path: &Path) {
+        let Some((mut p, a)) = self.clip_pieces(path, 0) else { return };
+        self.push_undo();
+        let vt = self.first_track(TrackKind::Video);
+        let start = self.tracks[vt].end();
+        p.id = self.new_id();
+        p.start = start;
+        if let Some(a) = a {
+            p.link = self.new_id();
+            let a = Piece { id: self.new_id(), start, link: p.link, ..a };
+            let at = self.first_track(TrackKind::Audio);
+            self.tracks[at].put(vec![a], false);
+        }
+        self.select_only(p.id);
+        self.tracks[vt].clips.push(p.clone());
+        self.add_cam_for(&p);
+        self.loader.want_strip(path);
+        self.after_edit(start);
+        self.message = None;
+    }
+
+    /// Las piezas de los videos `paths` (de la biblioteca) soltados en `start`, uno detrás del otro: la imagen va a la
+    /// pista `vt` y el sonido a `at` (None: todavía no hay pista de audio). Es lo que se ve mientras se arrastran sobre
+    /// la línea de tiempo y lo que suelta `drop_videos`. Cada una con su pista; la imagen y el sonido de un mismo
+    /// video, seguidos.
+    pub(in crate::editor) fn arrivals(&self, paths: &[PathBuf], start: i64, vt: usize, at: Option<usize>) -> Vec<(usize, Piece)> {
+        let mut t = start.max(0);
+        let mut v = Vec::new();
+        for (k, path) in paths.iter().enumerate() {
+            let Some((p, a)) = self.clip_pieces(path, t) else { continue };
+            t = p.end();
+            // Para dibujar: la imagen y el sonido de un video comparten la unión (así el sonido no repite la etiqueta).
+            let link = k as u64 + 1;
+            v.push((vt, Piece { link: if a.is_some() { link } else { 0 }, ..p }));
+            if let (Some(a), Some(at)) = (a, at) {
+                v.push((at, Piece { link, ..a }));
+            }
+        }
+        v
+    }
+
+    /// Suelta los videos `paths` de la biblioteca en `start` (ver `arrivals`), con la misma regla que al mover una
+    /// pieza (`drop_piece`): con el imán, la primera de cada pista en el lugar que le toca a su centro y cada una de
+    /// las demás detrás de la anterior; sin él, donde se ven. Se deshacen de una vez. Queda elegida la primera
+    /// imagen. Devuelve cada pieza nueva y dónde se veía en la línea antes de soltarla.
+    pub(in crate::editor) fn drop_videos(&mut self, paths: &[PathBuf], start: i64, vt: usize, at: Option<usize>) -> Vec<(u64, i64)> {
+        if self.arrivals(paths, start, vt, at).is_empty() {
+            return Vec::new();
+        }
+        self.push_undo();
+        // Sin pista de audio, el sonido va a una nueva (como con «+»).
+        let at = at.or_else(|| paths.iter().any(|p| self.has_audio(p)).then(|| self.first_track(TrackKind::Audio)));
+        let arrivals = self.arrivals(paths, start, vt, at);
+        let magnet = self.prefs.magnet;
+        let mut ids = Vec::new();
+        // La última pieza que llegó a cada pista, y la unión de cada video.
+        let mut last: Vec<(usize, u64)> = Vec::new();
+        let mut links: Vec<(u64, u64)> = Vec::new();
+        for (ti, mut p) in arrivals {
+            p.id = self.new_id();
+            ids.push((p.id, p.start));
+            let want = match last.iter().find(|l| l.0 == ti).and_then(|l| self.find(l.1)) {
+                // Su centro justo pasando el de la anterior: con el imán queda pegada detrás de ella.
+                Some((tj, j)) if magnet => {
+                    let q = &self.tracks[tj].clips[j];
+                    q.start + q.len / 2 + 1 - p.len / 2
+                }
+                _ => p.start,
+            };
+            if p.link != 0 {
+                let id = match links.iter().find(|l| l.0 == p.link) {
+                    Some(l) => l.1,
+                    None => {
+                        let id = self.new_id();
+                        links.push((p.link, id));
+                        id
+                    }
+                };
+                p.link = id;
+            }
+            // Entra al final de su pista, suelta (sacarla de ahí no corre nada) y `drop_piece` la ubica.
+            let (id, link) = (p.id, p.link);
+            p.start = self.tracks[ti].end();
+            p.link = 0;
+            self.tracks[ti].clips.push(p);
+            self.drop_piece(id, ti, want);
+            if let Some((tj, j)) = self.find(id) {
+                self.tracks[tj].clips[j].link = link;
+            }
+            last.retain(|l| l.0 != ti);
+            last.push((ti, id));
+        }
+        let first = ids.first().map_or(0, |n| n.0);
+        self.select_only(first);
+        // Las cámaras de los videos que tienen su `.cam.mp4`, alineadas con cada pieza nueva (ocultas).
+        for (id, _) in &ids {
+            let at = self.find(*id).filter(|(tj, _)| self.tracks[*tj].kind == TrackKind::Video && self.tracks[*tj].role == TrackRole::Normal);
+            if let Some((tj, j)) = at {
+                let p = self.tracks[tj].clips[j].clone();
+                self.add_cam_for(&p);
+            }
+        }
+        let pos = self.find(first).map_or(0, |(ti, i)| self.tracks[ti].clips[i].start);
+        self.after_edit(pos);
+        self.message = None;
+        ids
+    }
+
+    /// Las piezas (una por clip, cada una con su pareja) que se editan con el cursor: las elegidas que están en el
+    /// cursor; si no hay, la de más arriba ahí. Con `video`, solo las que tienen imagen (las de cámara no:
+    /// congelar o tocarles la imagen no aplica al PiP). Por id: editar una corre
+    /// los lugares de las otras.
+    fn at_cursor(&self, video: bool) -> Vec<u64> {
+        let t = self.pos();
+        let ok = |&(ti, i): &(usize, usize)| {
+            self.tracks[ti].clips[i].covers(t)
+                && (!video || (self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Normal))
+        };
+        let mut at: Vec<(usize, usize)> = self.selected_groups().into_iter().filter_map(|g| g.into_iter().find(ok)).collect();
+        if at.is_empty() {
+            at.extend(self.display_order().into_iter().find_map(|ti| self.tracks[ti].clips.iter().rposition(|p| p.covers(t)).map(|i| (ti, i))).filter(ok));
+        }
+        at.into_iter().map(|(ti, i)| self.tracks[ti].clips[i].id).collect()
+    }
+
+    /// Parte en `t` las piezas del grupo de `(ti, i)` que lo cruzan, si a todas les queda al menos MIN_LEN de
+    /// cada lado. Devuelve el id de la mitad de la derecha de `(ti, i)`.
+    fn split_at(&mut self, (ti, i): (usize, usize), t: i64) -> Option<u64> {
+        let parts: Vec<(usize, usize)> = self.group(self.tracks[ti].clips[i].id).into_iter().filter(|&(tj, j)| self.tracks[tj].clips[j].covers(t)).collect();
+        let fits = |p: &Piece| t - p.start >= MIN_LEN && p.end() - t >= MIN_LEN;
+        if !parts.iter().all(|&(tj, j)| fits(&self.tracks[tj].clips[j])) {
+            return None;
+        }
+        let link = if parts.len() > 1 { self.new_id() } else { 0 };
+        let clicked = self.tracks[ti].clips[i].id;
+        let mut right = None;
+        for (tj, j) in parts {
+            let mut b = self.tracks[tj].clips[j].clone();
+            b.id = self.new_id();
+            b.src_in = b.src_at(t);
+            b.len = b.end() - t;
+            b.start = t;
+            b.link = link;
+            b.fade_in = 0;
+            if self.tracks[tj].clips[j].id == clicked {
+                right = Some(b.id);
+            }
+            let track = &mut self.tracks[tj];
+            let a = &mut track.clips[j];
+            a.len = t - a.start;
+            a.fade_out = 0;
+            a.fit_fades();
+            b.fit_fades();
+            track.clips.insert(j + 1, b);
+            track.sort();
+        }
+        right
+    }
+
+    /// Divide en el cursor las piezas elegidas (con sus parejas) que lo cruzan; si no hay, la de más arriba.
+    /// Quedan elegidas las mitades de la derecha.
+    pub(in crate::editor) fn split(&mut self) {
+        let t = self.pos();
+        let before = self.snapshot();
+        let mut right = BTreeSet::new();
+        for id in self.at_cursor(false) {
+            right.extend(self.find(id).and_then(|at| self.split_at(at, t)));
+        }
+        if !right.is_empty() {
+            self.selected = right;
+            self.record(before);
+            self.after_edit(t);
+        }
+    }
+
+    /// Congela el cuadro que se ve en el cursor: parte ahí las piezas de video (las elegidas o la de más arriba) y
+    /// mete entre las dos mitades esa imagen quieta por FREEZE_LEN, con su sonido en silencio; lo que sigue en
+    /// esas pistas se corre. Una por pista: si no, una correría a la otra. Quedan elegidas las imágenes quietas.
+    pub(in crate::editor) fn freeze(&mut self) {
+        let t = self.pos();
+        let before = self.snapshot();
+        let mut stills = BTreeSet::new();
+        let mut used: Vec<usize> = Vec::new();
+        let mut first = None;
+        for id in self.at_cursor(true) {
+            let tracks: Vec<usize> = self.group(id).iter().map(|g| g.0).collect();
+            if tracks.iter().any(|t| used.contains(t)) {
+                continue;
+            }
+            if let Some((still, at)) = self.find(id).and_then(|at| self.freeze_at(at, t)) {
+                stills.insert(still);
+                first.get_or_insert(at);
+                used.extend(tracks);
+            }
+        }
+        if let Some(at) = first {
+            self.selected = stills;
+            self.record(before);
+            self.after_edit(at);
+        }
+    }
+
+    /// Congela en `t` la pieza de video `(ti, i)` (ver `freeze`). Devuelve el id de la imagen quieta y dónde quedó.
+    fn freeze_at(&mut self, (ti, i): (usize, usize), t: i64) -> Option<(u64, i64)> {
+        let p = self.tracks[ti].clips[i].clone();
+        if p.still() {
+            return None;
+        }
+        let magnet = self.prefs.magnet;
+        // Cerca de un borde no se parte: la imagen va antes o después de la pieza.
+        let at = if self.split_at((ti, i), t).is_some() {
+            t
+        } else if t - p.start < p.end() - t {
+            p.start
+        } else {
+            p.end()
+        };
+        let audio = self.find(p.id).map(|(ti, i)| self.group(self.tracks[ti].clips[i].id)).unwrap_or_default().into_iter().find(|&(tj, _)| self.tracks[tj].kind == TrackKind::Audio).map(|(tj, _)| tj);
+        let link = if audio.is_some() { self.new_id() } else { 0 };
+        let still = Piece { id: self.new_id(), start: at, len: FREEZE_LEN, src_in: p.src_at(t.clamp(p.start, p.end() - 1)), speed: 0.0, link, fade_in: 0, fade_out: 0, ..p };
+        let mut tracks = vec![(ti, still.clone())];
+        if let Some(ta) = audio {
+            let silence = Piece { id: self.new_id(), muted: true, curves: (Curve::Even, Curve::Even), frame: Frame::default(), ..still.clone() };
+            tracks.push((ta, silence));
+        }
+        for (tj, piece) in tracks {
+            self.tracks[tj].insert(piece, magnet);
+        }
+        Some((still.id, at))
+    }
+
+    /// Saca lo elegido (con las parejas). Queda elegido lo que pasó a ocupar el lugar de la primera.
+    pub(in crate::editor) fn delete_selected(&mut self) {
+        let sel = self.selection();
+        let Some(&(ti, i)) = sel.first() else { return };
+        self.push_undo();
+        let start = sel.iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
+        let magnet = self.prefs.magnet;
+        // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
+        for &(tj, j) in sel.iter().rev() {
+            // En la pista de cámara el imán nunca corre: sus huecos son a propósito.
+            let cam = self.tracks[tj].role == TrackRole::Camera;
+            self.tracks[tj].take(j, magnet && !cam);
+        }
+        let track = &self.tracks[ti];
+        self.selected = track.clips.get(i).or(track.clips.last()).map(|p| p.id).into_iter().collect();
+        self.after_edit(start);
+    }
+
+    /// Copia lo elegido (con las parejas) justo después, a la misma distancia entre sí. Sin el imán, si ahí ya hay
+    /// algo, va después de lo último de esas pistas. Quedan elegidas las copias.
+    pub(in crate::editor) fn duplicate_selected(&mut self) {
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let magnet = self.prefs.magnet;
+        let first = sel.iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
+        let len = sel.iter().map(|&(tj, j)| self.tracks[tj].clips[j].end()).max().unwrap_or(0) - first;
+        let free = sel.iter().all(|&(tj, j)| {
+            let p = &self.tracks[tj].clips[j];
+            let (a, b) = (p.start + len, p.end() + len);
+            self.tracks[tj].clips.iter().all(|c| c.end() <= a || c.start >= b)
+        });
+        let shift = if free || magnet { len } else { sel.iter().map(|&(tj, _)| self.tracks[tj].end()).max().unwrap_or(0) - first };
+        // Cada pareja copiada queda unida entre sí, con un número nuevo.
+        let mut links: Vec<(u64, u64)> = Vec::new();
+        let mut copies: Vec<(usize, Piece)> = Vec::new();
+        for &(tj, j) in &sel {
+            let mut p = self.tracks[tj].clips[j].clone();
+            p.id = self.new_id();
+            p.start += shift;
+            if p.link != 0 {
+                p.link = match links.iter().find(|l| l.0 == p.link) {
+                    Some(l) => l.1,
+                    None => {
+                        let l = self.new_id();
+                        links.push((p.link, l));
+                        l
+                    }
+                };
+            }
+            copies.push((tj, p));
+        }
+        self.selected = copies.iter().map(|c| c.1.id).collect();
+        // `sel` va por pista y lugar: las copias de cada pista ya están en orden.
+        for (tj, t) in self.tracks.iter_mut().enumerate() {
+            let run: Vec<Piece> = copies.iter().filter(|c| c.0 == tj).map(|c| c.1.clone()).collect();
+            if !run.is_empty() {
+                t.put(run, magnet && t.role != TrackRole::Camera);
+            }
+        }
+        let start = self.selection().iter().map(|&(tj, j)| self.tracks[tj].clips[j].start).min().unwrap_or(0);
+        self.after_edit(start);
+    }
+
+    /// La pieza de audio del clip elegido (ella misma o su pareja), si hay uno solo y tiene.
+    pub(in crate::editor) fn selected_audio(&self) -> Option<(usize, usize)> {
+        let (ti, i) = self.single()?;
+        self.group(self.tracks[ti].clips[i].id).into_iter().find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Audio)
+    }
+
+    /// La pieza de video normal del clip elegido (ella misma o su pareja), si hay uno solo y tiene: las de
+    /// cámara no (su imagen no se toca: van en su caja tal cual).
+    pub(in crate::editor) fn selected_video(&self) -> Option<(usize, usize)> {
+        let (ti, i) = self.single()?;
+        self.group(self.tracks[ti].clips[i].id)
+            .into_iter()
+            .find(|&(ti, _)| self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Normal)
+    }
+
+    /// Las piezas de audio de lo elegido (ellas mismas o sus parejas).
+    pub(in crate::editor) fn selected_audios(&self) -> Vec<(usize, usize)> {
+        self.selection().into_iter().filter(|&(ti, _)| self.tracks[ti].kind == TrackKind::Audio).collect()
+    }
+
+    /// Silencia el sonido de lo elegido o, si ya estaba todo en silencio, lo vuelve a activar.
+    pub(in crate::editor) fn toggle_mute_selected(&mut self) {
+        let audio = self.selected_audios();
+        if audio.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mute = audio.iter().any(|&(ti, i)| !self.tracks[ti].clips[i].muted);
+        for (ti, i) in audio {
+            self.tracks[ti].clips[i].muted = mute;
+        }
+    }
+
+    /// Cambia la velocidad del clip elegido (con su pareja): el mismo tramo del archivo dura menos o más en la línea.
+    /// Con el imán, lo que sigue se corre. El que llama guarda cómo estaba para deshacer.
+    pub(in crate::editor) fn set_speed(&mut self, speed: f64) {
+        let Some((ti, i)) = self.single() else { return };
+        let id = self.tracks[ti].clips[i].id;
+        let speed = speed.clamp(media::SPEED_MIN, media::SPEED_MAX);
+        let magnet = self.prefs.magnet;
+        for (ti, i) in self.group(id) {
+            let track = &mut self.tracks[ti];
+            let ov = track.joins();
+            let p = &mut track.clips[i];
+            if p.still() || p.speed == speed {
+                continue;
+            }
+            let span = p.len as f64 * p.speed;
+            p.speed = speed;
+            p.len = ((span / speed).round() as i64).max(MIN_LEN);
+            p.fit_fades();
+            if magnet && track.role != TrackRole::Camera {
+                track.relayout(&ov);
+            }
+        }
+        let pos = self.pos();
+        self.after_edit(pos);
+    }
+
+    /// Cambia cómo se ve la imagen de lo elegido (girarla, espejarla, recortarla o cómo entra en el lienzo).
+    pub(in crate::editor) fn edit_frame(&mut self, f: impl FnOnce(&mut Frame)) {
+        let Some((ti, i)) = self.selected_video() else { return };
+        let mut frame = self.tracks[ti].clips[i].frame;
+        f(&mut frame);
+        if frame != self.tracks[ti].clips[i].frame {
+            self.push_undo();
+            self.tracks[ti].clips[i].frame = frame;
+        }
+    }
+
+    /// Escribe el frame de la pieza `id` sin tocar deshacer (lo usan los arrastres y controles continuos,
+    /// que ya guardaron cómo estaba antes de empezar). Las piezas de la pista de cámara no se tocan: su
+    /// imagen va en su caja tal cual.
+    pub(in crate::editor) fn set_frame(&mut self, id: u64, frame: Frame) {
+        if let Some((ti, i)) = self.find(id) {
+            if self.tracks[ti].kind == TrackKind::Video && self.tracks[ti].role == TrackRole::Normal {
+                self.tracks[ti].clips[i].frame = frame;
+            }
+        }
+    }
+
+    /// Cambia la proporción del lienzo (None = la del primer clip).
+    pub(in crate::editor) fn set_ratio(&mut self, ratio: Option<Ratio>) {
+        if ratio != self.ratio {
+            self.push_undo();
+            self.ratio = ratio;
+        }
+    }
+
+    /// El marcador a menos de `tol` de `t`, si hay.
+    pub(in crate::editor) fn marker_near(&self, t: i64, tol: i64) -> Option<usize> {
+        self.markers.iter().enumerate().filter(|(_, &m)| (m - t).abs() <= tol).min_by_key(|(_, &m)| (m - t).abs()).map(|(k, _)| k)
+    }
+
+    /// Pone un marcador en el cursor o, si ya hay uno ahí, lo saca.
+    pub(in crate::editor) fn toggle_marker(&mut self) {
+        let t = self.pos();
+        self.push_undo();
+        match self.marker_near(t, self.frame_at_cursor() / 2) {
+            Some(k) => {
+                self.markers.remove(k);
+            }
+            None => {
+                self.markers.push(t);
+                self.markers.sort_unstable();
+            }
+        }
+    }
+
+    /// Con qué se uniría la pieza `(ti, i)` si no está unida: la pieza suelta de la otra clase de pista que
+    /// salió del mismo archivo (sus tramos se tocan), la más cercana.
+    fn link_partner(&self, (ti, i): (usize, usize)) -> Option<(usize, usize)> {
+        let p = &self.tracks[ti].clips[i];
+        if p.link != 0 || p.still() {
+            return None;
+        }
+        // Dónde caería en la línea el comienzo del archivo: dos piezas que van a la par lo tienen en el mismo lugar.
+        let origin = |c: &Piece| c.start - c.line_len(c.src_in);
+        let mut best: Option<((usize, usize), i64)> = None;
+        for (tj, t) in self.tracks.iter().enumerate().filter(|(_, t)| t.kind != self.tracks[ti].kind) {
+            for (j, c) in t.clips.iter().enumerate() {
+                if c.link == 0 && !c.still() && c.path == p.path && c.src_in < p.src_out() && p.src_in < c.src_out() {
+                    let gap = (origin(c) - origin(p)).abs();
+                    if best.is_none_or(|b| gap < b.1) {
+                        best = Some(((tj, j), gap));
+                    }
+                }
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    /// Algo de lo elegido está unido (se puede separar) o tiene con cuál volver a unirse.
+    pub(in crate::editor) fn can_link(&self) -> bool {
+        self.selected_groups().iter().any(|g| g.len() > 1 || self.link_partner(g[0]).is_some())
+    }
+
+    /// Algo de lo elegido está unido: el botón separa.
+    fn any_linked(&self) -> bool {
+        self.selected_groups().iter().any(|g| g.len() > 1)
+    }
+
+    /// Qué hace ahora el botón de separar o unir.
+    pub(in crate::editor) fn link_label(&self) -> &'static str {
+        if self.any_linked() {
+            tr!("Separar audio y video", "Unlink audio and video", "Separar áudio e vídeo")
+        } else {
+            tr!("Volver a unir audio y video", "Relink audio and video", "Unir áudio e vídeo de novo")
+        }
+    }
+
+    /// Separa la imagen y el sonido de lo elegido o, si están separados, los vuelve a unir: el sonido
+    /// vuelve a quedar a la par de la imagen (y a su velocidad).
+    pub(in crate::editor) fn toggle_link(&mut self) {
+        if self.any_linked() {
+            self.push_undo();
+            for (tj, j) in self.selection() {
+                self.tracks[tj].clips[j].link = 0;
+            }
+            return;
+        }
+        let before = self.snapshot();
+        let ids: Vec<u64> = self.selection().iter().map(|&(ti, i)| self.tracks[ti].clips[i].id).collect();
+        let mut linked = false;
+        for id in ids {
+            // Ya pudo quedar unida a otra de las elegidas.
+            let Some((ti, i)) = self.find(id).filter(|&(ti, i)| self.tracks[ti].clips[i].link == 0) else { continue };
+            let Some((tj, j)) = self.link_partner((ti, i)) else { continue };
+            let link = self.new_id();
+            let p = self.tracks[ti].clips[i].clone();
+            let c = &mut self.tracks[tj].clips[j];
+            let span = c.len as f64 * c.speed;
+            c.speed = p.speed;
+            c.len = (span / p.speed).round() as i64;
+            c.start = p.start + p.line_len(c.src_in - p.src_in);
+            c.link = link;
+            c.fit_fades();
+            self.tracks[ti].clips[i].link = link;
+            self.tracks[tj].sort();
+            linked = true;
+        }
+        if linked {
+            self.record(before);
+            let pos = self.pos();
+            self.after_edit(pos);
+        }
+    }
+
+    /// Cambia la curva de los fundidos `targets` (pieza y si es el de salida).
+    pub(in crate::editor) fn set_curve(&mut self, targets: &[(u64, bool)], curve: Curve) {
+        self.push_undo();
+        for &(id, out) in targets {
+            if let Some((ti, i)) = self.find(id) {
+                let c = &mut self.tracks[ti].clips[i].curves;
+                if out {
+                    c.1 = curve;
+                } else {
+                    c.0 = curve;
+                }
+            }
+        }
+    }
+
+    pub(in crate::editor) fn add_track(&mut self, kind: TrackKind) {
+        if self.count(kind) >= MAX_TRACKS {
+            return;
+        }
+        self.push_undo();
+        let id = self.new_id();
+        let t = Track::new(id, kind);
+        // Una pista de video nueva entra debajo de la de cámara, para que la cámara siga arriba.
+        let at = (kind == TrackKind::Video)
+            .then(|| self.cam_track())
+            .flatten()
+            .unwrap_or(self.tracks.len());
+        self.tracks.insert(at, t);
+    }
+
+    /// Quita la pista y lo que tiene (lo que estaba unido a eso queda suelto). Siempre queda una de video.
+    pub(in crate::editor) fn remove_track(&mut self, ti: usize) {
+        if self.tracks[ti].kind == TrackKind::Video && self.count(TrackKind::Video) == 1 {
+            return;
+        }
+        self.push_undo();
+        let pos = self.pos();
+        let gone = self.tracks.remove(ti);
+        for t in &mut self.tracks {
+            for p in &mut t.clips {
+                if p.link != 0 && gone.clips.iter().any(|g| g.link == p.link) {
+                    p.link = 0;
+                }
+            }
+        }
+        self.after_edit(pos);
+    }
+
+    /// Oculta o muestra una pista de video; silencia o activa una de audio.
+    pub(in crate::editor) fn toggle_track(&mut self, ti: usize) {
+        self.push_undo();
+        let t = &mut self.tracks[ti];
+        match t.kind {
+            TrackKind::Video => t.hidden = !t.hidden,
+            TrackKind::Audio => t.muted = !t.muted,
+        }
+    }
+
+    /// Lo que se mueve al arrastrar la pieza `id`: todo lo elegido si ella está elegida; si no, ella con su
+    /// pareja. Cada pieza (ordenadas por pista y lugar) con la pista adonde va si la arrastrada cae en `to`: las
+    /// de su tipo se corren las mismas pistas que ella (si alguna no entra, ninguna cambia) y las otras quedan en la suya.
+    /// Las de cámara solo van a la pista de cámara, y las normales solo a las normales.
+    pub(in crate::editor) fn moved_with(&self, id: u64, to: usize) -> Vec<((usize, usize), usize)> {
+        let Some((ti, i)) = self.find(id) else { return Vec::new() };
+        let mut parts = if self.is_selected(&self.tracks[ti].clips[i]) { self.selection() } else { self.group(id) };
+        parts.sort_unstable();
+        let role = self.tracks[ti].role;
+        let kind = self.tracks[ti].kind;
+        let same: Vec<usize> = (0..self.tracks.len()).filter(|&k| self.tracks[k].kind == kind && self.tracks[k].role == role).collect();
+        let rank = |t: usize| same.iter().position(|&k| k == t);
+        let d = rank(to).zip(rank(ti)).map_or(0, |(a, b)| a as isize - b as isize);
+        let dest = |t: usize| match rank(t) {
+            Some(r) => r.checked_add_signed(d).and_then(|r| same.get(r).copied()),
+            None => Some(t),
+        };
+        let fits = parts.iter().all(|&(t, _)| dest(t).is_some());
+        parts.into_iter().map(|(t, j)| ((t, j), if fits { dest(t).unwrap_or(t) } else { t })).collect()
+    }
+
+    /// Suelta lo que se mueve con la pieza `id` (ver `moved_with`), corrido lo mismo que ella para que empiece en
+    /// `start`, con ella en la pista `to` si es de su tipo. Sin el imán mantienen la distancia entre sí; con él,
+    /// las de cada pista quedan una detrás de la otra, en el orden que tenían, donde cae el centro de la primera, y
+    /// pegadas a sus vecinas. Devuelve si cambió algo.
+    pub(in crate::editor) fn drop_piece(&mut self, id: u64, to: usize, start: i64) -> bool {
+        let Some((ti, i)) = self.find(id) else { return false };
+        let magnet = self.prefs.magnet;
+        let parts = self.moved_with(id, to);
+        let shift = start.max(0) - self.tracks[ti].clips[i].start;
+        // Que ninguna quede antes del inicio de la línea.
+        let shift = parts.iter().map(|&((tj, j), _)| -self.tracks[tj].clips[j].start).fold(shift, i64::max);
+        // Con el imán, el lugar de cada pista se decide antes de sacar nada, contra lo que se ve (como la barra): si
+        // no, las de la derecha se correrían a ocupar el hueco y un clip movido apenas pasaría detrás del siguiente.
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        for &((tj, j), dest) in &parts {
+            // En la pista de cámara el imán no corre: sus huecos son a propósito.
+            if magnet && self.tracks[dest].role != TrackRole::Camera && !slots.iter().any(|s| s.0 == dest) {
+                let p = &self.tracks[tj].clips[j];
+                let skip = |k: usize| parts.iter().any(|&(at, _)| at == (dest, k));
+                slots.push((dest, self.tracks[dest].slot(p.start + shift + p.len / 2, skip)));
+            }
+        }
+        let before = self.tracks.clone();
+        let mut moved: Vec<(usize, Piece)> = Vec::new();
+        // De la última a la primera de cada pista, así los lugares que quedan siguen valiendo.
+        for &((tj, j), dest) in parts.iter().rev() {
+            let cam = self.tracks[tj].role == TrackRole::Camera;
+            let mut p = self.tracks[tj].take(j, magnet && !cam);
+            p.start += shift;
+            moved.push((dest, p));
+        }
+        moved.sort_by_key(|(t, p)| (*t, p.start));
+        let mut moved = moved.into_iter().peekable();
+        while let Some((t, p)) = moved.next() {
+            let mut run = vec![p];
+            while let Some((_, q)) = moved.next_if(|m| m.0 == t) {
+                run.push(q);
+            }
+            match slots.iter().find(|s| s.0 == t) {
+                Some(&(_, k)) => self.tracks[t].put_at(k, run),
+                None => self.tracks[t].put(run, false),
+            }
+        }
+        self.tracks != before
+    }
+
+    /// Lo que se recorta o se funde al arrastrar la pieza `(ti, i)`: ella y su pareja, primero la tocada.
+    /// Con `alone` (Alt apretado, como en los editores), solo ella.
+    pub(in crate::editor) fn dragged(&self, ti: usize, i: usize, alone: bool) -> Vec<(usize, usize)> {
+        if alone {
+            return vec![(ti, i)];
+        }
+        let mut group = self.group(self.tracks[ti].clips[i].id);
+        group.sort_by_key(|&at| at != (ti, i));
+        group
+    }
+
+    /// Puntos donde se engancha lo que se arrastra con el imán: los bordes y los fundidos de las piezas que no
+    /// se están arrastrando (`skip`) y los marcadores.
+    pub(in crate::editor) fn snap_points(&self, skip: &[(usize, usize)]) -> Vec<i64> {
+        let mut v = self.markers.clone();
+        for (ti, t) in self.tracks.iter().enumerate() {
+            for (i, p) in t.clips.iter().enumerate().filter(|&(i, _)| !skip.contains(&(ti, i))) {
+                let (a, b) = self.fade_handles(ti, i);
+                v.extend([p.start, p.end(), a, b]);
+            }
+        }
+        v
+    }
+
+    /// Empieza a recortar las piezas `parts` (ver `dragged`).
+    pub(in crate::editor) fn start_trim(&self, parts: &[(usize, usize)]) -> Vec<Trimmed> {
+        parts
+            .iter()
+            .copied()
+            .map(|(tj, j)| {
+                let orig = self.tracks[tj].clips[j].clone();
+                let max = self.loader.probe(&orig.path).map(|p| p.duration).unwrap_or(orig.src_out());
+                Trimmed { at: (tj, j), ov: self.tracks[tj].joins(), max, orig }
+            })
+            .collect()
+    }
+
+    /// Mueve el borde izquierdo (`left`) o derecho de las piezas que se recortan `dt` desde donde estaban,
+    /// hasta donde dejen todas. Con el imán, las que siguen en cada pista se corren y cada unión queda como
+    /// antes; sin él, nada más se mueve. En la pista de cámara el imán no corre: sus huecos son a propósito
+    /// (recortar por la izquierda corre la pieza, como en cualquier pista sin imán).
+    pub(in crate::editor) fn trim(&mut self, parts: &[Trimmed], left: bool, dt: i64) {
+        let magnet = self.prefs.magnet;
+        let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+        for t in parts {
+            let o = &t.orig;
+            let cam = self.tracks[t.at.0].role == TrackRole::Camera;
+            if left {
+                // Hasta el comienzo del archivo; sin el imán, tampoco antes del inicio de la línea.
+                let room = if magnet && !cam { o.line_len(o.src_in) } else { o.line_len(o.src_in).min(o.start) };
+                lo = lo.max(-room);
+                hi = hi.min(o.len - MIN_LEN);
+            } else {
+                lo = lo.max(MIN_LEN - o.len);
+                hi = hi.min(o.line_len(t.max - o.src_out()));
+            }
+        }
+        let dt = dt.clamp(lo, hi.max(lo));
+        for t in parts {
+            let track = &mut self.tracks[t.at.0];
+            let cam = track.role == TrackRole::Camera;
+            let p = &mut track.clips[t.at.1];
+            let o = &t.orig;
+            if left {
+                p.src_in = o.src_at(o.start + dt);
+                p.len = o.len - dt;
+                if !magnet || cam {
+                    p.start = o.start + dt;
+                }
+            } else {
+                p.len = o.len + dt;
+            }
+            p.fit_fades();
+            if magnet && !cam {
+                track.relayout(&t.ov);
+            }
+        }
+    }
+
+    /// Dónde está la esquina de arriba de cada lado de la pieza: en el borde si se funde con la vecina o no
+    /// tiene fundido; si no, donde termina su fundido a negro.
+    pub(in crate::editor) fn fade_handles(&self, ti: usize, i: usize) -> (i64, i64) {
+        let t = &self.tracks[ti];
+        let (p, ov) = (&t.clips[i], t.overlaps()[i]);
+        (p.start + if ov.0 > 0 { 0 } else { p.fade_in }, p.end() - if ov.1 > 0 { 0 } else { p.fade_out })
+    }
+
+    /// Lo que mide el fundido que se está arrastrando, para mostrarlo: cruzado (true) o a negro.
+    pub(in crate::editor) fn fade_len(&self, f: &Faded, out: bool) -> (bool, i64) {
+        let (ti, i) = f.at;
+        let ov = self.tracks[ti].overlaps()[i];
+        let p = &self.tracks[ti].clips[i];
+        match (out, if out { ov.1 } else { ov.0 }) {
+            (_, o) if o > 0 => (true, o),
+            (true, _) => (false, p.fade_out),
+            (false, _) => (false, p.fade_in),
+        }
+    }
+
+    /// Empieza a arrastrar la esquina de arriba (`out`: la derecha) de la pieza `(ti, i)`. Toca a la vecina de ese
+    /// lado si la pisa o queda a menos de `near` (unos píxeles en pantalla: un hueco que no se ve). Cada pieza
+    /// tiene sus fundidos: la imagen y el sonido unidos se arrastran juntos, pero con Alt se ajusta uno solo (siguen
+    /// a la par: alargar el fundido cruzado no cambia dónde cae cada momento del archivo).
+    pub(in crate::editor) fn start_fade(&self, (ti, i): (usize, usize), out: bool, near: i64) -> Faded {
+        let t = &self.tracks[ti];
+        let p = &t.clips[i];
+        let n = if out { t.clips.get(i + 1).filter(|n| n.start <= p.end().saturating_add(near)) } else { i.checked_sub(1).map(|k| &t.clips[k]).filter(|n| n.end() >= p.start.saturating_sub(near)) };
+        let max = self.loader.probe(&p.path).map(|q| q.duration).unwrap_or(p.src_out());
+        Faded { at: (ti, i), orig: p.clone(), ov: t.joins(), neighbor: n.map(|n| (n.start, n.len)), max }
+    }
+
+    /// Mueve la esquina de arriba (`out`: la derecha) de la pieza `dt` desde donde estaba. Hacia la vecina, se
+    /// funden: primero la pieza crece por debajo de la otra con lo que sobra del archivo y, cuando se acaba, la de
+    /// después se corre hacia atrás para pisar el final de la de antes (con el imán, lo que sigue se corre con
+    /// ella). Un fundido cruzado no pasa de la mitad de la pieza más corta.
+    pub(in crate::editor) fn fade(&mut self, f: &Faded, out: bool, dt: i64) {
+        let magnet = self.prefs.magnet;
+        let cam = self.tracks[f.at.0].role == TrackRole::Camera;
+        let o = &f.orig;
+        // Hacia afuera de la pieza es positivo.
+        let d = if out { dt } else { -dt };
+        let (fade0, other) = if out { (o.fade_out, o.fade_in) } else { (o.fade_in, o.fade_out) };
+        let fade_max = (o.len - other).max(0);
+        let track = &mut self.tracks[f.at.0];
+        let p = &mut track.clips[f.at.1];
+        let Some((nb_start, nb_len)) = f.neighbor else {
+            let v = (fade0 - d).clamp(0, fade_max);
+            if out {
+                p.fade_out = v;
+            } else {
+                p.fade_in = v;
+            }
+            return;
+        };
+        // Índice de la unión con la vecina en `ov`.
+        let k = if out { f.at.1 + 1 } else { f.at.1 };
+        let ov0 = f.ov.get(k).copied().unwrap_or(0);
+        // Cuánto puede crecer la pieza hacia ese lado con lo que sobra del archivo.
+        let room = o.line_len(if out { f.max - o.src_out() } else { o.src_in });
+        // Hueco entre las dos (sin el imán): al fundirse lo cierra la de después, corriéndose.
+        let gap = if out { nb_start - o.end() } else { o.start - (nb_start + nb_len) }.max(0);
+        // Positivo: cuánto se funde con la vecina; negativo: cuánto tarda en ir a negro. Mientras sobra archivo,
+        // hasta la mitad de la vecina; después, tampoco más que la mitad de la pieza.
+        let hi = ov0.saturating_add(room).max(o.len.saturating_add(room) / 2).min(nb_len / 2).max(ov0);
+        let s = (ov0 - fade0 + d).clamp(-fade_max, hi);
+        // Cuánto más (o menos) que al empezar: la pieza crece con lo que sobra y lo que falta lo pone la de después.
+        let more = s.max(0) - ov0;
+        let grow = more.min(room);
+        let shift = if more > 0 { more - grow + gap } else { 0 };
+        p.len = o.len + grow;
+        if out {
+            p.fade_out = (-s).max(0);
+        } else {
+            p.src_in = o.src_at(o.start - grow);
+            p.fade_in = (-s).max(0);
+            if !magnet || cam {
+                p.start = o.start - grow - shift;
+            }
+        }
+        if magnet && !cam {
+            let mut ov = f.ov.clone();
+            if let Some(x) = ov.get_mut(k) {
+                *x = s.max(0);
+            }
+            track.relayout(&ov);
+        } else if out {
+            track.clips[k].start = nb_start - shift;
+        }
+    }
+
+    /// La pieza que sigue a la elegida en su pista: con la que la funde «Fundir con el siguiente».
+    pub(in crate::editor) fn next_of_selected(&self) -> Option<&Piece> {
+        let (ti, i) = self.single()?;
+        self.tracks[ti].clips.get(i + 1)
+    }
+
+    /// Funde la pieza elegida con la siguiente de su pista (y su pareja con la pareja de esa) en un fundido
+    /// cruzado de XFADE_LEN, como si se arrastrara su esquina derecha (ver `fade`). Un hueco entre las dos se
+    /// cierra corriendo la siguiente. En la pista de cámara no: el fundido cruzado del PiP no se ve.
+    pub(in crate::editor) fn crossfade_next(&mut self) {
+        let Some((ti, i)) = self.single() else { return };
+        if self.tracks[ti].role == TrackRole::Camera {
+            return;
+        }
+        let Some((next, link)) = self.next_of_selected().map(|n| (n.id, n.link)) else { return };
+        let before = self.tracks.clone();
+        for (tj, j) in self.group(self.tracks[ti].clips[i].id) {
+            if self.tracks[tj].clips.get(j + 1).is_some_and(|n| n.id == next || (link != 0 && n.link == link)) {
+                let f = self.start_fade((tj, j), true, i64::MAX);
+                let d = XFADE_LEN - f.ov[j + 1] + f.orig.fade_out;
+                self.fade(&f, true, d);
+            }
+        }
+        let pos = self.pos();
+        self.commit(Some(before), pos);
+    }
+
+    /// Tras cualquier cambio: guardarlo en un rato, pausar, soltar reproductores que ya no se usan y ubicar el cursor.
+    /// Las piezas quedan en su lugar de una (deshacer y el teclado no se animan).
+    pub(in crate::editor) fn after_edit(&mut self, pos: i64) {
+        self.save_soon();
+        self.settle = None;
+        self.pause();
+        let used: Vec<PathBuf> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.path.clone())).collect();
+        self.idle.retain(|v| used.contains(&v.path));
+        for p in &used {
+            self.loader.want_strip(p);
+        }
+        self.seek(pos);
+    }
+
+    pub(in crate::editor) fn commit(&mut self, before: Option<Vec<Track>>, pos: i64) {
+        for t in &mut self.tracks {
+            t.sort();
+        }
+        if let Some(b) = before {
+            if b != self.tracks {
+                self.record_undo(b);
+            }
+        }
+        self.after_edit(pos);
+    }
+
+    /// Lo que hay que exportar: las pistas de video visibles y las de audio, con sus fundidos. La cámara de
+    /// la segunda pantalla va aparte (`cam_clips`): sus piezas no son capas del lienzo, se componen encima
+    /// de todo dentro de la caja del overlay.
+    pub(in crate::editor) fn edit(&self) -> Edit {
+        let mut e = Edit { ratio: self.ratio, cam: self.cam.clone(), ..Edit::default() };
+        for t in &self.tracks {
+            let clips: Vec<Clip> = t
+                .clips
+                .iter()
+                .zip(t.overlaps())
+                .map(|(p, xfade)| {
+                    let gain = if t.sounds() { p.eff_gain() } else { 0.0 };
+                    Clip {
+                        id: p.id,
+                        path: p.path.clone(),
+                        start: p.start,
+                        len: p.len,
+                        src_in: p.src_in,
+                        speed: p.speed,
+                        fade: (p.fade_in, p.fade_out),
+                        xfade,
+                        gain,
+                        curves: p.curves,
+                        frame: p.frame,
+                    }
+                })
+                .collect();
+            match (t.kind, t.role) {
+                (TrackKind::Video, TrackRole::Normal) if !t.hidden => e.video.push(clips),
+                (TrackKind::Video, TrackRole::Camera) if !t.hidden => e.cam_clips.extend(clips),
+                (TrackKind::Video, _) => {}
+                (TrackKind::Audio, _) => e.audio.push(clips),
+            }
+        }
+        // La pista de cámara sin estilo (una sesión manualmente editada, por ejemplo) igual se ve.
+        if !e.cam_clips.is_empty() && e.cam.is_none() {
+            e.cam = Some(Overlay::new());
+        }
+        e
+    }
+}

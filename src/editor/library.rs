@@ -524,38 +524,67 @@ fn free_names(p: &Path, dir: &Path) -> impl Iterator<Item = PathBuf> {
     (1..).map(move |n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") })).filter(|to| !to.exists())
 }
 
-/// Mueve un video a la carpeta `dir` (si ahí hay uno que se llama igual, le agrega un número). Su caché se va con
-/// él. Devuelve dónde quedó.
-/// Al renombrar un video con cámara al lado (o viceversa), la pareja lo sigue, con su caché. El de `to` ya
-/// está validado y libre; el de la cámara se libera igual que en `move_into`.
-pub fn rename_cam_pair(from: &Path, to: &Path) {
-    let pair = cam_pair(from);
-    if !pair.exists() || pair == to {
-        return;
+/// Le cambia el nombre al video `from` (pasa a `to`, ya validado y libre) y su `.cam.mp4` lo sigue con el
+/// mismo nombre (si el principal queda `Y.mp4`, la cámara queda `Y.cam.mp4`): el par se reconoce por el
+/// stem, así que nunca queda un `Y.cam (2).mp4` que la biblioteca no entendería. Si el nombre de cámara
+/// de `to` ya está ocupado, el principal pasa a la variante libre siguiente (`Y (2).mp4`) para no pisar el
+/// de otro par, y devuelve dónde quedó; None si no se pudo (o `from` no es un archivo, como al llamarlo
+/// para una carpeta).
+pub fn rename_cam_pair(from: &Path, to: &Path) -> Option<PathBuf> {
+    if !from.is_file() || to.exists() {
+        return None;
     }
-    let to_pair = cam_pair(to);
-    let to_pair = free_names(&to_pair, to.parent().unwrap_or(to)).next().unwrap_or(to_pair);
-    if std::fs::rename(&pair, &to_pair).is_ok() {
-        let cache = crate::clipcache::cache_file(&pair);
-        let _ = std::fs::rename(cache, crate::clipcache::cache_file(&to_pair));
-    }
-}
-
-pub fn move_into(p: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    let to = free_names(p, dir).next().unwrap_or_default();
-    let cache = crate::clipcache::cache_file(p);
-    retry(|| std::fs::rename(p, &to))?;
-    let _ = std::fs::rename(cache, crate::clipcache::cache_file(&to));
-    // La cámara de la segunda pantalla acompaña al principal (con nombre nuevo que no pise nada).
-    let cam = cam_pair(p);
+    let cam = cam_pair(from);
+    let dir = to.parent().unwrap_or(to).to_path_buf();
+    // El nombre final del principal: `to`, a menos que su cámara esté ocupada y convenga otra variante.
+    let main_to = if cam.exists() {
+        free_names(to, &dir).find(|c| !cam_pair(c).exists()).unwrap_or_else(|| to.to_path_buf())
+    } else {
+        to.to_path_buf()
+    };
+    let cache = crate::clipcache::cache_file(from);
+    retry(|| std::fs::rename(from, &main_to)).ok()?;
+    let _ = std::fs::rename(cache, crate::clipcache::cache_file(&main_to));
     if cam.exists() {
-        let cam_to = free_names(&cam, dir).next().unwrap_or_default();
-        if retry(|| std::fs::rename(&cam, &cam_to)).is_ok() {
-            let cam_cache = crate::clipcache::cache_file(&cam);
+        let cam_to = cam_pair(&main_to);
+        // Clave de la caché antes del rename: después, la ruta canónica ya no es la misma.
+        let cam_cache = crate::clipcache::cache_file(&cam);
+        if std::fs::rename(&cam, &cam_to).is_ok() {
             let _ = std::fs::rename(cam_cache, crate::clipcache::cache_file(&cam_to));
         }
     }
-    Ok(to)
+    Some(main_to)
+}
+
+/// Mueve un video a la carpeta `dir` (si ahí hay uno que se llama igual, le agrega un número). Su caché se
+/// va con él y su `.cam.mp4` lo acompaña (ver `rename_cam_pair`). Devuelve dónde quedó el principal y, si
+/// se movió, dónde quedó su cámara.
+pub fn move_into(p: &Path, dir: &Path) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    let cam = cam_pair(p);
+    let has_cam = cam.exists();
+    // Si la cámara acompaña, el principal toma un nombre cuya cámara esté libre: el destino del `.cam`
+    // sale del nombre final del principal (principal "Y.mp4" -> cámara "Y.cam.mp4"), nunca de su nombre
+    // original, para que el par quede junto y reconocible aunque haya colisión y se renombre.
+    let to = if has_cam {
+        free_names(p, dir).find(|c| !cam_pair(c).exists()).unwrap_or_else(|| free_names(p, dir).next().unwrap_or_default())
+    } else {
+        free_names(p, dir).next().unwrap_or_default()
+    };
+    let cache = crate::clipcache::cache_file(p);
+    retry(|| std::fs::rename(p, &to))?;
+    let _ = std::fs::rename(cache, crate::clipcache::cache_file(&to));
+    // La cámara de la segunda pantalla acompaña al principal (con nombre nuevo que no pise nada). La clave
+    // de su caché se saca antes de moverla: después del rename la ruta canónica ya no es la misma.
+    let mut cam_to = None;
+    if has_cam {
+        let dest = cam_pair(&to);
+        let cam_cache = crate::clipcache::cache_file(&cam);
+        if retry(|| std::fs::rename(&cam, &dest)).is_ok() {
+            let _ = std::fs::rename(cam_cache, crate::clipcache::cache_file(&dest));
+            cam_to = Some(dest);
+        }
+    }
+    Ok((to, cam_to))
 }
 
 /// Copia un video a la carpeta `dir` (como `move_into`, el original no se toca) y avisa a `progress` (de 0 a 1)
@@ -591,6 +620,16 @@ pub fn copy_into(p: &Path, dir: &Path, mut progress: impl FnMut(f32)) -> std::io
         match unsafe { MoveFileExW(&HSTRING::from(tmp.as_os_str()), &HSTRING::from(to.as_os_str()), MOVE_FILE_FLAGS(0)) } {
             Ok(()) => {
                 let _ = std::fs::copy(crate::clipcache::cache_file(p), crate::clipcache::cache_file(&to));
+                // Si el original tiene su .cam.mp4 al lado, la copia lo lleva también (y su caché), con el
+                // nombre del destino. Si ese nombre ya está ocupado, no se pisa: el original conserva el suyo.
+                let cam = cam_pair(p);
+                if cam.exists() {
+                    let cam_to = cam_pair(&to);
+                    if !cam_to.exists() {
+                        let _ = std::fs::copy(&cam, &cam_to);
+                        let _ = std::fs::copy(crate::clipcache::cache_file(&cam), crate::clipcache::cache_file(&cam_to));
+                    }
+                }
                 return Ok(to);
             }
             Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() || e.code() == ERROR_FILE_EXISTS.to_hresult() => continue,
@@ -603,13 +642,18 @@ pub fn copy_into(p: &Path, dir: &Path, mut progress: impl FnMut(f32)) -> std::io
     unreachable!("free_names no termina")
 }
 
-/// Le cambia el nombre a una carpeta (`from` -> `to`); las cachés de sus videos se van con ellos. Devuelve dónde
-/// quedó cada video.
+/// Le cambia el nombre a una carpeta (`from` -> `to`); las cachés de sus videos se van con ellos, las de
+/// las cámaras `.cam.mp4` también (no salen en `videos_in` pero acompañan a su principal). Devuelve dónde
+/// quedó cada video (cámaras incluidas, para que la línea de tiempo actualice sus piezas).
 pub fn rename_folder(from: &Path, to: &Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
-    let videos: Vec<(PathBuf, PathBuf)> = videos_in(from).map(|p| {
-        let c = crate::clipcache::cache_file(&p);
-        (p, c)
-    }).collect();
+    let videos: Vec<(PathBuf, PathBuf)> = std::fs::read_dir(from)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_video(p) && !p.to_string_lossy().contains("clippy-tmp"))
+        .map(|p| (p.clone(), crate::clipcache::cache_file(&p)))
+        .collect();
     retry(|| std::fs::rename(from, to))?;
     Ok(videos
         .into_iter()

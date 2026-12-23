@@ -935,6 +935,93 @@ fn test_session(clip: &Path) -> i32 {
     );
     drop(k);
 
+    // Resincronizar la cámara con el principal (la acción explícita): si ya está alineada, no cambia nada;
+    // si sus piezas se descuadraron, las vuelve a alinear con el corrimiento de la grabadora. Y la pista
+    // de cámara se nombra como pista de video con su rol ("Video 2 · Cámara").
+    let mut r = open(None);
+    let Some(ct) = r.cam_track() else { panic!("sin pista de cámara para la prueba") };
+    check("la pista de cámara se nombra con su rol", r.track_name(ct).contains("·"));
+    // Primera pasada: deja las piezas de cámara alineadas con los principales (la sesión puede traer
+    // piezas de más de las pruebas anteriores). La segunda ya no tiene nada que cambiar.
+    let (changed, approx) = r.cam_resync();
+    let mains: Vec<Piece> = r
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
+        .flat_map(|t| t.clips.iter().cloned())
+        .filter(|p| media::cam_path(&p.path).is_some())
+        .collect();
+    let expect: Vec<(i64, i64)> = mains.iter().map(|p| (p.start, p.end())).collect();
+    let offs: Vec<i64> = mains.iter().map(|p| p.src_in + 8283333).collect();
+    check(
+        "resincronizar re-alinea con el principal (o no cambia nada si ya está)",
+        !changed || (spans(&r) == expect && r.tracks[r.cam_track().unwrap()].clips.iter().map(|p| p.src_in).collect::<Vec<i64>>() == offs),
+    );
+    let before = edit(&r);
+    let (changed, approx) = r.cam_resync();
+    check("alineada, resincronizar no cambia nada", !changed && !approx && edit(&r) == before);
+    let ct2 = r.cam_track().unwrap();
+    r.tracks[ct2].clips.clear();
+    let (changed, approx) = r.cam_resync();
+    let srcs: Vec<i64> = r.tracks[ct2].clips.iter().map(|p| p.src_in).collect();
+    check("resincronizar reconstruye las piezas del principal", changed && !approx && spans(&r) == expect);
+    check("con el corrimiento que anotó la grabadora", srcs == offs);
+    r.undo();
+    drop(r);
+
+    // La biblioteca mueve y renombra el par (principal + .cam) junto: la cámara toma el nombre final del
+    // principal (nunca un "Y.cam (2).mp4" que la biblioteca no entendería) y sus cachés van con ellos.
+    let lib = crate::log::app_dir().join("par-lib");
+    let _ = std::fs::remove_dir_all(&lib);
+    std::fs::create_dir_all(lib.join("a")).unwrap();
+    std::fs::create_dir_all(lib.join("b")).unwrap();
+    let pa = lib.join("a").join("A.mp4");
+    let ca = lib.join("a").join("A.cam.mp4");
+    std::fs::copy(clip, &pa).unwrap();
+    std::fs::copy(clip, &ca).unwrap();
+    write_cam_cache(&ca);
+    write_cam_cache(&pa);
+    let (to, cam_to) = library::move_into(&pa, &lib.join("b")).unwrap();
+    check(
+        "mover lleva el par junto, con el nombre del destino",
+        to == lib.join("b").join("A.mp4") && cam_to.as_ref() == Some(&lib.join("b").join("A.cam.mp4")),
+    );
+    check(
+        "las cachés de los dos van con ellos",
+        crate::clipcache::cache_file(&to).exists() && crate::clipcache::cache_file(cam_to.as_ref().unwrap()).exists(),
+    );
+    println!("      cachés: {to:?} {} cam {:?} {}", crate::clipcache::cache_file(&to).exists(), cam_to, crate::clipcache::cache_file(cam_to.as_ref().unwrap()).exists());
+    let to2 = library::rename_cam_pair(&to, &lib.join("b").join("B.mp4")).unwrap();
+    check(
+        "renombrar al principal renombra a la cámara con él",
+        to2 == lib.join("b").join("B.mp4") && library::cam_pair(&to2).exists() && !lib.join("b").join("A.cam.mp4").exists(),
+    );
+    // Con el nombre de cámara ocupado, el principal pasa a la variante libre siguiente en vez de dejar
+    // un "B.cam (2).mp4" roto.
+    let orphan = lib.join("b").join("C.cam.mp4");
+    std::fs::copy(clip, &orphan).unwrap();
+    let to3 = library::rename_cam_pair(&to2, &lib.join("b").join("C.mp4")).unwrap();
+    check(
+        "con la cámara ocupada, el principal toma la variante libre",
+        to3 == lib.join("b").join("C (2).mp4") && library::cam_pair(&to3).exists(),
+    );
+    // Renombrar una carpeta migra también las cachés de los .cam que van adentro.
+    let pd = lib.join("a").join("D.mp4");
+    let cd = lib.join("a").join("D.cam.mp4");
+    std::fs::copy(clip, &pd).unwrap();
+    std::fs::copy(clip, &cd).unwrap();
+    write_cam_cache(&cd);
+    let moved = library::rename_folder(&lib.join("a"), &lib.join("a2")).unwrap();
+    let mut names: Vec<String> = moved.iter().map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    names.sort();
+    check(
+        "renombrar la carpeta lleva videos y cámaras con sus cachés",
+        names == vec!["D.cam.mp4".to_string(), "D.mp4".to_string()]
+            && lib.join("a2").join("D.cam.mp4").exists()
+            && crate::clipcache::cache_file(&lib.join("a2").join("D.cam.mp4")).exists(),
+    );
+    let _ = std::fs::remove_dir_all(&lib);
+
     // Un JSON roto: arranca vacío y lo anota en clippy.log.
     let _ = std::fs::write(&file, "{roto");
     let f = open(None);

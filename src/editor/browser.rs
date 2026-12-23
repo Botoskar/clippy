@@ -760,7 +760,17 @@ impl EditorApp {
         let mut failed = Vec::new();
         for p in &own {
             match library::move_into(p, dir) {
-                Ok(to) => self.moved_file(p, &to),
+                Ok((to, cam_to)) => {
+                    self.moved_file(p, &to);
+                    // Si la cámara no quedó con el nombre que le corresponde (raro: estaba ocupado y el
+                    // principal ya no pudo evitarlo), avisarle a la línea de tiempo dónde quedó.
+                    if let Some(cam_at) = cam_to {
+                        let cp = library::cam_pair(&to);
+                        if cp != cam_at {
+                            self.moved_file(&cp, &cam_at);
+                        }
+                    }
+                }
                 Err(e) => {
                     crate::log::log(&format!("biblioteca: no se pudo mover {}: {e}", p.display()));
                     failed.push(library::pretty_name(p));
@@ -865,6 +875,9 @@ impl EditorApp {
 
     fn delete_folder(&mut self, dir: &Path) {
         let inside: Vec<PathBuf> = library::scan(dir, None, &[]).1.into_iter().map(|a| a.path).collect();
+        // Las cámaras .cam.mp4 de adentro también se van con la carpeta (no salen en el listado): sus
+        // piezas de la línea de tiempo se sacan con ellas.
+        let inside = self.with_cams(&inside);
         if self.busy_with(&inside) {
             return;
         }

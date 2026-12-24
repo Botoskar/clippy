@@ -177,7 +177,12 @@ impl EditorApp {
                 None => {
                     let reuse = self.idle.iter().position(|v| v.path == w.path && v.video == w.video);
                     let mut v = match reuse {
-                        Some(k) => self.idle.remove(k),
+                        Some(k) => {
+                            let v = self.idle.remove(k);
+                            // Un aviso del uso anterior no debe aparecer en esta pieza.
+                            v.player.clear_error();
+                            v
+                        }
                         None => {
                             let Some(pr) = self.loader.probe(&w.path) else { continue };
                             let player = Player::open(w.path.clone(), &pr, self.ctx.clone(), w.video);

@@ -170,6 +170,11 @@ impl Player {
         }
     }
 
+    /// Borra el aviso de la vista previa (al reutilizar el reproductor para otra pieza).
+    pub fn clear_error(&self) {
+        *self.shared.error.lock().unwrap() = None;
+    }
+
     pub fn clear_cache(&self) {
         self.send(VCmd::ClearCache);
     }
@@ -289,7 +294,7 @@ impl Video {
             // Primero por GPU; si algo falla, decodificación por CPU.
             if let Ok(mgr) = d3d_manager() {
                 if let Ok(mut v) = Self::configure(path, w, h, Some(&mgr), still) {
-                    if v.next().is_ok() {
+                    if matches!(v.next(), Ok(Some(_))) {
                         seek(&v.r, 0)?;
                         v.read = None;
                         v.last_span = None;
@@ -324,9 +329,14 @@ impl Video {
     /// Siguiente cuadro decodificado: (pts, duración, muestra). None al final.
     fn next(&mut self) -> Result<Option<(i64, i64, IMFSample)>> {
         unsafe {
+            let mut empty = 0u32;
             loop {
                 let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
                 self.r.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
+                // MF_SOURCE_READERF_ERROR: el lector quedó en error y no va a entregar más cuadros.
+                if flags & (MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                    return Err(anyhow!(no_frame_error()));
+                }
                 if let Some(s) = s {
                     let d = s.GetSampleDuration().unwrap_or(166_666);
                     let end = ts.saturating_add(d.max(1));
@@ -336,6 +346,12 @@ impl Video {
                 }
                 if flags & EOS != 0 {
                     return Ok(None);
+                }
+                // Lectura sin cuadro y sin fin de archivo (tick, cambio de tipo...): se reintenta, pero con tope,
+                // para que un lector que nunca entrega nada no deje el hilo de video girando para siempre.
+                empty += 1;
+                if empty_reads_exceeded(empty) {
+                    return Err(anyhow!(no_frame_error()));
                 }
             }
         }
@@ -458,6 +474,8 @@ fn mark_seek_done(shared: &Shared, seek_gen: &AtomicU64, g: u64) {
 
 fn publish(shared: &Shared, ctx: &egui::Context, img: Arc<egui::ColorImage>, gen: u64, ts: i64) {
     *shared.frame.lock().unwrap() = Some(img);
+    // Llegó un cuadro: un aviso anterior (por ejemplo, "sin cuadro") ya no vale y no debe taparlo.
+    *shared.error.lock().unwrap() = None;
     shared.frame_ts.store(ts, Ordering::Release);
     shared.frame_gen.store(gen, Ordering::Release);
     shared.gen.fetch_add(1, Ordering::Release);
@@ -488,12 +506,22 @@ fn video_thread(
     let mut cache = FrameCache::new();
     let mut cur_gen = 0u64;
     if seek_gen.load(Ordering::Acquire) == 0 {
-        if let Ok(DecodeResult::Frame(ts, d, f)) = v.seek_to_cancel(0, &seek_gen, 0) {
-            let img = Arc::new(f);
-            cache.insert(ts.min(0), d.max(1), Arc::clone(&img));
-            if seek_gen.load(Ordering::Acquire) == 0 {
-                publish(&shared, &ctx, img, 0, ts);
+        match v.seek_to_cancel(0, &seek_gen, 0) {
+            Ok(DecodeResult::Frame(ts, d, f)) => {
+                let img = Arc::new(f);
+                cache.insert(ts.min(0), d.max(1), Arc::clone(&img));
+                if seek_gen.load(Ordering::Acquire) == 0 {
+                    publish(&shared, &ctx, img, 0, ts);
+                }
             }
+            // Sin cuadro al abrir (por ejemplo, el lector devuelve fin de archivo desde el principio):
+            // se avisa en la vista previa en vez de dejarla en negro sin explicación.
+            Ok(DecodeResult::None) => show_no_frame(&shared, &ctx, true),
+            Err(e) => {
+                crate::log::log(&format!("editor: primer cuadro: {e}"));
+                show_no_frame(&shared, &ctx, false);
+            }
+            Ok(DecodeResult::Cancelled) => {}
         }
     }
     drop(open_io);
@@ -555,11 +583,19 @@ fn video_thread(
                             publish(&shared, &ctx, img, g, ts);
                         }
                     }
-                    Ok(DecodeResult::None) => mark_seek_done(&shared, &seek_gen, g),
+                    Ok(DecodeResult::None) => {
+                        mark_seek_done(&shared, &seek_gen, g);
+                        if shared.frame.lock().unwrap().is_none() {
+                            show_no_frame(&shared, &ctx, true);
+                        }
+                    }
                     Ok(DecodeResult::Cancelled) => {}
                     Err(e) => {
                         crate::log::log(&format!("editor: seek: {e}"));
                         mark_seek_done(&shared, &seek_gen, g);
+                        if shared.frame.lock().unwrap().is_none() {
+                            show_no_frame(&shared, &ctx, false);
+                        }
                     }
                 }
             }
@@ -624,6 +660,35 @@ fn video_thread(
 
 // --- Audio ------------------------------------------------------------------------
 
+/// Lecturas seguidas sin cuadro y sin fin de archivo que se toleran en `Video::next` antes de dar error.
+const MAX_EMPTY_READS: u32 = 256;
+
+fn empty_reads_exceeded(empty: u32) -> bool {
+    empty > MAX_EMPTY_READS
+}
+
+fn no_frame_error() -> String {
+    tr!(
+        "Windows no pudo decodificar ningún cuadro de este video.",
+        "Windows couldn't decode any frame of this video.",
+        "O Windows não conseguiu decodificar nenhum quadro deste vídeo."
+    )
+    .to_string()
+}
+
+/// Deja el aviso de "sin cuadro" en la vista previa (`preview_error()`), si no hay otro error ya puesto.
+fn show_no_frame(shared: &Shared, ctx: &egui::Context, log: bool) {
+    let mut e = shared.error.lock().unwrap();
+    if e.is_none() {
+        *e = Some(no_frame_error());
+        // Solo al pasar de sin error a con error, para no repetir la línea en cada búsqueda fallida.
+        if log {
+            crate::log::log("editor: sin cuadro");
+        }
+    }
+    drop(e);
+    ctx.request_repaint();
+}
 fn span_covers(span: Option<(i64, i64)>, t: i64) -> bool {
     span.is_some_and(|(a, b)| a <= t && t < b)
 }
@@ -803,5 +868,54 @@ mod tests {
         cache.clear();
         assert_eq!(cache.bytes, 0);
         assert!(cache.get(10_000).is_none());
+    }
+
+    #[test]
+    fn empty_reads_are_bounded() {
+        assert!(!empty_reads_exceeded(0));
+        assert!(!empty_reads_exceeded(MAX_EMPTY_READS));
+        assert!(empty_reads_exceeded(MAX_EMPTY_READS + 1));
+    }
+
+    #[test]
+    fn clear_error_removes_notice() {
+        let shared = Arc::new(Shared::default());
+        let player = Player {
+            clock: Arc::new(Clock::new()),
+            shared: shared.clone(),
+            duration: 0,
+            frame_dur: 166_667,
+            seek_gen: Arc::new(AtomicU64::new(0)),
+            gain: Arc::new(AtomicU32::new(0)),
+            speed: Arc::new(AtomicU64::new(0)),
+            vtx: None,
+            atx: None,
+        };
+        *shared.error.lock().unwrap() = Some("viejo".to_string());
+        player.clear_error();
+        assert!(shared.error.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn publish_clears_stale_error() {
+        let shared = Shared::default();
+        let ctx = egui::Context::default();
+        show_no_frame(&shared, &ctx, true);
+        assert!(shared.error.lock().unwrap().is_some());
+        let img = Arc::new(egui::ColorImage::new([4, 4], egui::Color32::BLACK));
+        publish(&shared, &ctx, img, 1, 0);
+        assert!(shared.error.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn show_no_frame_keeps_first_error_and_clear_error_resets_it() {
+        let shared = Shared::default();
+        let ctx = egui::Context::default();
+        *shared.error.lock().unwrap() = Some("otro".to_string());
+        show_no_frame(&shared, &ctx, true);
+        assert_eq!(shared.error.lock().unwrap().as_deref(), Some("otro"));
+        *shared.error.lock().unwrap() = None;
+        show_no_frame(&shared, &ctx, false);
+        assert_eq!(shared.error.lock().unwrap().as_deref(), Some(no_frame_error().as_str()));
     }
 }

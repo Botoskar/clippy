@@ -96,9 +96,23 @@ impl Drop for PlaybackIo {
 
 /// Espera mientras la vista previa está buscando o abriendo un video. Sin bloqueos: solo mira el contador.
 pub(super) fn yield_to_playback() {
-    while PLAYBACK_IO.load(Ordering::Acquire) > 0 {
+    wait_for_playback_io(PLAYBACK_YIELD_MAX);
+}
+
+/// Espera máxima de un hilo de fondo: si una vista previa queda trabada con el contador arriba, igual sigue.
+const PLAYBACK_YIELD_MAX: Duration = Duration::from_secs(5);
+
+/// Espera mientras la vista previa busca o abre un video, como mucho `max_wait`.
+fn wait_for_playback_io(max_wait: Duration) {
+    let start = std::time::Instant::now();
+    while !playback_wait_over(PLAYBACK_IO.load(Ordering::Acquire), start.elapsed(), max_wait) {
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// La espera termina cuando no queda ninguna búsqueda/apertura en curso o cuando se agotó `max_wait`.
+fn playback_wait_over(busy: usize, waited: Duration, max_wait: Duration) -> bool {
+    busy == 0 || waited >= max_wait
 }
 
 /// Hilos que sacan portadas a la vez: con una biblioteca grande, cuatro las hacen en la mitad de tiempo que uno.
@@ -858,5 +872,16 @@ mod tests {
         assert!(decode_error(&pr).contains("HEVC"));
         pr.subtype = windows::Win32::Media::MediaFoundation::MFVideoFormat_H264;
         assert!(!decode_error(&pr).contains("HEVC"));
+    }
+
+    #[test]
+    fn playback_wait_ends_when_idle_or_after_max_wait() {
+        let max = Duration::from_secs(5);
+        assert!(playback_wait_over(0, Duration::ZERO, max));
+        assert!(!playback_wait_over(1, Duration::from_secs(1), max));
+        assert!(playback_wait_over(1, max, max));
+        let start = std::time::Instant::now();
+        wait_for_playback_io(Duration::from_millis(0));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

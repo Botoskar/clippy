@@ -164,6 +164,7 @@ impl EditorApp {
             }
             let v = self.voices.remove(i);
             v.player.pause();
+            v.player.clear_cache();
             self.idle.push(v);
         }
         if self.idle.len() > IDLE_MAX {

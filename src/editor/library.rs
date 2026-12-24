@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use std::os::windows::ffi::OsStrExt;
 use std::time::SystemTime;
 
@@ -71,6 +73,33 @@ pub struct Thumb {
 
 type Infos = Arc<Mutex<HashMap<PathBuf, Info>>>;
 type Queue = Arc<(Mutex<VecDeque<PathBuf>>, Condvar)>;
+
+/// Búsquedas/aperturas de video de la vista previa en curso. Mientras haya alguna, los hilos de fondo que leen
+/// del disco (tiras de miniaturas y formas de onda) esperan, para no competir por el disco con la búsqueda.
+static PLAYBACK_IO: AtomicUsize = AtomicUsize::new(0);
+
+/// Marca una búsqueda/apertura de video en curso; al soltarse (también si hay error o se cancela) la desmarca.
+pub(super) struct PlaybackIo;
+
+impl PlaybackIo {
+    pub(super) fn begin() -> PlaybackIo {
+        PLAYBACK_IO.fetch_add(1, Ordering::AcqRel);
+        PlaybackIo
+    }
+}
+
+impl Drop for PlaybackIo {
+    fn drop(&mut self) {
+        PLAYBACK_IO.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Espera mientras la vista previa está buscando o abriendo un video. Sin bloqueos: solo mira el contador.
+pub(super) fn yield_to_playback() {
+    while PLAYBACK_IO.load(Ordering::Acquire) > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// Hilos que sacan portadas a la vez: con una biblioteca grande, cuatro las hacen en la mitad de tiempo que uno.
 const COVER_THREADS: usize = 4;
@@ -189,6 +218,9 @@ fn worker(info: Infos, queue: Queue, ctx: egui::Context, job: fn(&Path, &Infos, 
             }
             q.pop_front().unwrap()
         };
+        // Portadas y formas de onda ceden el disco mientras la vista previa busca o abre un video. La fila ya
+        // se soltó arriba: no se espera con ningún bloqueo tomado.
+        yield_to_playback();
         job(&p, &info, &ctx);
         ctx.request_repaint();
     }
@@ -215,7 +247,29 @@ fn cover(p: &Path, info: &Infos, ctx: &egui::Context) {
     if let Some(img) = cover_image(p, &pr) {
         let tex = ctx.load_texture(format!("cover:{}", p.display()), img, egui::TextureOptions::LINEAR);
         info.lock().unwrap().entry(p.to_path_buf()).or_default().cover = Some(tex);
+    } else {
+        // Se leyó el archivo pero no se pudo decodificar (por ejemplo HEVC sin su extensión): queda marcado
+        // como error, así la tarjeta dice "No se puede leer" en vez de "Cargando…" para siempre. No se reintenta.
+        info.lock().unwrap().entry(p.to_path_buf()).or_default().error = Some(decode_error(&pr));
     }
+}
+
+/// Motivo de un clip que se lee pero no se puede decodificar (mismo texto que muestra la vista previa).
+fn decode_error(pr: &Probe) -> String {
+    if pr.codec() == "HEVC" {
+        tr!(
+            "Windows no puede decodificar este video HEVC. Instalá \"Extensiones de video HEVC\" desde Microsoft Store.",
+            "Windows can't decode this HEVC video. Install \"HEVC Video Extensions\" from the Microsoft Store.",
+            "O Windows não consegue decodificar este vídeo HEVC. Instale \"Extensões de Vídeo HEVC\" pela Microsoft Store."
+        )
+    } else {
+        tr!(
+            "Windows no puede decodificar este video.",
+            "Windows can't decode this video.",
+            "O Windows não consegue decodificar este vídeo."
+        )
+    }
+    .to_string()
 }
 
 /// Portada: el fotograma clave anterior al segundo 1 (o a la mitad, si el clip es más corto), que sale de un
@@ -229,7 +283,9 @@ pub(super) fn cover_image(p: &Path, pr: &Probe) -> Option<egui::ColorImage> {
 /// Forma de onda de un clip que no la tiene en la caché (los importados): decodifica todo el audio.
 fn wave(p: &Path, info: &Infos, ctx: &egui::Context) {
     let kf = info.lock().unwrap().get(p).and_then(|e| e.keyframes.clone());
+    yield_to_playback();
     let kf = kf.unwrap_or_else(|| media::keyframes(p).unwrap_or_default());
+    yield_to_playback();
     let wave = media::waveform(p).unwrap_or_default();
     crate::clipcache::save(p, &wave, &kf);
     info.lock().unwrap().entry(p.to_path_buf()).or_default().wave = Some(wave);
@@ -329,6 +385,7 @@ fn strip_worker(info: Infos, queue: Queue, waves: Queue, ctx: egui::Context) {
             }
             q.drain(..).collect()
         };
+        yield_to_playback();
         // La fila tiene lo más reciente adelante: se agregan de la más vieja a la más nueva, cada una primera.
         for p in new.into_iter().rev() {
             strips.retain(|s| s.path != p);
@@ -344,6 +401,7 @@ fn strip_worker(info: Infos, queue: Queue, waves: Queue, ctx: egui::Context) {
             strips.clear();
             continue;
         };
+        yield_to_playback();
         tick += 1;
         strips[k].used = tick;
         if strips[k].video.is_none() && strips.iter().filter(|s| s.video.is_some()).count() >= OPEN_STRIPS {
@@ -774,4 +832,31 @@ pub fn pretty_name(p: &Path) -> String {
         title = format!("{title} ({})", extra.join(" "));
     }
     title
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_io_guard_counts_nested_and_releases() {
+        let base = PLAYBACK_IO.load(Ordering::Acquire);
+        {
+            let _a = PlaybackIo::begin();
+            assert_eq!(PLAYBACK_IO.load(Ordering::Acquire), base + 1);
+            let b = PlaybackIo::begin();
+            assert_eq!(PLAYBACK_IO.load(Ordering::Acquire), base + 2);
+            drop(b);
+            assert_eq!(PLAYBACK_IO.load(Ordering::Acquire), base + 1);
+        }
+        assert_eq!(PLAYBACK_IO.load(Ordering::Acquire), base);
+    }
+
+    #[test]
+    fn decode_error_mentions_hevc_extension_only_for_hevc() {
+        let mut pr = Probe { subtype: windows::Win32::Media::MediaFoundation::MFVideoFormat_HEVC, ..Probe::default() };
+        assert!(decode_error(&pr).contains("HEVC"));
+        pr.subtype = windows::Win32::Media::MediaFoundation::MFVideoFormat_H264;
+        assert!(!decode_error(&pr).contains("HEVC"));
+    }
 }

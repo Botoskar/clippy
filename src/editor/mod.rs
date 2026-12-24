@@ -151,6 +151,9 @@ struct EditorApp {
     last_seek: Instant,
     /// Mientras se arrastra el cursor de reproducción: el tiempo bajo el mouse.
     scrub_t: Option<i64>,
+    /// El último tiempo al que el scrub mandó buscar: mientras se reproduce el reloj avanza, así que comparar
+    /// con él repetiría la misma búsqueda (al mantener el clic y al soltarlo).
+    last_scrub_seek: Option<i64>,
     /// Mientras se arrastra un borde o una esquina con el imán: el punto donde quedó enganchado.
     snap: Option<i64>,
     /// Lo que se tocó con el clic derecho en la línea de tiempo.
@@ -314,6 +317,7 @@ impl EditorApp {
             drag_before: None,
             last_seek: Instant::now(),
             scrub_t: None,
+            last_scrub_seek: None,
             snap: None,
             menu: Menu::None,
             settle: None,

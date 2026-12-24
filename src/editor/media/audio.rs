@@ -126,6 +126,8 @@ pub fn waveform(path: &Path) -> Result<Wave> {
         r.SetCurrentMediaType(AUDIO, None, &pcm_type()?)?;
         let mut w = WaveBuilder::new();
         loop {
+            // Ceder el disco mientras la vista previa busca o abre un video.
+            crate::editor::library::yield_to_playback();
             let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
             r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
             if let Some(s) = s {

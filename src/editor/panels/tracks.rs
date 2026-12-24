@@ -380,9 +380,12 @@ impl EditorApp {
                             self.scrub_t = Some(t);
                             ui.ctx().request_repaint(); // la hora de la barra se dibujó antes que esto
                         }
-                        if t != self.clock.pos() {
+                        // Mientras se reproduce el reloj avanza desde t: se compara con lo último que se mandó
+                        // buscar, no con el reloj, para no repetir la misma búsqueda y cancelar la anterior.
+                        if scrub_seek_needed(self.last_scrub_seek, t) {
                             if pressed || throttle {
                                 self.seek(t);
+                                self.last_scrub_seek = Some(t);
                                 self.last_seek = Instant::now();
                             } else {
                                 ui.ctx().request_repaint_after(SEEK_EVERY);
@@ -486,7 +489,9 @@ impl EditorApp {
                 Drag::Scrub | Drag::None => {
                     let t = pointer.map_or(self.pos(), |h| xt(h.x)).clamp(0, self.total());
                     self.scrub_t = None;
-                    if t != self.clock.pos() {
+                    let again = scrub_seek_needed(self.last_scrub_seek, t);
+                    self.last_scrub_seek = None;
+                    if again {
                         self.seek(t);
                     }
                 }
@@ -773,5 +778,38 @@ impl EditorApp {
         let px = tx(self.pos());
         painter.line_segment([Pos2::new(px, ruler.top() + 6.0), Pos2::new(px, lanes_bottom)], Stroke::new(2.0_f32, WHITE));
         painter.rect_filled(Rect::from_center_size(Pos2::new(px, ruler.top() + 8.0), egui::vec2(12.0, 14.0)), 3.0, WHITE);
+    }
+}
+
+/// Si el scrub tiene que mandar buscar t: solo si no es lo mismo que ya se mandó la última vez. Mientras se
+/// reproduce, el reloj avanza desde t, así que comparar con el reloj repetiría la búsqueda al mantener el clic
+/// y al soltarlo, cancelando la anterior a mitad de camino.
+fn scrub_seek_needed(last_scrub_seek: Option<i64>, t: i64) -> bool {
+    last_scrub_seek != Some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_seek_needed;
+
+    #[test]
+    fn scrub_seek_not_repeated_while_playing() {
+        // Apretar: todavía no se mandó nada, se busca t y queda anotado.
+        let t = 640_000_000;
+        let mut last = None;
+        assert!(scrub_seek_needed(last, t));
+        last = Some(t);
+        // Mantener el clic en el mismo t (el reloj ya avanzó): no se repite.
+        assert!(!scrub_seek_needed(last, t));
+        // Mover a otro t2: se busca y se anota.
+        let t2 = 740_000_000;
+        assert!(scrub_seek_needed(last, t2));
+        last = Some(t2);
+        // Soltar en el mismo t2: no se repite.
+        assert!(!scrub_seek_needed(last, t2));
+        // Soltar en otro t3: se busca.
+        assert!(scrub_seek_needed(last, 860_000_000));
+        last = None;
+        assert!(last.is_none());
     }
 }

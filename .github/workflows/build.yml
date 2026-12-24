@@ -54,6 +54,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # El tag del release (input "tag") tiene que coincidir con la versión de [package] en Cargo.toml.
+      # Si no, el exe diría otra versión y el actualizador ofrecería actualizar a la misma versión.
+      - name: Verificar que el tag coincide con la versión de Cargo.toml
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          $version = $null
+          $inPackage = $false
+          foreach ($line in Get-Content -LiteralPath Cargo.toml) {
+            if ($line -match '^\s*\[') { $inPackage = $line -match '^\s*\[package\]\s*$'; continue }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if (-not $version) { Write-Error 'No se encontró la versión de [package] en Cargo.toml'; exit 1 }
+          $tag = "$env:TAG".Trim()
+          if ($tag -eq '') { Write-Host "Sin tag: no se publica; Cargo.toml dice $version"; exit 0 }
+          $tagVersion = $tag -replace '^v', ''
+          if ($tagVersion -ne $version) { Write-Error "El tag '$tag' no coincide con la versión de Cargo.toml ($version)"; exit 1 }
+          Write-Host "OK: el tag $tag coincide con Cargo.toml ($version)"
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2

@@ -2,6 +2,7 @@
 
 mod app;
 mod clipcache;
+mod clipboard;
 mod config;
 #[cfg(feature = "devtools")]
 mod devtools;

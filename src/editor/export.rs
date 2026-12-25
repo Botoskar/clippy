@@ -56,6 +56,135 @@ impl Quality {
     }
 }
 
+/// Tamaños máximos que se ofrecen (MB decimales: 1 MB = 1 000 000 bytes).
+pub(super) const SIZE_PRESETS: [u32; 5] = [10, 20, 25, 50, 100];
+pub(super) const SIZE_MB_MIN: u32 = 5;
+pub(super) const SIZE_MB_MAX: u32 = 500;
+
+pub(super) fn clamp_size_mb(mb: u32) -> u32 {
+    mb.clamp(SIZE_MB_MIN, SIZE_MB_MAX)
+}
+
+/// Bitrate de video que haría falta para que el archivo quede cerca del tamaño pedido, antes de acotarlo.
+/// Misma cuenta que usa el plan: 94 % del tamaño para el video y el contenedor, menos 192 kbps de audio.
+pub(super) fn size_video_bitrate(size_mb: u32, total_s: f64) -> f64 {
+    size_mb as f64 * 1_000_000.0 * 8.0 * 0.94 / total_s.max(0.1) - 192_000.0
+}
+
+/// El bitrate pedido queda por debajo de 300 kbps: la imagen se va a ver mal, pero no se bloquea el export.
+pub(super) fn size_bitrate_low(size_mb: u32, total_s: f64) -> bool {
+    size_video_bitrate(size_mb, total_s) < 300_000.0
+}
+
+/// FPS de "Por tamaño": como mucho 60, y nunca más que el del origen (un clip de 30 fps no se sube a 60).
+/// chosen 0 = original.
+pub(super) fn size_max_fps(chosen: u32, src_fps: f64) -> f64 {
+    let base = if chosen == 0 || chosen as f64 >= src_fps - 0.5 { src_fps } else { chosen as f64 };
+    base.clamp(1.0, 60.0)
+}
+
+/// Si el archivo ya entra en el tope, no hay reintento. Si se pasa, un solo reintento a 30 fps
+/// (o al fps anterior si ya era menor) con el bitrate bajado en proporción al exceso, con 5 % de margen.
+/// El mínimo sigue en 300 kbps, igual que el plan de "Por tamaño".
+pub(super) fn retry_target(prev_bitrate: u32, prev_fps: u32, cap: u64, actual: u64) -> Option<(u32, u32)> {
+    if actual <= cap || actual == 0 {
+        return None;
+    }
+    let bitrate = (prev_bitrate as f64 * (cap as f64 / actual as f64) * 0.95).clamp(300_000.0, 80_000_000.0) as u32;
+    let fps = prev_fps.clamp(1, 30);
+    Some((fps, bitrate))
+}
+
+/// Piso aproximado del encoder H.264 de Media Foundation, medido con Fortnite 8 cuando el bitrate pedido queda por debajo.
+/// 1080p30 ~1,55 Mbps, 720p30 ~0,70 Mbps, 480p30 ~0,38 Mbps. A 60 fps el piso sube cerca de un 35 %.
+pub(super) fn encoder_floor_bps(short: u32, fps: f64) -> f64 {
+    let base = if short >= 1080 {
+        1_550_000.0
+    } else if short >= 720 {
+        700_000.0
+    } else {
+        380_000.0
+    };
+    if fps > 45.0 { base * 1.35 } else { base }
+}
+
+pub(super) fn estimated_size_bytes(video_bitrate: f64, short: u32, fps: f64, seconds: f64) -> f64 {
+    (video_bitrate.max(encoder_floor_bps(short, fps)) + 192_000.0) * seconds / 8.0
+}
+
+/// Baja la resolución solo si hace falta para entrar en el tope, sin pasar nunca del lado corto elegido.
+/// Si ni la más baja entra, devuelve esa y marca que hay que avisar antes de exportar.
+pub(super) fn fit_short_side(chosen_short: u32, fps: f64, video_bitrate: f64, seconds: f64, cap: f64) -> (u32, bool) {
+    let mut options = vec![chosen_short.max(2)];
+    for h in [720u32, 480] {
+        if h < chosen_short {
+            options.push(h);
+        }
+    }
+    for h in &options {
+        if estimated_size_bytes(video_bitrate, *h, fps, seconds) <= cap {
+            return (*h, false);
+        }
+    }
+    (*options.last().unwrap(), true)
+}
+
+fn discard_export_files(out: &Path) {
+    let _ = std::fs::remove_file(out);
+    let retry = out.with_extension("retry.mp4");
+    let _ = std::fs::remove_file(&retry);
+    let _ = std::fs::remove_file(out.with_extension("clippy-tmp.mp4"));
+    let _ = std::fs::remove_file(retry.with_extension("clippy-tmp.mp4"));
+}
+
+/// Exporta y, si "Por tamaño" se pasó del tope, reintenta una vez en el mismo hilo, con el mismo
+/// progreso y la misma cancelación. El reintento se escribe al lado y solo reemplaza la salida si terminó bien.
+fn export_with_size_retry(
+    edit: &media::Edit,
+    out: &Path,
+    opts: &media::ExportOpts,
+    prog: &Progress,
+    cap: Option<u64>,
+) -> anyhow::Result<String> {
+    let mode = media::export(edit, out, opts, prog)?;
+    let Some(cap) = cap else { return Ok(mode) };
+    let actual = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    let Some(target) = opts.target else { return Ok(mode) };
+    let Some((fps, bitrate)) = retry_target(target.bitrate, target.fps, cap, actual) else { return Ok(mode) };
+    if prog.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        discard_export_files(out);
+        anyhow::bail!("cancelado");
+    }
+    crate::log::log(&format!("exportar: {actual} bytes > tope {cap}, reintento a {fps} fps y {bitrate} bps"));
+    let retry_out = out.with_extension("retry.mp4");
+    let _ = std::fs::remove_file(&retry_out);
+    let seconds = (edit.len() as f64 / 1e7).max(0.1);
+    let current_short = if target.height == 0 { 1080 } else { target.height };
+    let (retry_height, _) = fit_short_side(current_short, fps as f64, bitrate as f64, seconds, cap as f64);
+    crate::log::log(&format!("exportar: reintento a {retry_height}p, {fps} fps y {bitrate} bps"));
+    let retry_opts = media::ExportOpts {
+        bitrate,
+        target: Some(media::Target { height: retry_height, fps, bitrate, constant: true }),
+    };
+    match media::export(edit, &retry_out, &retry_opts, prog) {
+        Ok(retry_mode) => {
+            let _ = std::fs::remove_file(out);
+            std::fs::rename(&retry_out, out)?;
+            Ok(retry_mode)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&retry_out);
+            let _ = std::fs::remove_file(retry_out.with_extension("clippy-tmp.mp4"));
+            if prog.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                discard_export_files(out);
+                Err(e)
+            } else {
+                crate::log::log(&format!("exportar: el reintento falló ({e:?}), se conserva el primer archivo"));
+                Ok(mode)
+            }
+        }
+    }
+}
 pub(super) struct ExportDialog {
     name: String,
     dir: PathBuf,
@@ -77,11 +206,15 @@ struct ExportPlan {
     pub(super) seconds: f64,
     pub(super) original: bool,
     pub(super) low_quality: bool,
+    /// "Por tamaño": ni 480p (o la resolución elegida, si es menor) entra en el tope.
+    pub(super) size_wont_fit: bool,
 }
 
 pub(super) struct ExportJob {
     pub(super) progress: Arc<Progress>,
     pub(super) out: PathBuf,
+    /// Tope en bytes y en MB si la calidad es "Por tamaño".
+    pub(super) size_cap: Option<(u64, u32)>,
 }
 
 impl EditorApp {
@@ -97,7 +230,7 @@ impl EditorApp {
             height: self.prefs.export_height,
             fps: self.prefs.export_fps,
             quality: self.prefs.export_quality,
-            size_mb: self.prefs.export_size_mb.max(1),
+            size_mb: clamp_size_mb(self.prefs.export_size_mb),
         });
     }
 
@@ -117,8 +250,11 @@ impl EditorApp {
         let src = self.loader.probe(&edit.first_video()?.path)?;
         let total_s = (edit.len() as f64 / 1e7).max(0.1);
         let src_fps = src.fps().max(1.0);
-        let (ow, oh) = media::canvas_size((src.width, src.height), edit.ratio, d.height);
-        let ofps = if d.fps == 0 || d.fps as f64 >= src_fps - 0.5 { src_fps } else { d.fps as f64 };
+        let (mut ow, mut oh) = media::canvas_size((src.width, src.height), edit.ratio, d.height);
+        let mut ofps = if d.fps == 0 || d.fps as f64 >= src_fps - 0.5 { src_fps } else { d.fps as f64 };
+        if d.quality == Quality::MaxSize {
+            ofps = size_max_fps(d.fps, src_fps);
+        }
         let original = d.height == 0 && d.fps == 0 && d.quality == Quality::Recommended;
 
         // ¿Se puede copiar sin recodificar? Una sola pista de piezas pegadas, del mismo formato y con
@@ -158,7 +294,7 @@ impl EditorApp {
 
         let (bitrate, constant) = match d.quality {
             Quality::MaxSize => {
-                let bits = d.size_mb as f64 * 1_000_000.0 * 8.0 * 0.94 / total_s - 192_000.0;
+                let bits = size_video_bitrate(clamp_size_mb(d.size_mb), total_s);
                 (bits.clamp(300_000.0, 80_000_000.0) as u32, true)
             }
             q => {
@@ -166,6 +302,19 @@ impl EditorApp {
                 (b.clamp(1_500_000.0, 80_000_000.0) as u32, false)
             }
         };
+        let mut size_wont_fit = false;
+        if d.quality == Quality::MaxSize {
+            let chosen_short = ow.min(oh);
+            let cap = clamp_size_mb(d.size_mb) as f64 * 1_000_000.0;
+            let (short, _) = fit_short_side(chosen_short, ofps, bitrate as f64, total_s, cap);
+            let (_, wont) = fit_short_side(chosen_short, ofps.min(30.0), bitrate as f64, total_s, cap);
+            size_wont_fit = wont;
+            if short != chosen_short {
+                let (w, h) = media::canvas_size((src.width, src.height), edit.ratio, short);
+                ow = w;
+                oh = h;
+            }
+        }
         let render_bytes = (bitrate as f64 + 192_000.0) * total_s / 8.0;
         let low = (bitrate as f64) / (ow as f64 * oh as f64 * ofps) < 0.045;
         Some(ExportPlan {
@@ -179,6 +328,7 @@ impl EditorApp {
             seconds: total_s,
             original,
             low_quality: low,
+            size_wont_fit,
         })
     }
 
@@ -265,7 +415,13 @@ impl EditorApp {
                     });
                     if d.quality == Quality::MaxSize {
                         row(ui, tr!("Tamaño máximo", "Maximum size", "Tamanho máximo"), 170.0, |ui| {
-                            seg(ui, &mut d.size_mb, &[(10, "10 MB"), (25, "25 MB"), (50, "50 MB"), (100, "100 MB")]);
+                            seg(ui, &mut d.size_mb, &SIZE_PRESETS.map(|mb| (mb, match mb { 10 => "10 MB", 20 => "20 MB", 25 => "25 MB", 50 => "50 MB", _ => "100 MB" })));
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(tr!("Otro", "Other", "Outro")).color(MUTED));
+                            let mut custom = d.size_mb as f64;
+                            if ui.add(egui::DragValue::new(&mut custom).range(SIZE_MB_MIN as f64..=SIZE_MB_MAX as f64).speed(1.0).suffix(" MB")).changed() {
+                                d.size_mb = clamp_size_mb(custom.round() as u32);
+                            }
                         });
                     }
                     ui.add_space(10.0);
@@ -313,6 +469,28 @@ impl EditorApp {
                             };
                             let len = fmt_time((p.seconds * 1e7) as i64);
                             ui.label(RichText::new(trf!("Duración {len} · {how}", "Duration {len} · {how}", "Duração {len} · {how}")).size(12.5).color(MUTED));
+                            if d.quality == Quality::MaxSize && p.size_wont_fit {
+                                ui.label(
+                                    RichText::new(tr!(
+                                        "Ni bajando a 480p y 30 fps este video entra en ese tamaño. Podés exportar igual, pero puede quedar más grande que el tope.",
+                                        "Even at 480p and 30 fps this video does not fit that size. You can still export, but it may end up larger than the limit.",
+                                        "Nem em 480p e 30 fps este vídeo cabe nesse tamanho. Você ainda pode exportar, mas pode ficar maior que o limite."
+                                    ))
+                                        .size(12.5)
+                                        .color(DANGER),
+                                );
+                            }
+                            if d.quality == Quality::MaxSize && size_bitrate_low(clamp_size_mb(d.size_mb), p.seconds) {
+                                ui.label(
+                                    RichText::new(tr!(
+                                        "Con ese tamaño el bitrate queda por debajo de 300 kbps y la imagen se va a ver muy mal. Podés exportar igual.",
+                                        "At that size the bitrate falls below 300 kbps and the picture will look very bad. You can still export.",
+                                        "Com esse tamanho o bitrate fica abaixo de 300 kbps e a imagem vai ficar muito ruim. Você ainda pode exportar."
+                                    ))
+                                        .size(12.5)
+                                        .color(DANGER),
+                                );
+                            }
                             if p.low_quality {
                                 ui.label(
                                     RichText::new(tr!(
@@ -378,7 +556,7 @@ impl EditorApp {
         self.prefs.export_height = d.height;
         self.prefs.export_fps = d.fps;
         self.prefs.export_quality = d.quality;
-        self.prefs.export_size_mb = d.size_mb;
+        self.prefs.export_size_mb = clamp_size_mb(d.size_mb);
         let rel = d.dir.strip_prefix(&self.cfg.output_dir).map(Path::to_path_buf);
         self.prefs.export_dir = Some(rel.unwrap_or_else(|_| d.dir.clone()));
         self.prefs.save();
@@ -395,18 +573,19 @@ impl EditorApp {
         }
         let edit = self.edit();
         let target = (!plan.original).then_some(media::Target {
-            height: d.height,
-            fps: d.fps,
+            height: if d.quality == Quality::MaxSize { plan.width.min(plan.height) } else { d.height },
+            fps: if d.quality == Quality::MaxSize { plan.fps.round().max(1.0) as u32 } else { d.fps },
             bitrate: plan.bitrate,
             constant: plan.constant,
         });
         let opts = media::ExportOpts { bitrate: plan.bitrate, target };
+        let size_cap = (d.quality == Quality::MaxSize).then_some((clamp_size_mb(d.size_mb) as u64 * 1_000_000, clamp_size_mb(d.size_mb)));
         let progress = Arc::new(Progress::new());
         {
             let (p, out, ctx) = (progress.clone(), out.clone(), self.ctx.clone());
             std::thread::spawn(move || {
                 let _mf = Mf::init();
-                let r = media::export(&edit, &out, &opts, &p);
+                let r = export_with_size_retry(&edit, &out, &opts, &p, size_cap.map(|c| c.0));
                 if let Err(e) = &r {
                     crate::log::log(&format!("exportar: {e:?}"));
                 }
@@ -415,7 +594,7 @@ impl EditorApp {
             });
         }
         self.message = None;
-        self.job = Some(ExportJob { progress, out });
+        self.job = Some(ExportJob { progress, out, size_cap });
     }
 
     pub(super) fn poll_export(&mut self) {
@@ -424,7 +603,21 @@ impl EditorApp {
         match res {
             Some(Ok(mode)) => {
                 let name = job.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                self.message = Some((true, trf!("Listo: {name} ({mode})", "Done: {name} ({mode})", "Pronto: {name} ({mode})"), Some(job.out.clone())));
+                let over = job.size_cap.and_then(|(cap, mb)| {
+                    let actual = std::fs::metadata(&job.out).ok()?.len();
+                    (actual > cap).then_some((actual, mb))
+                });
+                if let Some((actual, mb)) = over {
+                    let size = format!("{:.1}", actual as f64 / 1_000_000.0);
+                    let msg = trf!(
+                        "Listo: {name}, pero quedó en {size} MB y el tope era {mb} MB.",
+                        "Done: {name}, but it ended up at {size} MB and the limit was {mb} MB.",
+                        "Pronto: {name}, mas ficou em {size} MB e o limite era {mb} MB."
+                    );
+                    self.message = Some((false, msg, Some(job.out.clone())));
+                } else {
+                    self.message = Some((true, trf!("Listo: {name} ({mode})", "Done: {name} ({mode})", "Pronto: {name} ({mode})"), Some(job.out.clone())));
+                }
                 self.job = None;
                 self.scan();
             }
@@ -466,5 +659,125 @@ fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)])
         _ => {
             seg(ui, v, opts);
         }
+    }
+}
+
+/// Mensaje del aviso después de copiar un archivo al portapapeles. Conserva la ruta para que sigan los botones.
+pub(super) fn copy_feedback(result: Result<(), crate::clipboard::CopyError>, path: PathBuf) -> (bool, String, Option<PathBuf>) {
+    match result {
+        Ok(()) => (true, tr!("Archivo copiado", "File copied", "Arquivo copiado").to_string(), Some(path)),
+        Err(crate::clipboard::CopyError::Busy) => (
+            false,
+            tr!(
+                "No se pudo copiar: el portapapeles está ocupado. Probá de nuevo.",
+                "Couldn't copy: the clipboard is busy. Try again.",
+                "Não foi possível copiar: a área de transferência está ocupada. Tente de novo."
+            )
+            .to_string(),
+            Some(path),
+        ),
+        Err(crate::clipboard::CopyError::Missing) => (
+            false,
+            tr!("No se pudo copiar: el archivo ya no está.", "Couldn't copy: the file is gone.", "Não foi possível copiar: o arquivo não está mais lá.").to_string(),
+            Some(path),
+        ),
+        Err(_) => (
+            false,
+            tr!("No se pudo copiar el archivo.", "Couldn't copy the file.", "Não foi possível copiar o arquivo.").to_string(),
+            Some(path),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_include_20_and_keep_the_others() {
+        assert_eq!(SIZE_PRESETS, [10, 20, 25, 50, 100]);
+    }
+
+    #[test]
+    fn custom_size_is_clamped_to_5_through_500() {
+        assert_eq!(clamp_size_mb(0), 5);
+        assert_eq!(clamp_size_mb(4), 5);
+        assert_eq!(clamp_size_mb(5), 5);
+        assert_eq!(clamp_size_mb(20), 20);
+        assert_eq!(clamp_size_mb(500), 500);
+        assert_eq!(clamp_size_mb(501), 500);
+    }
+
+    #[test]
+    fn low_bitrate_warning_for_long_small_export_only() {
+        // 300 s a 5 MB: 5e6 * 8 * 0.94 / 300 - 192000 = -66666... < 300 kbps
+        assert!(size_bitrate_low(5, 300.0));
+        // 30 s a 10 MB y 60 s a 20 MB quedan muy por encima de 300 kbps
+        assert!(!size_bitrate_low(10, 30.0));
+        assert!(!size_bitrate_low(20, 60.0));
+        let bits = size_video_bitrate(10, 30.0);
+        assert!(bits > 300_000.0);
+        let bytes = (bits + 192_000.0) * 30.0 / 8.0;
+        assert!(bytes <= 10_000_000.0, "{bytes}");
+        let bits20 = size_video_bitrate(20, 60.0);
+        let bytes20 = (bits20 + 192_000.0) * 60.0 / 8.0;
+        assert!(bytes20 <= 20_000_000.0, "{bytes20}");
+    }
+
+    #[test]
+    fn max_size_fps_is_capped_at_60_without_upscaling() {
+        assert_eq!(size_max_fps(0, 197.68), 60.0);
+        assert_eq!(size_max_fps(120, 197.68), 60.0);
+        assert_eq!(size_max_fps(60, 197.68), 60.0);
+        assert_eq!(size_max_fps(30, 197.68), 30.0);
+        assert_eq!(size_max_fps(0, 30.0), 30.0);
+        assert_eq!(size_max_fps(60, 30.0), 30.0);
+    }
+
+    #[test]
+    fn retry_target_scales_bitrate_and_drops_to_30_fps() {
+        assert_eq!(retry_target(2_315_000, 60, 10_000_000, 10_000_000), None);
+        assert_eq!(retry_target(2_315_000, 60, 10_000_000, 9_000_000), None);
+        let (fps, bitrate) = retry_target(2_315_000, 60, 10_000_000, 15_305_637).unwrap();
+        assert_eq!(fps, 30);
+        let expect = (2_315_000.0 * (10_000_000.0 / 15_305_637.0) * 0.95) as u32;
+        assert_eq!(bitrate, expect);
+        let (fps24, _) = retry_target(2_315_000, 24, 10_000_000, 15_000_000).unwrap();
+        assert_eq!(fps24, 24);
+    }
+
+    #[test]
+    fn size_fit_lowers_resolution_but_never_raises_it() {
+        // 120 s a 10 MB: el bitrate de video pedido queda cerca de 435 kbps.
+        let bits = size_video_bitrate(10, 120.0).clamp(300_000.0, 80_000_000.0);
+        let (short, _) = fit_short_side(1080, 60.0, bits, 120.0, 10_000_000.0);
+        assert_eq!(short, 480);
+        let (short30, wont) = fit_short_side(1080, 30.0, bits, 120.0, 10_000_000.0);
+        assert_eq!(short30, 480);
+        assert!(!wont);
+        let (short720, _) = fit_short_side(720, 30.0, bits, 120.0, 10_000_000.0);
+        assert!(short720 <= 720);
+        let (short480, _) = fit_short_side(480, 30.0, bits, 120.0, 10_000_000.0);
+        assert_eq!(short480, 480);
+        // 30 s a 10 MB entra en 1080p.
+        let bits30 = size_video_bitrate(10, 30.0).clamp(300_000.0, 80_000_000.0);
+        let (keep, wont30) = fit_short_side(1080, 60.0, bits30, 30.0, 10_000_000.0);
+        assert_eq!(keep, 1080);
+        assert!(!wont30);
+    }
+
+    #[test]
+    fn cancelling_retry_removes_first_output_and_retry_file() {
+        let dir = std::env::temp_dir().join(format!("clippy-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("clip.mp4");
+        std::fs::write(&out, b"first").unwrap();
+        std::fs::write(out.with_extension("retry.mp4"), b"retry").unwrap();
+        std::fs::write(out.with_extension("clippy-tmp.mp4"), b"tmp").unwrap();
+        discard_export_files(&out);
+        assert!(!out.exists());
+        assert!(!out.with_extension("retry.mp4").exists());
+        assert!(!out.with_extension("clippy-tmp.mp4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

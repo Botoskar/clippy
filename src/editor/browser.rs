@@ -247,6 +247,7 @@ enum Do {
     Add(Vec<PathBuf>),
     Open(Option<PathBuf>),
     Reveal(PathBuf),
+    Copy(Vec<PathBuf>),
     Move(Vec<PathBuf>, PathBuf),
     Dialog(Dialog),
 }
@@ -422,6 +423,10 @@ impl EditorApp {
                 Do::Reveal(p) => {
                     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
                 }
+                Do::Copy(paths) => {
+                    let shown = paths.first().cloned().unwrap_or_default();
+                    self.message = Some(super::export::copy_feedback(crate::clipboard::copy_files(&paths), shown));
+                }
                 Do::Move(paths, dir) => self.move_assets(paths, &dir),
                 Do::Dialog(d) => self.browser.dialog = Some(d),
             }
@@ -568,6 +573,15 @@ impl EditorApp {
                     }
                     if n == 1 && ui.button(tr!("Mostrar en el Explorador", "Show in File Explorer", "Mostrar no Explorador")).clicked() {
                         todo.push(Do::Reveal(paths[0].clone()));
+                        ui.close_menu();
+                    }
+                    let copy_label = if n == 1 {
+                        tr!("Copiar archivo", "Copy file", "Copiar arquivo")
+                    } else {
+                        tr!("Copiar archivos", "Copy files", "Copiar arquivos")
+                    };
+                    if ui.button(copy_label).clicked() {
+                        todo.push(Do::Copy(paths.clone()));
                         ui.close_menu();
                     }
                     if imported == 0 {

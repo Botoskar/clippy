@@ -202,10 +202,14 @@ impl EditorApp {
                         ui.add_space(8.0);
                         ui.scope(|ui| {
                             ui.multiply_opacity(fade);
-                            let (folder, watch) = (tr!("Abrir carpeta", "Open folder", "Abrir pasta"), tr!("Ver video", "Watch video", "Ver vídeo"));
-                            let buttons = button_width(ui, Some(Glyph::Folder), folder) + button_width(ui, None, watch) + 2.0 * ui.spacing().item_spacing.x;
-                            // Los botones del aviso, solo si al lado queda lugar para leerlo (en una ventana muy angosta).
-                            if let Some(out) = out.filter(|_| ui.available_width() - buttons >= MESSAGE_MIN_W) {
+                            let (folder, watch, copy) = (tr!("Abrir carpeta", "Open folder", "Abrir pasta"), tr!("Ver video", "Watch video", "Ver vídeo"), tr!("Copiar archivo", "Copy file", "Copiar arquivo"));
+                            let gap = ui.spacing().item_spacing.x;
+                            let two = button_width(ui, Some(Glyph::Folder), folder) + button_width(ui, None, watch) + 2.0 * gap;
+                            let three = two + button_width(ui, None, copy) + gap;
+                            // En una ventana angosta se oculta primero "Copiar archivo"; si tampoco entran los otros dos, no se muestra ninguno.
+                            let show_two = out.is_some() && ui.available_width() - two >= MESSAGE_MIN_W;
+                            let show_copy = show_two && ui.available_width() - three >= MESSAGE_MIN_W;
+                            if let Some(out) = out.filter(|_| show_two) {
                                 if icon_button(ui, Glyph::Folder, folder, Kind::Secondary, Vec2::ZERO).clicked() {
                                     if let Some(d) = out.parent() {
                                         open_folder(d);
@@ -213,6 +217,9 @@ impl EditorApp {
                                 }
                                 if button(ui, watch, Kind::Secondary).clicked() {
                                     let _ = std::process::Command::new("explorer").arg(&out).spawn();
+                                }
+                                if show_copy && button(ui, copy, Kind::Secondary).clicked() {
+                                    self.message = Some(super::export::copy_feedback(crate::clipboard::copy_file(&out), out.clone()));
                                 }
                             }
                             ui.add(egui::Label::new(RichText::new(msg).color(if ok { TEXT } else { DANGER })).truncate());

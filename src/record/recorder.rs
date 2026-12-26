@@ -3,9 +3,10 @@
 //! cuadros esperando al encoder). El video se guarda en GOPs con la memoria compactada; el audio se va comprimiendo a
 //! AAC en una pista aparte (y si algo falla, PCM mezclado al vuelo).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -201,9 +202,10 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     let mut failing = None;
     // Una vez que el encoder rechazó un tamaño que no es múltiplo de 16, se graba siempre alineado.
     let mut align = false;
+    let reserver = StemReserver::default();
     loop {
         let mut untested = None;
-        match session(&mut cfg, &rx, &notify, &mut target, &mut failing, align, &mut untested) {
+        match session(&mut cfg, &rx, &notify, &mut target, &mut failing, align, &mut untested, &reserver) {
             Ok(End::Stop) => break,
             Ok(End::Restart(m)) => target.monitor = Some(m),
             Ok(End::Lost { on, back }) => {
@@ -450,6 +452,7 @@ pub(super) fn align16((w, h): (u32, u32)) -> (u32, u32) {
 /// `failing`: el error que se avisó; se olvida al volver a grabar.
 /// `align`: grabar a un tamaño múltiplo de 16. `untested`: el tamaño del video mientras el encoder todavía no
 /// entregó ningún cuadro (None hasta que se configura y otra vez cuando codifica).
+#[allow(clippy::too_many_arguments)]
 fn session(
     cfg: &mut Config,
     rx: &Receiver<Cmd>,
@@ -458,6 +461,7 @@ fn session(
     failing: &mut Option<String>,
     align: bool,
     untested: &mut Option<(u32, u32)>,
+    reserver: &StemReserver,
 ) -> Result<End> {
     let begun = Instant::now();
     let mut game = game::Detector::default();
@@ -544,7 +548,7 @@ fn session(
                     let now = now_100ns() - t0;
                     // Lo último que llegó de cada captura, para completar la pista hasta el final del clip.
                     au.poll(t0);
-                    if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify, secondary.as_ref()) && cfg.sound_on_save {
+                    if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify, secondary.as_ref(), reserver) && cfg.sound_on_save {
                         sound::play_saved();
                         au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
                     }
@@ -837,6 +841,7 @@ fn save_clip(
     frame_dur: i64,
     notify: &Notify,
     secondary: Option<&super::secondary::Secondary>,
+    reserver: &StemReserver,
 ) -> bool {
     let started = Instant::now();
     let keep = cfg.seconds as i64 * 10_000_000;
@@ -886,7 +891,8 @@ fn save_clip(
     let game = au.game.name();
     let game_dir = game.as_deref().map(clean_name).filter(|g| !g.is_empty());
     let dir = game_dir.map_or_else(|| cfg.output_dir.clone(), |g| cfg.output_dir.join(g));
-    let path = dir.join(format!("{}.mp4", next_stem(&dir, game.as_deref())));
+    let reserved = reserver.reserve(&dir, game.as_deref());
+    let path = reserved.path().to_path_buf();
     // La cámara de la segunda pantalla sigue la misma ventana: mismo t0, mismo corte. Si después falla (sin
     // cuadros, sin disco), el clip principal ya está en camino y no se toca.
     if let Some(sec) = secondary {
@@ -897,6 +903,7 @@ fn save_clip(
     // (lo lee tools/medir.ps1).
     let held = started.elapsed();
     std::thread::spawn(move || {
+        let _reserved = reserved;
         let ms = |d: Duration| d.as_millis();
         let t = Instant::now();
         let audio = audio.and_then(|a| {
@@ -931,4 +938,110 @@ fn save_clip(
         }
     });
     true
+}
+
+/// Reserva nombres de clip en vuelo para evitar colisiones cuando dos guardados eligen nombre antes de que el
+/// primero cree el archivo en disco. Al soltar ReservedPath (cuando el hilo escritor termina), libera la reserva.
+#[derive(Clone, Default)]
+pub(super) struct StemReserver {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(super) struct ReservedPath {
+    path: PathBuf,
+    key: String,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ReservedPath {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ReservedPath {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+impl StemReserver {
+    pub(super) fn reserve(&self, dir: &Path, game: Option<&str>) -> ReservedPath {
+        let mut set = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let base = next_stem(dir, game);
+        let (who, mut n) = base
+            .rsplit_once(' ')
+            .and_then(|(w, num)| num.parse::<u32>().ok().map(|n| (w.to_string(), n)))
+            .unwrap_or((base, 1));
+        loop {
+            let candidate = dir.join(format!("{who} {n}.mp4"));
+            let key = path_key(&candidate);
+            if !set.contains(&key) && !candidate.exists() {
+                set.insert(key.clone());
+                return ReservedPath { path: candidate, key, in_flight: Arc::clone(&self.in_flight) };
+            }
+            n += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clippy-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stem_reserver_assigns_distinct_names_before_files_exist() {
+        let dir = temp_dir("stem-distinct");
+        let reserver = StemReserver::default();
+
+        let first = reserver.reserve(&dir, Some("VALORANT"));
+        let second = reserver.reserve(&dir, Some("VALORANT"));
+        let no_game_1 = reserver.reserve(&dir, None);
+        let no_game_2 = reserver.reserve(&dir, None);
+
+        assert_eq!(first.path().file_name().unwrap(), "VALORANT 1.mp4");
+        assert_eq!(second.path().file_name().unwrap(), "VALORANT 2.mp4");
+        assert_eq!(no_game_1.path().file_name().unwrap(), "Clippy 1.mp4");
+        assert_eq!(no_game_2.path().file_name().unwrap(), "Clippy 2.mp4");
+
+        drop((first, second, no_game_1, no_game_2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stem_reserver_skips_existing_and_releases_on_drop() {
+        let dir = temp_dir("stem-release");
+        std::fs::write(dir.join("VALORANT 1.mp4"), b"existing").unwrap();
+        let reserver = StemReserver::default();
+
+        let r2 = reserver.reserve(&dir, Some("VALORANT"));
+        let r3 = reserver.reserve(&dir, Some("VALORANT"));
+        assert_eq!(r2.path().file_name().unwrap(), "VALORANT 2.mp4");
+        assert_eq!(r3.path().file_name().unwrap(), "VALORANT 3.mp4");
+
+        std::fs::write(r2.path(), b"written").unwrap();
+        drop(r2);
+        let r4 = reserver.reserve(&dir, Some("VALORANT"));
+        assert_eq!(r4.path().file_name().unwrap(), "VALORANT 4.mp4");
+
+        drop(r3);
+        let r3_again = reserver.reserve(&dir, Some("VALORANT"));
+        assert_eq!(r3_again.path().file_name().unwrap(), "VALORANT 3.mp4");
+
+        drop((r4, r3_again));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

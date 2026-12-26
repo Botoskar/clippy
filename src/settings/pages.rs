@@ -371,6 +371,24 @@ impl SettingsApp {
             }
             hint(ui, LABEL_W + 8.0, why);
             divider(ui);
+            row(
+                ui,
+                tr!("Extender clip (doble tecla)", "Extend clip (double press)", "Estender clipe (toque duplo)"),
+                LABEL_W,
+                |ui| {
+                    toggle(ui, &mut self.cfg.reach_back_enabled);
+                },
+            );
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "Si apretás guardar otra vez dentro de 10 s, extiende el clip 10 s hacia atrás y hasta la segunda pulsación.",
+                    "Pressing save again within 10 s extends the clip 10 s earlier and up to the second press.",
+                    "Apertar salvar de novo em até 10 s estende o clipe 10 s para trás e até o segundo toque."
+                ),
+            );
+            divider(ui);
             row(ui, tr!("Calidad", "Quality", "Qualidade"), LABEL_W, |ui| {
                 // 0 = "Personalizada": se elige el bitrate a mano.
                 let mut q = if self.custom_quality || !QUALITY.contains(&self.cfg.bitrate_mbps) { 0 } else { self.cfg.bitrate_mbps };

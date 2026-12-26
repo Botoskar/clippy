@@ -10,8 +10,13 @@ use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFA
 const SAVED_NOTES: [(f32, f32); 2] = [(1046.5, 0.075), (1568.0, 0.130)];
 /// Duración del sonido de guardado (100 ns), para silenciarlo en el audio grabado.
 pub const SAVED_LEN: i64 = ((SAVED_NOTES[0].1 + SAVED_NOTES[1].1) * 1e7) as i64;
+/// Clip extendido (reach-back): tres notas ascendentes (Do6 -> Mi6 -> Sol6).
+const EXTENDED_NOTES: [(f32, f32); 3] = [(1046.5, 0.065), (1318.5, 0.065), (1568.0, 0.130)];
+/// Duración del sonido de clip extendido (100 ns), para silenciarlo en el audio grabado.
+pub const EXTENDED_LEN: i64 = ((EXTENDED_NOTES[0].1 + EXTENDED_NOTES[1].1 + EXTENDED_NOTES[2].1) * 1e7) as i64;
 
 static SAVED: OnceLock<Vec<u8>> = OnceLock::new();
+static EXTENDED: OnceLock<Vec<u8>> = OnceLock::new();
 static PAUSED: OnceLock<Vec<u8>> = OnceLock::new();
 static RESUMED: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -23,6 +28,10 @@ fn play(w: &'static [u8]) {
 
 pub fn play_saved() {
     play(SAVED.get_or_init(|| make(&SAVED_NOTES)));
+}
+
+pub fn play_extended() {
+    play(EXTENDED.get_or_init(|| make(&EXTENDED_NOTES)));
 }
 
 /// Grabación en pausa: dos notas descendentes graves (Sol5 -> Do5).

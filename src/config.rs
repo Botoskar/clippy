@@ -102,6 +102,10 @@ impl Codec {
 /// Duración del clip que se puede elegir. El máximo real de cada PC sale de su RAM (`max_seconds`).
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 600;
+/// Segundos hacia atrás que suma la doble pulsación de guardar (reach-back).
+pub const REACH_BACK_SECS: u32 = 10;
+/// Ventana (en segundos) tras guardar un clip en la que una segunda pulsación lo extiende.
+pub const REACH_BACK_WINDOW_SECS: u32 = 10;
 /// Parte de la RAM total que puede ocupar el buffer en el peor caso (1/4).
 const RAM_SHARE: u64 = 4;
 /// Audio en crudo de cada canal en el buffer (bytes por segundo).
@@ -118,6 +122,8 @@ pub struct Config {
     pub enabled: bool,
     pub output_dir: PathBuf,
     pub seconds: u32,
+    /// Si se aprieta guardar de nuevo dentro de 10 s, extiende el clip 10 s hacia atrás y hasta la segunda pulsación.
+    pub reach_back_enabled: bool,
     pub hotkey_vk: u32,
     /// MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4
     pub hotkey_mods: u32,
@@ -206,6 +212,7 @@ impl Default for Config {
             enabled: true,
             output_dir: default_output_dir(),
             seconds: 30,
+            reach_back_enabled: true,
             hotkey_vk: 0x78, // F9
             hotkey_mods: 0,
             fps: 60,
@@ -353,6 +360,16 @@ impl Config {
 
     /// Duración máxima del clip en esta PC con la calidad elegida (múltiplo de 5 s): aunque el video
     /// llegue al bitrate completo (todo en movimiento), el buffer no pasa de un cuarto de la RAM.
+    /// Segundos que mantiene el buffer en RAM: con reach-back encendido, guarda margen para poder retroceder 10 s
+    /// durante toda la ventana de 10 s, sin pasar nunca de max_seconds. Apagado, es idéntico a seconds.
+    pub fn buffer_seconds(&self) -> u32 {
+        if self.reach_back_enabled {
+            self.seconds.saturating_add(REACH_BACK_SECS + REACH_BACK_WINDOW_SECS).min(self.max_seconds())
+        } else {
+            self.seconds
+        }
+    }
+
     pub fn max_seconds(&self) -> u32 {
         // Se cuentan los tres canales de audio: así prender el micrófono no recorta la duración.
         let per_sec = self.bitrate_mbps as u64 * 125_000 + 3 * AUDIO_BYTES_PER_SEC;

@@ -49,6 +49,9 @@ pub enum Event {
     /// Empezó a grabar, codificando con esto.
     Started(Device),
     Saved(std::path::PathBuf),
+    /// Clip extendido con reach-back: `replaced == true` si reemplazó el primero, `false` si se guardó aparte
+    /// porque el primero estaba abierto.
+    Extended { path: std::path::PathBuf, replaced: bool },
     SaveFailed(String),
     Error(String),
     /// Cambió el juego detectado (nombre del ejecutable sin ".exe").
@@ -70,7 +73,7 @@ impl Recorder {
         // Lo que se usó para guardar el clip (las muestras y la cola del Sink Writer, el MP4 a medio escribir) ya se
         // soltó cuando el hilo que guarda avisa que terminó.
         let notify: Notify = Arc::new(move |ev| {
-            if matches!(ev, Event::Saved(_)) {
+            if matches!(ev, Event::Saved(_) | Event::Extended { .. }) {
                 give_back_memory();
             }
             notify(ev)
@@ -534,26 +537,62 @@ fn session(
     let mut out = Vec::new();
     // Desde cuándo el juego está adelante en el monitor que se graba.
     let mut front_since: Option<i64> = None;
+    let (done_tx, done_rx) = mpsc::channel::<WriteDone>();
+    let mut next_save_id = 1u64;
+    let mut last_save: Option<LastSave> = None;
+    let mut pending_guard = PendingGuard::new(done_rx, |pending: PendingReachBack, first_ok| {
+        spawn_reach_back(pending, reserver.clone(), notify.clone(), first_ok);
+    });
     #[cfg(feature = "devtools")]
     let mut perf = crate::perf::Loop::default();
 
     loop {
         #[cfg(feature = "devtools")]
         let woke = now_100ns();
+        drain_write_done(&pending_guard.done_rx, &mut last_save, &mut pending_guard.pending, reserver, notify);
         loop {
             match rx.try_recv() {
                 Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Ok(End::Stop),
                 Ok(Cmd::Save(asked)) => {
+                    drain_write_done(&pending_guard.done_rx, &mut last_save, &mut pending_guard.pending, reserver, notify);
                     log(&format!("guardar: la grabadora tomó la orden {} ms después del pedido", asked.elapsed().as_millis()));
                     let now = now_100ns() - t0;
                     // Lo último que llegó de cada captura, para completar la pista hasta el final del clip.
                     au.poll(t0);
-                    if save_clip(cfg, &packets, &enc, &au, now, frame_dur, notify, secondary.as_ref(), reserver) && cfg.sound_on_save {
-                        sound::play_saved();
-                        au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
+                    let kind = save_clip(
+                        cfg,
+                        &packets,
+                        &enc,
+                        &au,
+                        now,
+                        asked,
+                        frame_dur,
+                        notify,
+                        secondary.as_ref(),
+                        reserver,
+                        &done_tx,
+                        &mut next_save_id,
+                        &mut last_save,
+                        &mut pending_guard.pending,
+                    );
+                    if cfg.sound_on_save {
+                        match kind {
+                            SaveKind::Normal => {
+                                sound::play_saved();
+                                au.masks.push((now, now + sound::SAVED_LEN + SOUND_LATENCY));
+                            }
+                            SaveKind::Extended => {
+                                sound::play_extended();
+                                au.masks.push((now, now + sound::EXTENDED_LEN + SOUND_LATENCY));
+                            }
+                            SaveKind::None => {}
+                        }
                     }
                 }
                 Ok(Cmd::Update(c)) => {
+                    if c.seconds < cfg.seconds || c.output_dir != cfg.output_dir || !c.reach_back_enabled {
+                        last_save = None;
+                    }
                     *cfg = c;
                     cap.set_cursor(cfg.cursor_on());
                     au.sync(cfg, now_100ns() - t0);
@@ -564,7 +603,7 @@ fn session(
                 Err(TryRecvError::Empty) => break,
             }
         }
-        let keep = cfg.seconds as i64 * 10_000_000;
+        let keep = cfg.buffer_seconds() as i64 * 10_000_000;
 
         let now = now_100ns() - t0;
         if au.game.poll(now) {
@@ -827,7 +866,275 @@ pub(super) fn trim_video(p: &mut VecDeque<Packet>, min_pts: i64) {
     }
 }
 
-/// Arma el trabajo de guardado y lo lanza en otro hilo. Devuelve false si no había nada que guardar.
+const REACH_BACK_100NS: i64 = crate::config::REACH_BACK_SECS as i64 * 10_000_000;
+const REACH_BACK_WINDOW: Duration = Duration::from_secs(crate::config::REACH_BACK_WINDOW_SECS as u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveKind {
+    None,
+    Normal,
+    Extended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Writing,
+    DoneOk,
+    DoneErr,
+}
+
+struct WriteDone {
+    id: u64,
+    ok: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LastSave {
+    id: u64,
+    pressed_at: Instant,
+    start: i64,
+    path: PathBuf,
+    dir: PathBuf,
+    game: Option<String>,
+    extended: bool,
+    state: WriteState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SaveDecision {
+    NewClip,
+    Extend { want_start: i64, defer: bool },
+}
+
+trait PendingItem {
+    fn first_id(&self) -> u64;
+}
+
+struct PendingReachBack {
+    first_id: u64,
+    first_path: PathBuf,
+    dir: PathBuf,
+    game: Option<String>,
+    video_type: Vec<u8>,
+    packets: Vec<Packet>,
+    base: i64,
+    end: i64,
+    frame_dur: i64,
+    audio: Option<track::Clip>,
+    held: Duration,
+    cam_tx: Option<mpsc::Sender<super::secondary::CamDecision>>,
+}
+
+impl PendingItem for PendingReachBack {
+    fn first_id(&self) -> u64 {
+        self.first_id
+    }
+}
+
+/// Guarda una extensión pendiente para garantizar que se escriba en TODAS las salidas de `session()`
+/// (`Stop`, `Restart`, `Lost` y cualquier retorno anticipado con `?`).
+struct PendingGuard<T: PendingItem, F: FnOnce(T, bool)> {
+    done_rx: Receiver<WriteDone>,
+    pending: Option<T>,
+    on_flush: Option<F>,
+}
+
+impl<T: PendingItem, F: FnOnce(T, bool)> PendingGuard<T, F> {
+    fn new(done_rx: Receiver<WriteDone>, on_flush: F) -> Self {
+        Self { done_rx, pending: None, on_flush: Some(on_flush) }
+    }
+}
+
+fn wait_for_first_write(done_rx: &Receiver<WriteDone>, first_id: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        match done_rx.recv_timeout(rem) {
+            Ok(done) if done.id == first_id => return done.ok,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+impl<T: PendingItem, F: FnOnce(T, bool)> Drop for PendingGuard<T, F> {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else { return };
+        let first_ok = wait_for_first_write(&self.done_rx, pending.first_id(), Duration::from_secs(5));
+        if let Some(f) = self.on_flush.take() {
+            f(pending, first_ok);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_save(
+    reach_back_enabled: bool,
+    has_pending: bool,
+    seconds: u32,
+    max_seconds: u32,
+    now_inst: Instant,
+    dir: &Path,
+    game: Option<&str>,
+    last: Option<&LastSave>,
+    keyframe_pts: &[i64],
+    end_pts: i64,
+) -> SaveDecision {
+    if !reach_back_enabled || has_pending {
+        return SaveDecision::NewClip;
+    }
+    let Some(last) = last else {
+        return SaveDecision::NewClip;
+    };
+    if last.extended || last.state == WriteState::DoneErr {
+        return SaveDecision::NewClip;
+    }
+    if now_inst.saturating_duration_since(last.pressed_at) > REACH_BACK_WINDOW {
+        return SaveDecision::NewClip;
+    }
+    if last.dir != dir || last.game.as_deref() != game {
+        return SaveDecision::NewClip;
+    }
+    // Si la duración configurada + 10 s ya supera max_seconds, no entra: clip nuevo sin tocar el primero.
+    if seconds.saturating_add(crate::config::REACH_BACK_SECS) > max_seconds {
+        return SaveDecision::NewClip;
+    }
+    let want_start = last.start - REACH_BACK_100NS;
+    let actual_base = keyframe_pts
+        .iter()
+        .copied()
+        .rfind(|&pts| pts <= want_start)
+        .or_else(|| keyframe_pts.first().copied());
+    let Some(base) = actual_base else {
+        return SaveDecision::NewClip;
+    };
+    // Si el primer keyframe disponible ya quedó posterior al inicio del primer clip, extender perdería
+    // el comienzo del primero: guardar un clip nuevo y no tocar el primero.
+    if base > last.start {
+        return SaveDecision::NewClip;
+    }
+    let max_dur = max_seconds as i64 * 10_000_000;
+    if end_pts - base > max_dur {
+        return SaveDecision::NewClip;
+    }
+    SaveDecision::Extend { want_start, defer: last.state == WriteState::Writing }
+}
+
+fn drain_write_done(
+    done_rx: &Receiver<WriteDone>,
+    last_save: &mut Option<LastSave>,
+    pending_reach: &mut Option<PendingReachBack>,
+    reserver: &StemReserver,
+    notify: &Notify,
+) {
+    while let Ok(done) = done_rx.try_recv() {
+        if let Some(last) = last_save.as_mut().filter(|l| l.id == done.id) {
+            last.state = if done.ok { WriteState::DoneOk } else { WriteState::DoneErr };
+        }
+        if pending_reach.as_ref().is_some_and(|p| p.first_id == done.id) {
+            if let Some(pending) = pending_reach.take() {
+                spawn_reach_back(pending, reserver.clone(), notify.clone(), done.ok);
+            }
+        }
+    }
+}
+
+fn spawn_reach_back(pending: PendingReachBack, reserver: StemReserver, notify: Notify, replace_first: bool) {
+    std::thread::spawn(move || {
+        let ms = |d: Duration| d.as_millis();
+        let t = Instant::now();
+        let audio = pending.audio.and_then(|a| {
+            let _mf = Mf::init();
+            a.complete()
+        });
+        let mixed = t.elapsed();
+        if let Some(a) = &audio {
+            let (first, last) = (&a.packets[0], &a.packets[a.packets.len() - 1]);
+            let ms_f = |t: i64| t as f64 / 10_000.0;
+            log(&format!(
+                "audio del clip extendido: {} paquetes AAC, de {:+.1} ms a {:+.1} ms del video",
+                a.packets.len(),
+                ms_f(first.pts - pending.base),
+                ms_f(last.pts + time_of(AAC_FRAME as i64) - pending.end)
+            ));
+        }
+        let t = Instant::now();
+        if replace_first {
+            let job = mux::Job {
+                path: pending.first_path,
+                video_type: pending.video_type,
+                packets: pending.packets,
+                base: pending.base,
+                frame_dur: pending.frame_dur,
+                audio,
+                cam_src: None,
+            };
+            let dir = pending.dir;
+            let game = pending.game;
+            let cam_tx = pending.cam_tx;
+            let outcome = mux::write_replace(job, || {
+                let r = reserver.reserve(&dir, game.as_deref());
+                (r.path().to_path_buf(), r)
+            });
+            if let Some(tx) = cam_tx {
+                let _ = tx.send(super::secondary::decide_cam(outcome.as_ref().map_err(|_| ())));
+            }
+            match outcome {
+                Ok(mux::ReplaceOutcome::Replaced(p)) => {
+                    let (held, mixed, written) = (ms(pending.held), ms(mixed), ms(t.elapsed()));
+                    log(&format!("clip extendido (reemplazado): {} (grabación frenada {held} ms, mezcla {mixed} ms, MP4 {written} ms)", p.display()));
+                    #[cfg(feature = "devtools")]
+                    crate::perf::saved(held as u64, mixed as u64, written as u64);
+                    notify(Event::Extended { path: p, replaced: true });
+                }
+                Ok(mux::ReplaceOutcome::SavedAsNew(p)) => {
+                    let (held, mixed, written) = (ms(pending.held), ms(mixed), ms(t.elapsed()));
+                    log(&format!("clip extendido (archivo nuevo por archivo abierto): {} (grabación frenada {held} ms, mezcla {mixed} ms, MP4 {written} ms)", p.display()));
+                    #[cfg(feature = "devtools")]
+                    crate::perf::saved(held as u64, mixed as u64, written as u64);
+                    notify(Event::Extended { path: p, replaced: false });
+                }
+                Err(e) => {
+                    log(&format!("no se pudo extender el clip: {e:?}"));
+                    notify(Event::SaveFailed(e.to_string()));
+                }
+            }
+        } else {
+            let reserved = reserver.reserve(&pending.dir, pending.game.as_deref());
+            let path = reserved.path().to_path_buf();
+            let cam_tx = pending.cam_tx;
+            let job = mux::Job {
+                path,
+                video_type: pending.video_type,
+                packets: pending.packets,
+                base: pending.base,
+                frame_dur: pending.frame_dur,
+                audio,
+                cam_src: None,
+            };
+            match mux::write(job) {
+                Ok(p) => {
+                    if let Some(tx) = cam_tx {
+                        let _ = tx.send(super::secondary::CamDecision::SaveAt(p.clone()));
+                    }
+                    let (held, mixed, written) = (ms(pending.held), ms(mixed), ms(t.elapsed()));
+                    log(&format!("clip extendido guardado como nuevo (el primero falló): {} (grabación frenada {held} ms, mezcla {mixed} ms, MP4 {written} ms)", p.display()));
+                    notify(Event::Saved(p));
+                }
+                Err(e) => {
+                    if let Some(tx) = cam_tx {
+                        let _ = tx.send(super::secondary::CamDecision::Abort);
+                    }
+                    log(&format!("no se pudo guardar el clip extendido: {e:?}"));
+                    notify(Event::SaveFailed(e.to_string()));
+                }
+            }
+            drop(reserved);
+        }
+    });
+}
+
+/// Arma el trabajo de guardado y lo lanza en otro hilo. Devuelve el tipo de guardado (o None si no había nada).
 /// `secondary`: la grabación de la segunda pantalla, si está activa; si el clip sale, se le avisa la ventana
 /// `[start, end]` y el archivo del clip para que escriba su compañero `*.cam.mp4`. Si no hay secundaria o su
 /// guardado falla, el clip principal no se entera.
@@ -838,18 +1145,23 @@ fn save_clip(
     enc: &Encoder,
     au: &AudioState,
     now: i64,
+    asked: Instant,
     frame_dur: i64,
     notify: &Notify,
     secondary: Option<&super::secondary::Secondary>,
     reserver: &StemReserver,
-) -> bool {
+    done_tx: &mpsc::Sender<WriteDone>,
+    next_save_id: &mut u64,
+    last_save: &mut Option<LastSave>,
+    pending_reach: &mut Option<PendingReachBack>,
+) -> SaveKind {
     let started = Instant::now();
-    let keep = cfg.seconds as i64 * 10_000_000;
+    let clip_len = cfg.seconds as i64 * 10_000_000;
     let no_video = || tr!("todavía no hay video en el buffer", "there's no video in the buffer yet", "ainda não há vídeo no buffer").into();
     let fail = |m: String| {
         log(&format!("guardar: se descarta, {m}"));
         notify(Event::SaveFailed(m));
-        false
+        SaveKind::None
     };
     // En "Solo juegos" sin un juego abierto, todo el buffer es negro: no se guarda un clip vacío.
     if cfg.capture_mode == CaptureMode::GamesOnly && au.game.pid().is_none() {
@@ -860,84 +1172,166 @@ fn save_clip(
         ).into());
     }
     let Some(video_type) = enc.type_blob() else { return fail(no_video()) };
-    let min = now - keep;
-    let start = packets
-        .iter()
-        .rposition(|p| p.key && p.pts <= min)
-        .or_else(|| packets.iter().position(|p| p.key));
-    let Some(start) = start else { return fail(no_video()) };
-    // Comparte los bytes con el buffer (cada paquete apunta a su bloque): no copia el video.
-    let pk: Vec<Packet> = packets.iter().skip(start).cloned().collect();
-    let base = pk[0].pts;
-    let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
-    let secs = (end - base) as f64 / 10_000_000.0;
-    // La pista va un poco detrás del presente: lo que le falta hasta el final del video se mezcla ahora con el audio
-    // que ya llegó (sin moverla) y se comprime en el hilo que guarda.
-    let audio = au.track.as_ref().and_then(|t| t.clip(base, end, &inputs(cfg, &au.game_ch, &au.mic, &au.desktop), &au.masks));
-    log(&format!(
-        "clip: {} cuadros en {secs:.1} s ({:.1} por segundo), {} fotogramas clave",
-        pk.len(),
-        pk.len() as f64 / secs,
-        pk.iter().filter(|p| p.key).count()
-    ));
-    if au.game.pid().is_none() && cfg.game_audio {
-        log("clip sin canal de juego: no se detectó ningún juego");
+    let keyframe_pts: Vec<i64> = packets.iter().filter(|p| p.key).map(|p| p.pts).collect();
+    if keyframe_pts.is_empty() {
+        return fail(no_video());
     }
+    let latest_end = packets.back().map_or(keyframe_pts[0], |p| p.pts) + frame_dur;
 
     // Mientras el juego esté abierto, sus clips van a una carpeta con su nombre adentro de la de los clips (aunque se
     // guarde con Alt+Tab en el escritorio). Sin juego, a la de los clips.
-    // El nombre del archivo también lleva el juego y un número que sigue al del último clip, para que se sepa de dónde
-    // es aunque se mueva de carpeta ("VALORANT 4").
     let game = au.game.name();
     let game_dir = game.as_deref().map(clean_name).filter(|g| !g.is_empty());
     let dir = game_dir.map_or_else(|| cfg.output_dir.clone(), |g| cfg.output_dir.join(g));
-    let reserved = reserver.reserve(&dir, game.as_deref());
-    let path = reserved.path().to_path_buf();
-    // La cámara de la segunda pantalla sigue la misma ventana: mismo t0, mismo corte. Si después falla (sin
-    // cuadros, sin disco), el clip principal ya está en camino y no se toca.
-    if let Some(sec) = secondary {
-        sec.save(base, end, &path);
-    }
-    let notify = notify.clone();
-    // Cuánto se frenó el hilo de grabación, cuánto tardó comprimir la cola del audio ("mezcla") y cuánto escribir el MP4
-    // (lo lee tools/medir.ps1).
-    let held = started.elapsed();
-    std::thread::spawn(move || {
-        let _reserved = reserved;
-        let ms = |d: Duration| d.as_millis();
-        let t = Instant::now();
-        let audio = audio.and_then(|a| {
-            let _mf = Mf::init();
-            a.complete()
-        });
-        let mixed = t.elapsed();
-        if let Some(a) = &audio {
-            let (first, last) = (&a.packets[0], &a.packets[a.packets.len() - 1]);
-            let ms = |t: i64| t as f64 / 10_000.0;
+
+    let decision = decide_save(
+        cfg.reach_back_enabled,
+        pending_reach.is_some(),
+        cfg.seconds,
+        cfg.max_seconds(),
+        asked,
+        &dir,
+        game.as_deref(),
+        last_save.as_ref(),
+        &keyframe_pts,
+        latest_end,
+    );
+
+    match decision {
+        SaveDecision::Extend { want_start, defer } => {
+            let start = packets
+                .iter()
+                .rposition(|p| p.key && p.pts <= want_start)
+                .or_else(|| packets.iter().position(|p| p.key));
+            let Some(start) = start else { return fail(no_video()) };
+            let pk: Vec<Packet> = packets.iter().skip(start).cloned().collect();
+            let base = pk[0].pts;
+            let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
+            let secs = (end - base) as f64 / 10_000_000.0;
+            let audio = au.track.as_ref().and_then(|t| t.clip(base, end, &inputs(cfg, &au.game_ch, &au.mic, &au.desktop), &au.masks));
             log(&format!(
-                "audio del clip: {} paquetes AAC, de {:+.1} ms a {:+.1} ms del video",
-                a.packets.len(),
-                ms(first.pts - base),
-                ms(last.pts + time_of(AAC_FRAME as i64) - end)
+                "reach-back: {} cuadros en {secs:.1} s ({:.1} por segundo), {} fotogramas clave (defer={defer})",
+                pk.len(),
+                pk.len() as f64 / secs,
+                pk.iter().filter(|p| p.key).count()
             ));
-        }
-        let t = Instant::now();
-        let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio, cam_src: None };
-        match mux::write(job) {
-            Ok(p) => {
-                let (held, mixed, written) = (ms(held), ms(mixed), ms(t.elapsed()));
-                log(&format!("clip guardado: {} (grabación frenada {held} ms, mezcla {mixed} ms, MP4 {written} ms)", p.display()));
-                #[cfg(feature = "devtools")]
-                crate::perf::saved(held as u64, mixed as u64, written as u64);
-                notify(Event::Saved(p));
+            let cam_tx = secondary.map(|sec| {
+                let (tx, rx) = mpsc::channel();
+                sec.save_deferred(base, end, rx);
+                tx
+            });
+            let last = last_save.as_mut().unwrap();
+            last.extended = true;
+            let pending = PendingReachBack {
+                first_id: last.id,
+                first_path: last.path.clone(),
+                dir,
+                game,
+                video_type,
+                packets: pk,
+                base,
+                end,
+                frame_dur,
+                audio,
+                held: started.elapsed(),
+                cam_tx,
+            };
+            if defer {
+                *pending_reach = Some(pending);
+            } else {
+                spawn_reach_back(pending, reserver.clone(), notify.clone(), true);
             }
-            Err(e) => {
-                log(&format!("no se pudo guardar el clip: {e:?}"));
-                notify(Event::SaveFailed(e.to_string()));
-            }
+            SaveKind::Extended
         }
-    });
-    true
+        SaveDecision::NewClip => {
+            let min = now - clip_len;
+            let start = packets
+                .iter()
+                .rposition(|p| p.key && p.pts <= min)
+                .or_else(|| packets.iter().position(|p| p.key));
+            let Some(start) = start else { return fail(no_video()) };
+            // Comparte los bytes con el buffer (cada paquete apunta a su bloque): no copia el video.
+            let pk: Vec<Packet> = packets.iter().skip(start).cloned().collect();
+            let base = pk[0].pts;
+            let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
+            let secs = (end - base) as f64 / 10_000_000.0;
+            // La pista va un poco detrás del presente: lo que le falta hasta el final del video se mezcla ahora con el audio
+            // que ya llegó (sin moverla) y se comprime en el hilo que guarda.
+            let audio = au.track.as_ref().and_then(|t| t.clip(base, end, &inputs(cfg, &au.game_ch, &au.mic, &au.desktop), &au.masks));
+            log(&format!(
+                "clip: {} cuadros en {secs:.1} s ({:.1} por segundo), {} fotogramas clave",
+                pk.len(),
+                pk.len() as f64 / secs,
+                pk.iter().filter(|p| p.key).count()
+            ));
+            if au.game.pid().is_none() && cfg.game_audio {
+                log("clip sin canal de juego: no se detectó ningún juego");
+            }
+
+            let reserved = reserver.reserve(&dir, game.as_deref());
+            let path = reserved.path().to_path_buf();
+            let save_id = *next_save_id;
+            *next_save_id += 1;
+            *last_save = Some(LastSave {
+                id: save_id,
+                pressed_at: asked,
+                start: base,
+                path: path.clone(),
+                dir,
+                game,
+                extended: false,
+                state: WriteState::Writing,
+            });
+            // La cámara de la segunda pantalla sigue la misma ventana: mismo t0, mismo corte. Si después falla (sin
+            // cuadros, sin disco), el clip principal ya está en camino y no se toca.
+            if let Some(sec) = secondary {
+                sec.save(base, end, &path);
+            }
+            let notify = notify.clone();
+            let done_tx = done_tx.clone();
+            // Cuánto se frenó el hilo de grabación, cuánto tardó comprimir la cola del audio ("mezcla") y cuánto escribir el MP4
+            // (lo lee tools/medir.ps1).
+            let held = started.elapsed();
+            std::thread::spawn(move || {
+                let _reserved = reserved;
+                let ms = |d: Duration| d.as_millis();
+                let t = Instant::now();
+                let audio = audio.and_then(|a| {
+                    let _mf = Mf::init();
+                    a.complete()
+                });
+                let mixed = t.elapsed();
+                if let Some(a) = &audio {
+                    let (first, last) = (&a.packets[0], &a.packets[a.packets.len() - 1]);
+                    let ms = |t: i64| t as f64 / 10_000.0;
+                    log(&format!(
+                        "audio del clip: {} paquetes AAC, de {:+.1} ms a {:+.1} ms del video",
+                        a.packets.len(),
+                        ms(first.pts - base),
+                        ms(last.pts + time_of(AAC_FRAME as i64) - end)
+                    ));
+                }
+                let t = Instant::now();
+                let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio, cam_src: None };
+                match mux::write(job) {
+                    Ok(p) => {
+                        let (held, mixed, written) = (ms(held), ms(mixed), ms(t.elapsed()));
+                        log(&format!("clip guardado: {} (grabación frenada {held} ms, mezcla {mixed} ms, MP4 {written} ms)", p.display()));
+                        #[cfg(feature = "devtools")]
+                        crate::perf::saved(held as u64, mixed as u64, written as u64);
+                        let _ = done_tx.send(WriteDone { id: save_id, ok: true });
+                        notify(Event::Saved(p));
+                    }
+                    Err(e) => {
+                        log(&format!("no se pudo guardar el clip: {e:?}"));
+                        let _ = done_tx.send(WriteDone { id: save_id, ok: false });
+                        notify(Event::SaveFailed(e.to_string()));
+                    }
+                }
+            });
+            SaveKind::Normal
+        }
+    }
 }
 
 /// Reserva nombres de clip en vuelo para evitar colisiones cuando dos guardados eligen nombre antes de que el
@@ -1043,5 +1437,172 @@ mod tests {
 
         drop((r4, r3_again));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_last(pressed_at: Instant, start_sec: i64, state: WriteState, extended: bool) -> LastSave {
+        LastSave {
+            id: 1,
+            pressed_at,
+            start: start_sec * 10_000_000,
+            path: PathBuf::from("C:\\clips\\VALORANT 1.mp4"),
+            dir: PathBuf::from("C:\\clips"),
+            game: Some("VALORANT".into()),
+            extended,
+            state,
+        }
+    }
+
+    #[test]
+    fn decide_save_extends_within_window_from_minus_10s_to_second_press() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(4);
+        let last = make_last(t1, 30, WriteState::DoneOk, false);
+        let kfs: Vec<i64> = (0..=65).map(|s| s * 10_000_000).collect();
+        let dec = decide_save(true, false, 30, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 64 * 10_000_000);
+        assert_eq!(dec, SaveDecision::Extend { want_start: 20 * 10_000_000, defer: false });
+    }
+
+    #[test]
+    fn decide_save_defers_snapshot_when_first_is_still_writing() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(2);
+        let last = make_last(t1, 30, WriteState::Writing, false);
+        let kfs: Vec<i64> = (0..=65).map(|s| s * 10_000_000).collect();
+        let dec = decide_save(true, false, 30, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 62 * 10_000_000);
+        assert_eq!(dec, SaveDecision::Extend { want_start: 20 * 10_000_000, defer: true });
+    }
+
+    #[test]
+    fn decide_save_third_press_is_new_clip() {
+        let t1 = Instant::now();
+        let t3 = t1 + Duration::from_secs(6);
+        let last = make_last(t1, 30, WriteState::DoneOk, true);
+        let kfs: Vec<i64> = (0..=70).map(|s| s * 10_000_000).collect();
+        let dec = decide_save(true, false, 30, 600, t3, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 66 * 10_000_000);
+        assert_eq!(dec, SaveDecision::NewClip);
+    }
+
+    #[test]
+    fn decide_save_exceeding_max_seconds_saves_new_clip_without_touching_first() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(5);
+        // Caso 1: seconds ya está al límite de max_seconds (600 + 10 > 600).
+        let last = make_last(t1, 30, WriteState::DoneOk, false);
+        let kfs: Vec<i64> = (0..=70).map(|s| s * 10_000_000).collect();
+        assert_eq!(
+            decide_save(true, false, 600, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 65 * 10_000_000),
+            SaveDecision::NewClip
+        );
+        // Caso 2: seconds = 585, max_seconds = 600, pero duración real con +10 s y +8 s de separación = 603 s > 600 s.
+        let last2 = make_last(t1, 20, WriteState::DoneOk, false);
+        let kfs2: Vec<i64> = (0..=620).map(|s| s * 10_000_000).collect();
+        assert_eq!(
+            decide_save(true, false, 585, 600, t1 + Duration::from_secs(8), Path::new("C:\\clips"), Some("VALORANT"), Some(&last2), &kfs2, 613 * 10_000_000),
+            SaveDecision::NewClip
+        );
+    }
+
+    #[test]
+    fn decide_save_respects_flag_window_game_dir_and_error() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(3);
+        let last = make_last(t1, 30, WriteState::DoneOk, false);
+        let kfs: Vec<i64> = (0..=65).map(|s| s * 10_000_000).collect();
+        // Flag apagado.
+        assert_eq!(decide_save(false, false, 30, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 63 * 10_000_000), SaveDecision::NewClip);
+        // Ventana vencida (> 10 s).
+        assert_eq!(decide_save(true, false, 30, 600, t1 + Duration::from_secs(11), Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 71 * 10_000_000), SaveDecision::NewClip);
+        // Cambió el juego.
+        assert_eq!(decide_save(true, false, 30, 600, t2, Path::new("C:\\clips"), Some("CS2"), Some(&last), &kfs, 63 * 10_000_000), SaveDecision::NewClip);
+        // Cambió la carpeta.
+        assert_eq!(decide_save(true, false, 30, 600, t2, Path::new("C:\\other"), Some("VALORANT"), Some(&last), &kfs, 63 * 10_000_000), SaveDecision::NewClip);
+        // El primero falló al escribir.
+        let failed = make_last(t1, 30, WriteState::DoneErr, false);
+        assert_eq!(decide_save(true, false, 30, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&failed), &kfs, 63 * 10_000_000), SaveDecision::NewClip);
+    }
+
+    #[test]
+    fn buffer_retention_matches_flag_and_caps_at_max_seconds() {
+        let mut cfg = Config::default();
+        cfg.seconds = 30;
+        cfg.reach_back_enabled = false;
+        assert_eq!(cfg.buffer_seconds(), 30);
+
+        cfg.reach_back_enabled = true;
+        assert_eq!(cfg.buffer_seconds(), (30 + 20).min(cfg.max_seconds()));
+
+        cfg.seconds = cfg.max_seconds();
+        assert_eq!(cfg.buffer_seconds(), cfg.max_seconds());
+
+        cfg.seconds = cfg.max_seconds().saturating_sub(5);
+        assert_eq!(cfg.buffer_seconds(), cfg.max_seconds());
+    }
+
+    #[test]
+    fn decide_save_does_not_overwrite_pending_reach_back() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(2);
+        let last = make_last(t1, 30, WriteState::DoneOk, false);
+        let kfs: Vec<i64> = (0..=65).map(|s| s * 10_000_000).collect();
+        assert_eq!(
+            decide_save(true, true, 30, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 62 * 10_000_000),
+            SaveDecision::NewClip
+        );
+    }
+
+    #[test]
+    fn decide_save_rejects_when_earliest_keyframe_is_after_first_start() {
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(3);
+        let last = make_last(t1, 30, WriteState::DoneOk, false);
+        // El buffer recortó y el primer keyframe disponible está en 32 s (> 30 s del inicio del 1.º).
+        let kfs: Vec<i64> = (32..=65).map(|s| s * 10_000_000).collect();
+        assert_eq!(
+            decide_save(true, false, 30, 600, t2, Path::new("C:\\clips"), Some("VALORANT"), Some(&last), &kfs, 63 * 10_000_000),
+            SaveDecision::NewClip
+        );
+    }
+
+    #[test]
+    fn pending_guard_flushes_on_early_error_and_restart_exits() {
+        struct DummyPending(u64);
+        impl PendingItem for DummyPending {
+            fn first_id(&self) -> u64 {
+                self.0
+            }
+        }
+
+        // Caso 1: salida por error con `?`.
+        let (tx, rx) = mpsc::channel();
+        let flushed = Arc::new(Mutex::new(None::<(u64, bool)>));
+        let flushed_c = Arc::clone(&flushed);
+        let run_err = || -> Result<()> {
+            let mut guard = PendingGuard::new(rx, move |p: DummyPending, ok| {
+                *flushed_c.lock().unwrap() = Some((p.0, ok));
+            });
+            guard.pending = Some(DummyPending(7));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = tx.send(WriteDone { id: 7, ok: true });
+            });
+            anyhow::bail!("simulated session error");
+        };
+        assert!(run_err().is_err());
+        assert_eq!(*flushed.lock().unwrap(), Some((7, true)));
+
+        // Caso 2: salida por Restart/Lost.
+        let (tx2, rx2) = mpsc::channel();
+        let flushed2 = Arc::new(Mutex::new(None::<(u64, bool)>));
+        let flushed2_c = Arc::clone(&flushed2);
+        let run_restart = || -> Result<End> {
+            let mut guard = PendingGuard::new(rx2, move |p: DummyPending, ok| {
+                *flushed2_c.lock().unwrap() = Some((p.0, ok));
+            });
+            guard.pending = Some(DummyPending(9));
+            let _ = tx2.send(WriteDone { id: 9, ok: false });
+            Ok(End::Restart(HMONITOR::default()))
+        };
+        assert!(matches!(run_restart(), Ok(End::Restart(_))));
+        assert_eq!(*flushed2.lock().unwrap(), Some((9, false)));
     }
 }

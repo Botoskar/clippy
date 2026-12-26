@@ -299,6 +299,32 @@ impl App {
         self.balloon_clip = Some(clip);
     }
 
+    fn extended(&mut self, clip: std::path::PathBuf, replaced: bool) {
+        if !self.cfg.notify_on_save {
+            return;
+        }
+        let open = tr!("Tocá acá para abrirlo en el editor.", "Click here to open it in the editor.", "Clique aqui para abri-lo no editor.");
+        if replaced {
+            let title = tr!("Clip extendido", "Clip extended", "Clipe estendido");
+            let body = tr!(
+                "Se sumaron 10 s anteriores hasta la segunda pulsación.",
+                "Added 10 s earlier up to the second press.",
+                "Foram adicionados 10 s anteriores até o segundo toque."
+            );
+            self.notify(title, &format!("{body} {open}"), NIIF_INFO | NIIF_NOSOUND);
+        } else {
+            let name = clip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let title = tr!("Clip extendido guardado aparte", "Extended clip saved separately", "Clipe estendido salvo à parte");
+            let body = trf!(
+                "El clip anterior estaba abierto; se guardó como {name}.",
+                "The previous clip was open; saved as {name}.",
+                "O clipe anterior estava aberto; salvo como {name}."
+            );
+            self.notify(title, &format!("{body} {open}"), NIIF_INFO | NIIF_NOSOUND);
+        }
+        self.balloon_clip = Some(clip);
+    }
+
     fn save_clip(&self) {
         if let Some(r) = &self.rec {
             r.save();
@@ -332,6 +358,7 @@ impl App {
             }
             // El sonido lo reproduce la grabadora al instante; acá, la notificación.
             Event::Saved(p) => self.saved(p),
+            Event::Extended { path, replaced } => self.extended(path, replaced),
             Event::GameHidden(hidden) => {
                 // El globo sale al dejar de verse el juego, no si cambia el motivo ni en cada reintento.
                 let new = self.status.hidden.is_none() && hidden.is_some();

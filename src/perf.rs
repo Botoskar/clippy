@@ -571,7 +571,7 @@ pub fn soak(args: &[String]) -> i32 {
                 Event::Game(g) => log.push(format!("{t:.0} s: juego {}", g.as_deref().unwrap_or("ninguno"))),
                 Event::GameHidden(Some(m)) => log.push(format!("{t:.0} s: no se ve el juego: {m}")),
                 Event::GameHidden(None) => log.push(format!("{t:.0} s: se ve el juego otra vez")),
-                Event::Saved(_) => (saving, ok) = (false, ok + 1),
+                Event::Saved(_) | Event::Extended { .. } => (saving, ok) = (false, ok + 1),
                 Event::SaveFailed(m) => {
                     saving = false;
                     failed.push(format!("{t:.0} s: {m}"));
@@ -667,7 +667,7 @@ fn session_once(cfg: &crate::config::Config, secs: u64) -> bool {
     let rec = Recorder::start(cfg.clone(), notify);
     std::thread::sleep(Duration::from_secs(secs));
     rec.save();
-    let saved = (0..10).any(|_| matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::Saved(_))));
+    let saved = (0..10).any(|_| matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::Saved(_) | Event::Extended { .. })));
     drop(rec);
     std::thread::sleep(Duration::from_secs(2));
     saved

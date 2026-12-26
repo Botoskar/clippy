@@ -174,7 +174,7 @@ fn test_mode(args: &[String]) -> i32 {
             Ok(crate::record::recorder::Event::Game(g)) => println!("juego: {}", g.as_deref().unwrap_or("ninguno")),
             // En las pruebas no importa: si el juego quedó tapado para la captura, el clip sale vacío y avisa.
             Ok(crate::record::recorder::Event::GameHidden(_)) => {}
-            Ok(crate::record::recorder::Event::Saved(p)) => {
+            Ok(crate::record::recorder::Event::Saved(p)) | Ok(crate::record::recorder::Event::Extended { path: p, .. }) => {
                 println!("OK {}", p.display());
                 return 0;
             }

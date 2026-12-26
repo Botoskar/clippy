@@ -6,11 +6,25 @@ use super::geom::{canvas_hit, drag_cam, drag_frame, frame_handles, image_mesh, r
 #[cfg(feature = "devtools")]
 use super::TestCanvasLayout;
 use super::{CamGeom, CropTarget, DragStart, DragTarget, FrameDrag, FrameDragMode, Hit, LayerGeom, SnapGuides, BAR_GAP, BAR_H, CROP_GAP, CROP_SHAPES_MIN, FRAME_DRAG_THRESHOLD, RATIOS};
-use crate::editor::media::{Frame, Overlay};
+use crate::editor::media::{Frame, Overlay, Ratio};
 use crate::editor::shortcuts::{self, Act};
 use crate::editor::EditorApp;
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
+
+/// Proporciones de la barra de abajo que van como botón de 1 clic (las demás quedan en el menú).
+const QUICK_RATIOS: [(Ratio, &str); 4] = [((16, 9), "16:9"), ((9, 16), "9:16"), ((1, 1), "1:1"), ((4, 3), "4:3")];
+
+/// Si la proporción es una de las que van como botón de 1 clic.
+fn is_quick_ratio(ratio: Option<Ratio>) -> bool {
+    QUICK_RATIOS.iter().any(|(q, _)| Some(*q) == ratio)
+}
+
+/// Si en la barra de abajo entran los 4 botones de proporción junto con el menú.
+fn ratio_buttons_fit(available: f32, needed: f32) -> bool {
+    available >= needed
+}
+
 impl EditorApp {
     /// La caja de la cámara como se ve (si hay overlay, su reproductor publicó cuadro y una pieza de cámara
     /// cubre el cursor): geometría de pantalla para dibujarla y tocarla.
@@ -427,7 +441,8 @@ impl EditorApp {
         self.frame_click_used = false;
     }
 
-    /// Barra de abajo: la proporción del lienzo y la pantalla completa.
+    /// Barra de abajo: la proporción del lienzo y la pantalla completa. Si entra, 16:9, 9:16, 1:1 y 4:3 van como
+    /// botones de 1 clic y el menú guarda Original, 4:5 y 21:9; si no entra, queda el menú solo con todas.
     fn ratio_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
         let tip = format!("{} ({})", Act::Fullscreen.label(), shortcuts::short(&self.prefs.keys, Act::Fullscreen));
@@ -437,7 +452,25 @@ impl EditorApp {
             }
         });
         let current = RATIOS.iter().find(|r| r.0 == self.ratio).map_or("Original", |r| r.1);
-        let r = button(&mut ui, current, Kind::Secondary).on_hover_text(tr!("Forma del video: horizontal, vertical, cuadrado…", "Video shape: landscape, portrait, square…", "Formato do vídeo: horizontal, vertical, quadrado…"));
+        let quick_active = is_quick_ratio(self.ratio);
+        let more = tr!("Más", "More", "Mais");
+        let label = tr!("Proporción", "Aspect ratio", "Proporção");
+        // Lo que ocupan, de derecha a izquierda: pantalla completa, el menú (con su texto más largo posible), los 4
+        // botones, «Proporción» y los espacios entre ellos. Si no entra, se vuelve al menú solo.
+        let gap = ui.spacing().item_spacing.x;
+        let label_w = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::PLACEHOLDER).size().x;
+        let quick_w: f32 = QUICK_RATIOS.iter().map(|(_, l)| button_width(&ui, None, l)).sum();
+        let menu_w = RATIOS.iter().filter(|(r, _)| !is_quick_ratio(*r)).map(|(_, l)| *l).chain([more]).map(|l| button_width(&ui, None, l)).fold(0.0, f32::max);
+        let needed = ICON_BUTTON + menu_w + quick_w + label_w + 6.0 * gap;
+        let compact = !ratio_buttons_fit(ui.available_width(), needed);
+        let (text, kind) = if compact {
+            (current, Kind::Secondary)
+        } else if quick_active {
+            (more, Kind::Secondary)
+        } else {
+            (current, Kind::Selected)
+        };
+        let r = button(&mut ui, text, kind).on_hover_text(tr!("Forma del video: horizontal, vertical, cuadrado…", "Video shape: landscape, portrait, square…", "Formato do vídeo: horizontal, vertical, quadrado…"));
         let menu = ui.id().with("ratio_menu");
         if r.clicked() {
             ui.memory_mut(|m| m.toggle_popup(menu));
@@ -447,6 +480,9 @@ impl EditorApp {
         egui::popup_above_or_below_widget(&ui, menu, &r, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(170.0);
             for (ratio, label) in RATIOS {
+                if !compact && is_quick_ratio(ratio) {
+                    continue;
+                }
                 let tip = match (ratio, first) {
                     (None, Some((w, h))) => trf!("Como el primer clip ({w}×{h})", "Like the first clip ({w}×{h})", "Como o primeiro clipe ({w}×{h})"),
                     (None, None) => tr!("Como el primer clip", "Like the first clip", "Como o primeiro clipe").to_string(),
@@ -457,9 +493,43 @@ impl EditorApp {
                 }
             }
         });
+        if !compact {
+            // De derecha a izquierda: 4:3, 1:1, 9:16 y 16:9, así quedan en el orden de la lista.
+            for (ratio, label) in QUICK_RATIOS.iter().rev() {
+                let kind = if self.ratio == Some(*ratio) { Kind::Selected } else { Kind::Secondary };
+                let tip = trf!("{} de ancho por {} de alto", "{} wide by {} tall", "{} de largura por {} de altura", ratio.0, ratio.1);
+                if button(&mut ui, label, kind).on_hover_text(tip).clicked() {
+                    pick = Some(Some(*ratio));
+                }
+            }
+        }
         if let Some(r) = pick {
             self.set_ratio(r);
         }
-        ui.label(RichText::new(tr!("Proporción", "Aspect ratio", "Proporção")).size(13.0).color(MUTED));
+        ui.label(RichText::new(label).size(13.0).color(MUTED));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_ratios_are_the_four_one_click_buttons() {
+        for r in [Some((16, 9)), Some((9, 16)), Some((1, 1)), Some((4, 3))] {
+            assert!(is_quick_ratio(r), "{r:?}");
+        }
+        for r in [None, Some((4, 5)), Some((21, 9))] {
+            assert!(!is_quick_ratio(r), "{r:?}");
+        }
+        // Cada proporción de la lista es un botón de 1 clic o queda en el menú.
+        assert_eq!(RATIOS.iter().filter(|(r, _)| is_quick_ratio(*r)).count(), QUICK_RATIOS.len());
+    }
+
+    #[test]
+    fn ratio_buttons_fall_back_to_the_menu_when_they_do_not_fit() {
+        assert!(ratio_buttons_fit(500.0, 420.0));
+        assert!(ratio_buttons_fit(420.0, 420.0));
+        assert!(!ratio_buttons_fit(419.0, 420.0));
     }
 }

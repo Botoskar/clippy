@@ -4,9 +4,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use std::os::windows::ffi::OsStrExt;
 use std::time::SystemTime;
 
@@ -115,6 +116,48 @@ fn playback_wait_over(busy: usize, waited: Duration, max_wait: Duration) -> bool
     busy == 0 || waited >= max_wait
 }
 
+/// Último tick de la reproducción, en ms monotónicos desde `PLAYBACK_EPOCH` más 1 (0 = no se está
+/// reproduciendo). No es un contador: es una marca de tiempo que vence sola.
+static PLAYBACK_TICK: AtomicU64 = AtomicU64::new(0);
+static PLAYBACK_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// La reproducción se considera activa mientras el último tick tenga menos de esto. Si la ventana deja de
+/// marcar (se cierra el reproductor o se traba), la señal vence sola y los hilos de fondo siguen.
+const PLAYBACK_ACTIVE_TTL_MS: u64 = 500;
+
+fn playback_now_ms() -> u64 {
+    PLAYBACK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Marca que se está reproduciendo ahora (la ventana lo hace en cada cuadro mientras reproduce).
+pub(super) fn touch_playback_active() {
+    PLAYBACK_TICK.store(playback_now_ms() + 1, Ordering::Release);
+}
+
+/// Apaga la señal ya, sin esperar a que venza (al pausar o terminar el clip).
+pub(super) fn clear_playback_active() {
+    PLAYBACK_TICK.store(0, Ordering::Release);
+}
+
+/// Si la marca `tick` sigue activa en el instante `now_ms`.
+fn playback_tick_active(tick: u64, now_ms: u64) -> bool {
+    tick != 0 && (now_ms + 1).saturating_sub(tick) < PLAYBACK_ACTIVE_TTL_MS
+}
+
+/// Si se está reproduciendo: hubo un tick hace menos de 500 ms.
+pub(super) fn playback_active() -> bool {
+    playback_tick_active(PLAYBACK_TICK.load(Ordering::Acquire), playback_now_ms())
+}
+
+/// Espera mientras se está reproduciendo, para que la forma de onda y las tiras de miniaturas dejen el disco
+/// a la vista previa. Sin tope propio: la señal vence sola. Sin bloqueos: solo mira la marca de tiempo.
+/// No cambia la espera de `yield_to_playback` (búsquedas y aperturas).
+pub(super) fn wait_while_playing() {
+    while playback_active() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Hilos que sacan portadas a la vez: con una biblioteca grande, cuatro las hacen en la mitad de tiempo que uno.
 const COVER_THREADS: usize = 4;
 
@@ -164,7 +207,7 @@ impl Loader {
             strip = e.strip_requested;
             *e = Info { stamp: Some(stamp), ..Info::default() };
         }
-        let cover = !e.cover_requested;
+        let cover = !e.cover_requested && e.cover.is_none() && e.error.is_none();
         e.cover_requested = true;
         e.strip_requested |= strip;
         drop(info);
@@ -174,6 +217,38 @@ impl Loader {
         if cover {
             Self::push(&self.covers, path);
         }
+    }
+
+    /// Saca de la cola de portadas los pedidos que ya no están visibles y resetea `cover_requested`
+    /// (si todavía no tienen portada ni error) para que vuelvan a pedirse al volver a verlos.
+    /// No toca la tira ni la forma de onda.
+    pub fn prune_covers(&self, visible: &HashSet<&Path>) -> usize {
+        let removed: Vec<PathBuf> = {
+            let mut q = self.covers.0.lock().unwrap();
+            let mut kept = VecDeque::with_capacity(q.len());
+            let mut dropped = Vec::new();
+            while let Some(p) = q.pop_front() {
+                if visible.contains(p.as_path()) {
+                    kept.push_back(p);
+                } else {
+                    dropped.push(p);
+                }
+            }
+            *q = kept;
+            dropped
+        };
+        let count = removed.len();
+        if count > 0 {
+            let mut info = self.info.lock().unwrap();
+            for p in removed {
+                if let Some(e) = info.get_mut(&p) {
+                    if e.cover.is_none() && e.error.is_none() {
+                        e.cover_requested = false;
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Pide la tira de miniaturas y la forma de onda (prioridad: está en la línea de tiempo).
@@ -294,16 +369,69 @@ pub(super) fn cover_image(p: &Path, pr: &Probe) -> Option<egui::ColorImage> {
     v.key_frame_before((pr.duration / 2).min(10_000_000)).ok().flatten()
 }
 
+/// Intervalo entre avances parciales de la forma de onda mientras se decodifica.
+const WAVE_PARTIAL_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Si `p` ya tiene forma de onda en memoria. Los parciales los publica un solo hilo (el de las ondas), así que
+/// una onda presente al empezar un trabajo ya está terminada (o es la vacía que deja un error).
+fn wave_ready(p: &Path, info: &Infos) -> bool {
+    info.lock().unwrap().get(p).is_some_and(|e| e.wave.is_some())
+}
+
+/// Ejecuta la decodificación progresiva de la forma de onda: publica parciales sin tocar la caché
+/// y guarda en disco solo cuando termina entera; un error nunca se guarda y deja una onda vacía, para que
+/// la pista salga de "Cargando audio…". Si `p` ya tiene onda (por ejemplo, un segundo pedido del mismo
+/// clip), no decodifica ni toca la que hay.
+fn run_wave<F, P, S>(p: &Path, info: &Infos, decode: F, mut on_repaint: P, mut save_cache: S) -> bool
+where
+    F: FnOnce(&mut dyn FnMut(Wave)) -> anyhow::Result<Wave>,
+    P: FnMut(),
+    S: FnMut(&Path, &Wave),
+{
+    if wave_ready(p, info) {
+        return true;
+    }
+    let mut publish = |partial: Wave| {
+        if partial.is_empty() {
+            return;
+        }
+        info.lock().unwrap().entry(p.to_path_buf()).or_default().wave = Some(partial);
+        on_repaint();
+    };
+    match decode(&mut publish) {
+        Ok(full) => {
+            save_cache(p, &full);
+            info.lock().unwrap().entry(p.to_path_buf()).or_default().wave = Some(full);
+            on_repaint();
+            true
+        }
+        Err(_) => {
+            info.lock().unwrap().entry(p.to_path_buf()).or_default().wave = Some(Wave::default());
+            on_repaint();
+            false
+        }
+    }
+}
+
 /// Forma de onda de un clip que no la tiene en la caché (los importados): decodifica todo el audio.
 fn wave(p: &Path, info: &Infos, ctx: &egui::Context) {
+    // Un segundo pedido del mismo clip, con la onda ya hecha: no se vuelve a leer nada.
+    if wave_ready(p, info) {
+        return;
+    }
     let kf = info.lock().unwrap().get(p).and_then(|e| e.keyframes.clone());
     yield_to_playback();
+    wait_while_playing();
     let kf = kf.unwrap_or_else(|| media::keyframes(p).unwrap_or_default());
     yield_to_playback();
-    let wave = media::waveform(p).unwrap_or_default();
-    crate::clipcache::save(p, &wave, &kf);
-    info.lock().unwrap().entry(p.to_path_buf()).or_default().wave = Some(wave);
-    ctx.request_repaint();
+    wait_while_playing();
+    run_wave(
+        p,
+        info,
+        |on_partial| media::waveform_progressive(p, WAVE_PARTIAL_INTERVAL, on_partial),
+        || ctx.request_repaint(),
+        |path, full| crate::clipcache::save(path, full, &kf),
+    );
 }
 
 /// Decodificadores de tira abiertos a la vez, como mucho: abrir uno tarda unos 300 ms, pero cada uno ocupa
@@ -400,6 +528,8 @@ fn strip_worker(info: Infos, queue: Queue, waves: Queue, ctx: egui::Context) {
             q.drain(..).collect()
         };
         yield_to_playback();
+        // Mientras se reproduce, la tira espera sin bloqueos tomados y sigue desde donde estaba.
+        wait_while_playing();
         // La fila tiene lo más reciente adelante: se agregan de la más vieja a la más nueva, cada una primera.
         for p in new.into_iter().rev() {
             strips.retain(|s| s.path != p);
@@ -416,6 +546,7 @@ fn strip_worker(info: Infos, queue: Queue, waves: Queue, ctx: egui::Context) {
             continue;
         };
         yield_to_playback();
+        wait_while_playing();
         tick += 1;
         strips[k].used = tick;
         if strips[k].video.is_none() && strips.iter().filter(|s| s.video.is_some()).count() >= OPEN_STRIPS {
@@ -867,6 +998,33 @@ mod tests {
     }
 
     #[test]
+    fn playback_active_signal_expires_on_its_own() {
+        // Sin marca: inactiva.
+        assert!(!playback_tick_active(0, 10_000));
+        // Marca tomada en t = 1000 ms (guardada como 1001).
+        let tick = 1_001;
+        assert!(playback_tick_active(tick, 1_000));
+        assert!(playback_tick_active(tick, 1_499));
+        assert!(!playback_tick_active(tick, 1_500));
+        assert!(!playback_tick_active(tick, 60_000));
+
+        // Con el reloj real y sin limpiar: vence sola pasados los 500 ms.
+        touch_playback_active();
+        assert!(playback_active());
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!playback_active());
+        let start = Instant::now();
+        wait_while_playing();
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        // Limpiar la apaga enseguida.
+        touch_playback_active();
+        assert!(playback_active());
+        clear_playback_active();
+        assert!(!playback_active());
+    }
+
+    #[test]
     fn decode_error_mentions_hevc_extension_only_for_hevc() {
         let mut pr = Probe { subtype: windows::Win32::Media::MediaFoundation::MFVideoFormat_HEVC, ..Probe::default() };
         assert!(decode_error(&pr).contains("HEVC"));
@@ -883,5 +1041,148 @@ mod tests {
         let start = std::time::Instant::now();
         wait_for_playback_io(Duration::from_millis(0));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    fn inert_loader() -> Loader {
+        Loader { info: Infos::default(), covers: Queue::default(), strips: Queue::default() }
+    }
+
+    #[test]
+    fn prune_covers_removes_offscreen_resets_flag_and_keeps_strip_and_wave() {
+        let loader = inert_loader();
+        let stamp = (100, SystemTime::UNIX_EPOCH);
+        let paths: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("clip_{i}.mp4"))).collect();
+        for p in &paths {
+            loader.want_cover(p, stamp);
+        }
+        // Simular tira y onda activas en el clip 0 (abierto en línea de tiempo).
+        loader.want_strip(&paths[0]);
+        let open_wave: Wave = [(10, 5), (20, 10)].into_iter().collect();
+        loader.info.lock().unwrap().get_mut(&paths[0]).unwrap().wave = Some(open_wave.clone());
+
+        assert_eq!(loader.covers.0.lock().unwrap().len(), 5);
+        let visible: HashSet<&Path> = [paths[3].as_path(), paths[4].as_path()].into_iter().collect();
+        let pruned = loader.prune_covers(&visible);
+        assert_eq!(pruned, 3);
+        assert_eq!(loader.covers.0.lock().unwrap().len(), 2);
+
+        {
+            let info = loader.info.lock().unwrap();
+            for i in 0..3 {
+                assert!(!info[&paths[i]].cover_requested, "clip {i} debe resetear cover_requested");
+            }
+            for i in 3..5 {
+                assert!(info[&paths[i]].cover_requested, "clip {i} visible sigue pedido");
+            }
+            // Tira y onda del clip abierto intactas.
+            assert!(info[&paths[0]].strip_requested);
+            assert_eq!(info[&paths[0]].wave, Some(open_wave));
+        }
+        assert_eq!(loader.strips.0.lock().unwrap().len(), 1);
+
+        // Al volver a ver clip 0, se vuelve a encolar y no queda colgado.
+        loader.want_cover(&paths[0], stamp);
+        assert_eq!(loader.covers.0.lock().unwrap().len(), 3);
+        assert!(loader.info.lock().unwrap()[&paths[0]].cover_requested);
+    }
+
+    #[test]
+    fn prune_covers_does_not_retry_failed_cover() {
+        let loader = inert_loader();
+        let stamp = (100, SystemTime::UNIX_EPOCH);
+        let bad = PathBuf::from("bad.mp4");
+        loader.want_cover(&bad, stamp);
+        loader.info.lock().unwrap().get_mut(&bad).unwrap().error = Some("decode failed".into());
+
+        let empty: HashSet<&Path> = HashSet::new();
+        let pruned = loader.prune_covers(&empty);
+        assert_eq!(pruned, 1);
+        assert!(loader.info.lock().unwrap()[&bad].cover_requested);
+
+        loader.want_cover(&bad, stamp);
+        assert_eq!(loader.covers.0.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn wave_partials_never_save_to_cache_and_complete_saves_once() {
+        let info = Infos::default();
+        let p = PathBuf::from("sample.mp4");
+        let p1: Wave = [(10, 5)].into_iter().collect();
+        let p2: Wave = [(10, 5), (40, 20)].into_iter().collect();
+        let full: Wave = [(10, 5), (40, 20), (80, 40)].into_iter().collect();
+        let mut repaints = 0usize;
+        let mut saved: Vec<Wave> = Vec::new();
+
+        let ok = run_wave(
+            &p,
+            &info,
+            |on_partial| {
+                on_partial(p1.clone());
+                assert_eq!(info.lock().unwrap()[&p].wave, Some(p1.clone()));
+                on_partial(p2.clone());
+                assert_eq!(info.lock().unwrap()[&p].wave, Some(p2.clone()));
+                Ok(full.clone())
+            },
+            || repaints += 1,
+            |_, w| saved.push(w.clone()),
+        );
+        assert!(ok);
+        assert_eq!(repaints, 3);
+        assert_eq!(saved, vec![full.clone()]);
+        assert_eq!(info.lock().unwrap()[&p].wave, Some(full));
+    }
+
+    #[test]
+    fn wave_error_never_saves_to_cache_and_sets_empty_wave() {
+        let info = Infos::default();
+        let p = PathBuf::from("broken.mp4");
+        let p1: Wave = [(15, 8)].into_iter().collect();
+        let mut saved = 0usize;
+        let mut repaints = 0usize;
+
+        let ok = run_wave(
+            &p,
+            &info,
+            |on_partial| {
+                on_partial(p1.clone());
+                assert_eq!(info.lock().unwrap()[&p].wave, Some(p1.clone()));
+                Err(anyhow::anyhow!("io error"))
+            },
+            || repaints += 1,
+            |_, _| saved += 1,
+        );
+        assert!(!ok);
+        assert_eq!(saved, 0);
+        assert_eq!(repaints, 2);
+        assert_eq!(info.lock().unwrap()[&p].wave, Some(Wave::default()));
+    }
+
+    #[test]
+    fn second_wave_job_keeps_finished_wave_without_decoding_or_saving() {
+        let info = Infos::default();
+        let p = PathBuf::from("done.mp4");
+        let full: Wave = [(10, 5), (40, 20), (80, 40)].into_iter().collect();
+        info.lock().unwrap().entry(p.clone()).or_default().wave = Some(full.clone());
+        let mut decoded = 0usize;
+        let mut saved = 0usize;
+        let mut repaints = 0usize;
+
+        let ok = run_wave(
+            &p,
+            &info,
+            |on_partial| {
+                decoded += 1;
+                on_partial([(1, 1)].into_iter().collect());
+                Ok([(1, 1)].into_iter().collect())
+            },
+            || repaints += 1,
+            |_, _| saved += 1,
+        );
+        assert!(ok);
+        assert_eq!(decoded, 0);
+        assert_eq!(saved, 0);
+        assert_eq!(repaints, 0);
+        assert_eq!(info.lock().unwrap()[&p].wave, Some(full));
+        assert!(wave_ready(&p, &info));
     }
 }

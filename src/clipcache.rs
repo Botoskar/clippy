@@ -32,12 +32,17 @@ struct Cached {
 
 /// Forma de onda como la guardan los editores: pico y volumen medio (RMS) de cada `WAVE_BUCKET`, 0..255.
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Wave {
     peak: Vec<u8>,
     rms: Vec<u8>,
 }
 
 impl Wave {
+    pub fn is_empty(&self) -> bool {
+        self.peak.is_empty()
+    }
+
     /// Cantidad de valores.
     #[cfg(feature = "devtools")]
     pub fn len(&self) -> usize {
@@ -104,6 +109,16 @@ impl WaveBuilder {
         self.cur = 0;
         self.sum = 0.0;
         self.n = 0;
+    }
+
+    /// Cantidad de valores ya cerrados.
+    pub fn len(&self) -> usize {
+        self.peak.len()
+    }
+
+    /// Copia de lo decodificado hasta ahora, para mostrar avance mientras se termina de leer.
+    pub fn snapshot(&self) -> Wave {
+        Wave { peak: self.peak.clone(), rms: self.rms.clone() }
     }
 
     /// Saca los valores ya cerrados (la grabadora arma la forma de onda de a poco, mientras graba).

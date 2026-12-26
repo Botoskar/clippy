@@ -20,7 +20,9 @@ mod audio;
 mod model;
 mod pipeline;
 
+#[cfg(feature = "devtools")]
 pub use audio::waveform;
+pub use audio::waveform_progressive;
 pub use model::*;
 pub use pipeline::{cam_info, cam_path, export, on_keyframe, ExportOpts, Progress, Target};
 pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;

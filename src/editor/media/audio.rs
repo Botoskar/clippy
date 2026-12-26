@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use windows::Win32::Media::MediaFoundation::*;
@@ -118,16 +119,27 @@ impl Mixer {
 }
 
 /// Forma de onda del audio del archivo (decodifica solo el audio, una vez; después va a la caché).
+#[cfg(feature = "devtools")]
 pub fn waveform(path: &Path) -> Result<Wave> {
+    waveform_progressive(path, Duration::MAX, |_| {})
+}
+
+/// Igual que `waveform`, pero entrega avances parciales cada `interval` mientras decodifica.
+pub fn waveform_progressive(path: &Path, interval: Duration, mut on_partial: impl FnMut(Wave)) -> Result<Wave> {
     unsafe {
         let r = reader(path, false, None, false)?;
         r.SetStreamSelection(ANY, false)?;
         r.SetStreamSelection(AUDIO, true)?;
         r.SetCurrentMediaType(AUDIO, None, &pcm_type()?)?;
         let mut w = WaveBuilder::new();
+        let mut last_emit = Instant::now();
+        let mut last_len = 0usize;
         loop {
             // Ceder el disco mientras la vista previa busca o abre un video.
             crate::editor::library::yield_to_playback();
+            // Mientras se reproduce, esperar acá (sin bloqueos) y seguir desde donde estaba: el lector y
+            // los bloques ya armados quedan como estaban.
+            crate::editor::library::wait_while_playing();
             let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
             r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
             if let Some(s) = s {
@@ -139,6 +151,11 @@ pub fn waveform(path: &Path) -> Result<Wave> {
             }
             if flags & EOS != 0 {
                 break;
+            }
+            if w.len() > last_len && last_emit.elapsed() >= interval {
+                last_len = w.len();
+                last_emit = Instant::now();
+                on_partial(w.snapshot());
             }
         }
         Ok(w.finish())

@@ -105,6 +105,7 @@ impl EditorApp {
     pub(super) fn pause(&mut self) {
         let pos = self.pos();
         self.playing = false;
+        super::library::clear_playback_active();
         self.clock.set(pos, false);
         for v in &self.voices {
             v.player.pause();
@@ -126,6 +127,13 @@ impl EditorApp {
     pub(super) fn tick(&mut self) {
         if self.playing && self.pos() >= self.total() {
             self.pause();
+        }
+        // Señal de reproducción para los hilos de fondo (onda y tira): se renueva en cada cuadro mientras
+        // se reproduce y se apaga al pausar o terminar; si la ventana deja de marcar, vence sola.
+        if self.playing {
+            super::library::touch_playback_active();
+        } else {
+            super::library::clear_playback_active();
         }
         self.sync(false);
     }

@@ -461,6 +461,8 @@ impl EditorApp {
             let mut over_card = false;
             let first = (view.top() / row_h).floor().max(0.0) as usize * 2;
             let last = ((view.bottom() / row_h).ceil() as usize * 2).min(n);
+            let visible: HashSet<&Path> = (first.max(nf)..last).map(|k| self.assets[k - nf].path.as_path()).collect();
+            self.loader.prune_covers(&visible);
             for k in first.max(nf)..last {
                 let a = &self.assets[k - nf];
                 self.loader.want_cover(&a.path, (a.size, a.modified));

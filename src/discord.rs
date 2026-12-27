@@ -1454,10 +1454,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                for _ in 0..8 {
-                    let _ = stream.read(&mut buf);
-                    std::thread::sleep(Duration::from_millis(40));
+                let mut buf = [0u8; 16 * 1024];
+                // Drena lento hasta que el cliente cierra: ninguna escritura queda trabada.
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
         });
@@ -1469,11 +1469,19 @@ mod tests {
         let progress = Arc::new(UploadProgress::new(0));
         let p2 = progress.clone();
         let canceler = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+            let start = std::time::Instant::now();
+            while p2.sent.load(Ordering::Relaxed) <= CHUNK_SIZE as u64
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             p2.request_cancel();
         });
         let res = upload_file(&u, &f, 20, &progress);
         assert_eq!(res, Err(DiscordError::Canceled));
+        assert!(!progress.is_waiting_response());
+        let sent = progress.sent.load(Ordering::Relaxed);
+        assert!(sent > 0 && sent < progress.total.load(Ordering::Relaxed));
         let _ = canceler.join();
         let _ = srv.join();
         let _ = std::fs::remove_file(&f);

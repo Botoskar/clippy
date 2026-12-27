@@ -1,0 +1,467 @@
+//! Vista Biblioteca completa: sidebar de filtros, grilla central e inspector del clip elegido.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+
+use crate::i18n::{tr, trf};
+use crate::ui_kit::theme::*;
+use crate::ui_kit::window::{open_folder, open_recycle_bin};
+
+use super::browser::{Dragged, LibraryDo};
+use super::library::{self, Asset, LibFilter, LibSort};
+use super::shortcuts::{self, Act};
+use super::EditorApp;
+
+const SIDEBAR_W: f32 = 200.0;
+const INSPECTOR_W: f32 = 280.0;
+
+pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
+    if ui.input(|i| i.pointer.any_pressed()) {
+        app.browser.focus = ui.rect_contains_pointer(ui.max_rect());
+    }
+    let mut actions: Vec<LibraryDo> = Vec::new();
+    let prev_q = app.browser.query.clone();
+    let prev_filter = app.browser.lib_filter.clone();
+    let prev_sort = app.browser.lib_sort;
+
+    let row_h = ui.available_height();
+    let row_w = ui.available_width();
+    let sep_stride = 6.0 + ui.spacing().item_spacing.x;
+    let usable = (row_w - SIDEBAR_W - 2.0 * sep_stride).max(0.0);
+    let insp_cap = (usable - 160.0).max(0.0).max(200.0);
+    let insp_w = INSPECTOR_W.min(usable * 0.38).max(200.0).min(insp_cap);
+    let center_w = (usable - insp_w).max(160.0);
+    ui.horizontal_top(|ui| {
+        sidebar(ui, app, &mut actions);
+        ui.separator();
+        ui.allocate_ui_with_layout(Vec2::new(center_w, row_h), Layout::top_down(egui::Align::LEFT), |ui| {
+            center_bar(ui, app, &mut actions);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("lib_center_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| app.draw_catalog_grid(ui, &mut actions));
+        });
+        ui.separator();
+        ui.allocate_ui_with_layout(Vec2::new(insp_w, row_h), Layout::top_down(egui::Align::LEFT), |ui| {
+            inspector(ui, app, &mut actions);
+        });
+    });
+
+    if app.browser.query != prev_q || app.browser.lib_filter != prev_filter || app.browser.lib_sort != prev_sort {
+        app.clear_shift_anchor();
+        app.prune_catalog_selection();
+    }
+    app.finish_library_actions(actions);
+}
+
+fn on_timeline_paths(app: &EditorApp) -> HashSet<PathBuf> {
+    app.tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|p| p.path.clone()))
+        .collect()
+}
+
+fn sidebar_label(label: &str, count: usize) -> String {
+    if count == 0 {
+        label.to_string()
+    } else {
+        format!("{} ({})", label, fmt_count(count))
+    }
+}
+
+fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
+    let h = ui.available_height();
+    let on_tl = on_timeline_paths(app);
+    let (c_all, c_ed, c_imp, c_fav) = library::lib_filter_counts(&app.catalog, &on_tl, &app.favorites);
+    ui.allocate_ui_with_layout(Vec2::new(SIDEBAR_W, h), Layout::top_down(egui::Align::LEFT), |ui| {
+        ui.set_width(SIDEBAR_W);
+        ui.label(RichText::new(tr!("Biblioteca", "Library", "Biblioteca")).family(bold()).size(15.0).color(text()));
+        ui.add_space(8.0);
+        let scroll_h = (h - 120.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("lib_sidebar")
+            .max_height(scroll_h)
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                let all_l = tr!("Todos", "All", "Todos");
+                filter_item(ui, app, LibFilter::All, &sidebar_label(all_l, c_all));
+                let ed_l = tr!("Editados", "Edited", "Editados");
+                filter_item(ui, app, LibFilter::Edited, &sidebar_label(ed_l, c_ed));
+                let imp_l = tr!("Importados", "Imported", "Importados");
+                filter_item(ui, app, LibFilter::Imported, &sidebar_label(imp_l, c_imp));
+                let fav_l = tr!("Favoritos", "Favorites", "Favoritos");
+                filter_item(ui, app, LibFilter::Favorites, &sidebar_label(fav_l, c_fav));
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr!("Carpetas", "Folders", "Pastas")).size(12.5).color(muted()));
+                ui.add_space(4.0);
+                let folders = app.browser.folders.clone();
+                for f in folders {
+                    let n = library::assets_in_folder(&app.catalog, &f.path);
+                    folder_sidebar_row(ui, app, &f, n, actions);
+                }
+            });
+        ui.add_space(8.0);
+        if ui
+            .button(tr!("Papelera de reciclaje", "Recycle Bin", "Lixeira"))
+            .on_hover_text(tr!("Abrir la Papelera de Windows", "Open the Windows Recycle Bin", "Abrir a Lixeira do Windows"))
+            .clicked()
+        {
+            open_recycle_bin();
+        }
+        if let Some(d) = app.disk_space {
+            ui.add_space(6.0);
+            let free = fmt_bytes(d.free as f64);
+            let total = fmt_bytes(d.total as f64);
+            ui.label(RichText::new(trf!("{free} libres de {total}", "{free} free of {total}", "{free} livres de {total}")).size(11.5).color(muted()));
+        }
+    });
+}
+
+fn filter_item(ui: &mut egui::Ui, app: &mut EditorApp, want: LibFilter, label: &str) {
+    let selected = match (&app.browser.lib_filter, &want) {
+        (LibFilter::All, LibFilter::All)
+        | (LibFilter::Edited, LibFilter::Edited)
+        | (LibFilter::Imported, LibFilter::Imported)
+        | (LibFilter::Favorites, LibFilter::Favorites) => true,
+        (LibFilter::Folder(a), LibFilter::Folder(b)) => a == b,
+        _ => false,
+    };
+    if ui.selectable_label(selected, label).clicked() {
+        app.browser.lib_filter = want;
+        app.browser.set_scroll = Some(0.0);
+    }
+}
+
+fn folder_sidebar_row(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, count: usize, actions: &mut Vec<LibraryDo>) {
+    let selected = matches!(&app.browser.lib_filter, LibFilter::Folder(p) if p == &f.path);
+    let dragged = Dragged::get(ui.ctx());
+    let label = sidebar_label(&f.name, count);
+    let r = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 26.0), Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.selectable_label(selected, label)
+    });
+    if r.inner.clicked() {
+        app.browser.lib_filter = LibFilter::Folder(f.path.clone());
+        app.browser.set_scroll = Some(0.0);
+    }
+    let row = &r.response;
+    let drop = dragged.is_some() && row.contains_pointer();
+    if drop {
+        ui.painter().rect_stroke(row.rect.expand(1.0), 4.0, Stroke::new(1.5_f32, border()));
+        if let Some(d) = row.dnd_release_payload::<Dragged>() {
+            if d.from.as_ref() != Some(&f.path) {
+                actions.push(LibraryDo::Move(d.paths.clone(), f.path.clone()));
+            }
+        }
+    }
+}
+
+fn center_bar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
+    ui.horizontal(|ui| {
+        ui.set_height(32.0);
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            let key = shortcuts::short(&app.prefs.keys, Act::Import);
+            let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
+            if icon_button(ui, Glyph::Plus, tr!("Importar", "Import", "Importar"), Kind::Secondary, Vec2::ZERO)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                app.import_dialog();
+            }
+            egui::ComboBox::from_id_salt("lib_sort")
+                .selected_text(app.browser.lib_sort.label())
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for s in LibSort::CHOICES {
+                        if ui.selectable_label(app.browser.lib_sort == s, s.label()).clicked() {
+                            app.browser.lib_sort = s;
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+            let find_key = shortcuts::short(&app.prefs.keys, Act::Find);
+            let find_hint = trf!("Buscar ({find_key})", "Find ({find_key})", "Buscar ({find_key})");
+            let edit = ui.add(egui::TextEdit::singleline(&mut app.browser.query).desired_width(200.0).hint_text(find_hint));
+            if app.browser.find_focus {
+                app.browser.find_focus = false;
+                edit.request_focus();
+            }
+        });
+    });
+    let picked = app.selected_assets();
+    if !picked.is_empty() {
+        ui.horizontal(|ui| {
+            let n = picked.len();
+            let c = fmt_count(n);
+            let label = match n {
+                1 => tr!("1 elegido", "1 selected", "1 escolhido").to_string(),
+                _ => trf!("{c} elegidos", "{c} selected", "{c} escolhidos"),
+            };
+            ui.label(RichText::new(label).size(12.5).color(muted()));
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_only_button(ui, Glyph::Trash, Kind::Ghost, tr!("Eliminar (Supr)", "Delete (Del)", "Excluir (Del)")).clicked() {
+                    actions.push(super::browser::library_delete_dialog(picked.clone()));
+                }
+            });
+        });
+    }
+}
+
+fn inspector(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
+    let w = ui.available_width().max(200.0);
+    ui.set_width(w);
+    ui.label(RichText::new(tr!("Detalles", "Details", "Detalhes")).family(bold()).size(15.0).color(text()));
+    ui.add_space(8.0);
+    let picked = app.selected_assets();
+    if picked.is_empty() {
+        ui.label(RichText::new(tr!("Elegí un clip para ver sus datos.", "Select a clip to see its details.", "Escolha um clipe para ver os detalhes.")).color(muted()));
+        return;
+    }
+    if picked.len() > 1 {
+        let c = fmt_count(picked.len());
+        ui.label(RichText::new(trf!("{c} clips elegidos", "{c} clips selected", "{c} clipes escolhidos")).color(text()));
+        ui.add_space(8.0);
+        if icon_button(ui, Glyph::Plus, tr!("Agregar", "Add", "Adicionar"), Kind::Secondary, Vec2::new(w - 8.0, 0.0)).clicked() {
+            actions.push(LibraryDo::Add(picked.clone()));
+        }
+        return;
+    }
+    let path = picked[0].clone();
+    let Some(asset) = app.catalog.iter().find(|a| a.path == path).cloned() else {
+        ui.label(RichText::new(tr!("El archivo ya no está.", "The file is gone.", "O arquivo não está mais.")).color(muted()));
+        return;
+    };
+    inspector_one(ui, app, &asset, actions);
+}
+
+fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions: &mut Vec<LibraryDo>) {
+    let w = ui.available_width().max(120.0) - 4.0;
+    let thumb_h = (w * 9.0 / 16.0).round();
+    let (rect, _resp) = ui.allocate_exact_size(Vec2::new(w, thumb_h), Sense::hover());
+    let thumb = rect;
+    ui.painter().rect_filled(thumb, 6.0, control());
+    app.loader.want_cover(&asset.path, (asset.size, asset.modified));
+    app.loader.want_strip(&asset.path);
+    let info = app.loader.info.lock().unwrap();
+    let detail = info.get(&asset.path);
+    if let Some(t) = detail.and_then(|i| i.cover.as_ref()) {
+        ui.painter().image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    }
+    let wave_slot = detail.and_then(|i| i.wave.as_ref()).is_some() && detail.and_then(|i| i.probe.as_ref()).is_some();
+    if wave_slot {
+        if let (Some(i), Some(wave)) = (detail, detail.and_then(|i| i.wave.as_ref())) {
+            if let Some(pr) = i.probe.as_ref() {
+                let wave_rect = Rect::from_min_max(Pos2::new(thumb.left(), thumb.bottom() + 8.0), Pos2::new(thumb.right(), thumb.bottom() + 36.0));
+                draw_inspector_wave(ui.painter(), wave, wave_rect, pr.duration);
+            }
+        }
+    }
+    let frame_tex: Vec<_> = detail
+        .map(|i| {
+            i.thumbs
+                .iter()
+                .filter_map(|th| th.tex.as_ref().map(|t| (th.at, t.id())))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    drop(info);
+    ui.add_space(if wave_slot { 36.0 } else { 8.0 });
+    if !frame_tex.is_empty() {
+        ui.label(
+            RichText::new(tr!("Fotogramas", "Frames", "Quadros"))
+                .size(12.5)
+                .color(muted()),
+        );
+        ui.add_space(4.0);
+        let n = frame_tex.len().min(8);
+        let gap = 4.0_f32;
+        let thumb_w = ((w - gap * (n as f32 - 1.0)).max(32.0) / n as f32).min(56.0);
+        let thumb_h_frames = (thumb_w * 9.0 / 16.0).round();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (_, tex_id) in frame_tex.iter().take(n) {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h_frames), Sense::hover());
+                ui.painter().image(
+                    *tex_id,
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&asset.title).size(14.0).color(text()));
+        let fav = app.is_favorite(&asset.path);
+        let star = if fav { "★" } else { "☆" };
+        let tip = if fav {
+            tr!("Quitar de favoritos", "Remove from favorites", "Remover dos favoritos")
+        } else {
+            tr!("Marcar favorito", "Mark favorite", "Marcar favorito")
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(star).size(16.0).color(if fav { accent() } else { muted() })).frame(false))
+            .on_hover_text(tip)
+            .clicked()
+        {
+            app.toggle_favorite(&asset.path);
+        }
+    });
+    ui.add_space(4.0);
+    let mut meta = fmt_bytes(asset.size as f64);
+    if asset.imported {
+        meta.push_str(tr!(" · importado", " · imported", " · importado"));
+    }
+    if let Ok(stamp) = asset.path.metadata().and_then(|m| m.modified()) {
+        let hm = format_stamp(stamp);
+        meta.push_str(" · ");
+        meta.push_str(&hm);
+    }
+    ui.label(RichText::new(meta).size(12.0).color(muted()));
+    if let Some(pr) = app.loader.probe(&asset.path) {
+        let dur = super::panels::fmt_len(pr.duration);
+        ui.label(RichText::new(trf!("Duración {dur}", "Duration {dur}", "Duração {dur}")).size(12.0).color(muted()));
+        let res = format!("{}×{}", pr.width, pr.height);
+        ui.label(
+            RichText::new(trf!("Resolución {res}", "Resolution {res}", "Resolução {res}"))
+                .size(12.0)
+                .color(muted()),
+        );
+        let fps = format!("{:.0}", pr.fps());
+        ui.label(
+            RichText::new(trf!("{fps} fps", "{fps} fps", "{fps} fps"))
+                .size(12.0)
+                .color(muted()),
+        );
+        let audio_l = if pr.audio.is_some() {
+            tr!("1 pista de audio", "1 audio track", "1 faixa de áudio")
+        } else {
+            tr!("Sin pista de audio", "No audio track", "Sem faixa de áudio")
+        };
+        ui.label(RichText::new(audio_l).size(12.0).color(muted()));
+    }
+    ui.add_space(10.0);
+    let path = asset.path.clone();
+    if icon_button(ui, Glyph::Plus, tr!("Agregar a la línea", "Add to timeline", "Adicionar à linha"), Kind::Secondary, Vec2::new(w, 0.0)).clicked()
+    {
+        actions.push(LibraryDo::Add(vec![path.clone()]));
+    }
+    if ui
+        .button(tr!("Recortar y editar", "Trim and edit", "Recortar e editar"))
+        .clicked()
+    {
+        actions.push(LibraryDo::AddEdit(vec![path.clone()]));
+    }
+    if ui.button(tr!("Copiar archivo", "Copy file", "Copiar arquivo")).clicked() {
+        actions.push(LibraryDo::Copy(vec![path.clone()]));
+    }
+    if let Some(parent) = path.parent() {
+        if ui.button(tr!("Abrir carpeta", "Open folder", "Abrir pasta")).clicked() {
+            open_folder(parent);
+        }
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(tr!("Límite para Discord", "Discord size limit", "Limite para o Discord"))
+            .size(12.0)
+            .color(muted()),
+    );
+    ui.horizontal(|ui| {
+        let sel = format!("{} MB", app.discord_copy_limit_mb);
+        egui::ComboBox::from_id_salt("discord_copy_limit_lib")
+            .selected_text(sel)
+            .width(88.0)
+            .show_ui(ui, |ui| {
+                for mb in crate::discord::DISCORD_LIMITS_MB {
+                    if ui.selectable_label(app.discord_copy_limit_mb == mb, format!("{mb} MB")).clicked() {
+                        app.discord_copy_limit_mb = mb;
+                    }
+                }
+            });
+    });
+    ui.add_space(4.0);
+    let cap = app.discord_copy_cap_bytes();
+    let limit_mb = app.discord_copy_limit_mb;
+    if let Some((plan, _exact)) = app.discord_path_copy_estimate(&path) {
+        let fits = plan.bytes as u64 <= cap;
+        if !fits {
+            ui.label(
+                RichText::new(trf!(
+                    "No entra en Discord ({} MB): se exportará «Por tamaño» al copiar.",
+                    "Doesn't fit Discord ({} MB): exports “By size” when copying.",
+                    "Não cabe no Discord ({} MB): exporta “Por tamanho” ao copiar.",
+                    limit_mb
+                ))
+                .size(12.0)
+                .color(danger()),
+            );
+        }
+        if plan.low_quality {
+            ui.label(
+                RichText::new(trf!(
+                    "Puede quedar muy comprimido para {limit_mb} MB.",
+                    "May end up very compressed for {limit_mb} MB.",
+                    "Pode ficar muito comprimido para {limit_mb} MB."
+                ))
+                .size(12.5)
+                .color(warn()),
+            );
+        }
+        if plan.size_wont_fit {
+            ui.label(
+                RichText::new(tr!(
+                    "Ni bajando a 480p y 30 fps este video entra en ese tamaño. Podés exportar igual, pero puede quedar más grande que el tope.",
+                    "Even at 480p and 30 fps this video does not fit that size. You can still export, but it may end up larger than the limit.",
+                    "Nem em 480p e 30 fps este vídeo cabe nesse tamanho. Você ainda pode exportar, mas pode ficar maior que o limite."
+                ))
+                .size(12.5)
+                .color(danger()),
+            );
+        }
+    } else if asset.size > cap {
+        ui.label(
+            RichText::new(trf!(
+                "No entra en Discord ({} MB): se exportará «Por tamaño» al copiar.",
+                "Doesn't fit Discord ({} MB): exports “By size” when copying.",
+                "Não cabe no Discord ({} MB): exporta “Por tamanho” ao copiar.",
+                limit_mb
+            ))
+            .size(12.0)
+            .color(danger()),
+        );
+    }
+    if wide_button(ui, tr!("Copiar para Discord", "Copy for Discord", "Copiar para o Discord"), Kind::Accent, 0.0).clicked() {
+        app.copy_for_discord(path.clone());
+    }
+}
+
+fn draw_inspector_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, rect: Rect, duration_ns: i64) {
+    if duration_ns <= 0 || rect.width() < 2.0 {
+        return;
+    }
+    painter.rect_filled(rect, 4.0, control());
+    let mid = rect.center().y;
+    let half = rect.height() / 2.0 - 2.0;
+    let stroke = Stroke::new(1.0_f32, crate::ui_kit::theme::wave());
+    let w = rect.width();
+    let mut x = rect.left();
+    while x < rect.right() {
+        let t0 = ((x - rect.left()) / w * duration_ns as f32) as i64;
+        let t1 = ((x - rect.left() + 1.0) / w * duration_ns as f32) as i64;
+        let (peak, _) = samples.range(t0, t1.max(t0 + 1));
+        let h = (peak * half).max(0.5);
+        painter.line_segment([Pos2::new(x, mid - h), Pos2::new(x, mid + h)], stroke);
+        x += 1.0;
+    }
+}
+
+fn format_stamp(stamp: std::time::SystemTime) -> String {
+    let off = library::local_offset_secs_at(stamp);
+    let (_, m, d) = library::local_day(stamp, off);
+    let hm = library::fmt_local_hm(stamp, off);
+    format!("{d}/{m} · {hm}")
+}

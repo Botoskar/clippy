@@ -169,15 +169,62 @@ pub fn cache_file(p: &Path) -> PathBuf {
     cache_dir().join(format!("{h:016x}.json"))
 }
 
+fn cached_has_cam_src(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    serde_json::from_str::<Cached>(&text).is_ok_and(|c| c.cam_src.is_some())
+}
+
+/// Si el JSON tiene `cam_src`, vacía onda y fotogramas pero conserva metadatos y el corrimiento de cámara.
+fn strip_wave_cache(path: &Path) -> std::io::Result<bool> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(false);
+    };
+    let Ok(mut c) = serde_json::from_str::<Cached>(&text) else {
+        return Ok(false);
+    };
+    if c.cam_src.is_none() {
+        return Ok(false);
+    }
+    c.peak.clear();
+    c.rms.clear();
+    c.keyframes.clear();
+    let body = serde_json::to_string(&c).unwrap_or_default();
+    std::fs::write(path, body)?;
+    Ok(true)
+}
+
 /// Borra las cachés que no se usaron en mucho tiempo (de clips borrados o movidos).
 pub fn prune() {
     let Some(limit) = SystemTime::now().checked_sub(UNUSED_FOR) else { return };
     let Ok(rd) = std::fs::read_dir(cache_dir()) else { return };
     for e in rd.flatten() {
         if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < limit) {
-            let _ = std::fs::remove_file(e.path());
+            let path = e.path();
+            if cached_has_cam_src(&path) {
+                continue;
+            }
+            let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Borra todas las cachés de miniaturas/ondas (no toca los `.mp4`).
+pub fn clear_all() -> std::io::Result<usize> {
+    let Ok(rd) = std::fs::read_dir(cache_dir()) else {
+        return Ok(0);
+    };
+    let mut n = 0usize;
+    for e in rd.flatten() {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        let touched = strip_wave_cache(&path)? || std::fs::remove_file(&path).is_ok();
+        if touched {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 fn file_stamp(p: &Path) -> Option<(u64, u64)> {
@@ -194,10 +241,15 @@ pub fn load(p: &Path) -> Option<(Wave, Vec<i64>, Option<i64>)> {
     if c.v != CACHE_VERSION || c.size != size || c.modified != modified {
         return None;
     }
-    let (peak, rms) = (from_hex(&c.peak)?, from_hex(&c.rms)?);
-    if peak.len() != rms.len() {
-        return None;
-    }
+    let (peak, rms) = if c.peak.is_empty() && c.rms.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (peak, rms) = (from_hex(&c.peak)?, from_hex(&c.rms)?);
+        if peak.len() != rms.len() {
+            return None;
+        }
+        (peak, rms)
+    };
     // Marcarla como usada, para que `prune` no la borre.
     if let Ok(file) = std::fs::File::options().write(true).open(&f) {
         let _ = file.set_modified(SystemTime::now());
@@ -206,7 +258,14 @@ pub fn load(p: &Path) -> Option<(Wave, Vec<i64>, Option<i64>)> {
 }
 
 pub fn save(p: &Path, wave: &Wave, keyframes: &[i64]) {
-    save_with_cam(p, wave, keyframes, None)
+    // La onda se recalcula sola; el corrimiento de la cámara no. Si esta caché ya lo tenía, se conserva.
+    save_with_cam(p, wave, keyframes, stored_cam_src(p))
+}
+
+/// `cam_src` ya guardado para `p`, aunque la onda esté vacía o el archivo haya cambiado de sello.
+fn stored_cam_src(p: &Path) -> Option<i64> {
+    let text = std::fs::read_to_string(cache_file(p)).ok()?;
+    serde_json::from_str::<Cached>(&text).ok()?.cam_src
 }
 
 /// Como `save`, con el corrimiento del `.cam.mp4` que acompaña (ver `cam_src`).
@@ -226,4 +285,61 @@ pub fn save_with_cam(p: &Path, wave: &Wave, keyframes: &[i64], cam_src: Option<i
         let _ = std::fs::create_dir_all(d);
     }
     let _ = std::fs::write(f, serde_json::to_string(&c).unwrap_or_default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_cam_cache(dir: &Path, name: &str, cam_src: Option<i64>) -> PathBuf {
+        let p = dir.join(name);
+        let c = Cached {
+            v: CACHE_VERSION,
+            size: 1,
+            modified: 1,
+            peak: "ff".into(),
+            rms: "ff".into(),
+            keyframes: vec![1_000_000],
+            cam_src,
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        let mut f = std::fs::File::create(&p).unwrap();
+        write!(f, "{}", serde_json::to_string(&c).unwrap()).unwrap();
+        p
+    }
+
+    #[test]
+    fn clear_all_strips_wave_but_keeps_cam_src() {
+        let d = cache_dir();
+        let path = write_cam_cache(&d, "keep_cam.json", Some(5_000_000));
+        let bare = write_cam_cache(&d, "no_cam.json", None);
+
+        let _ = clear_all().unwrap();
+        assert!(path.is_file());
+        assert!(!bare.is_file());
+
+        let c: Cached = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(c.cam_src, Some(5_000_000));
+        assert_eq!(c.size, 1);
+        assert_eq!(c.modified, 1);
+        assert!(c.peak.is_empty() && c.rms.is_empty() && c.keyframes.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_keeps_existing_cam_src() {
+        let dir = std::env::temp_dir().join(format!("clippy-cam-src-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let media = dir.join("clip.cam.mp4");
+        std::fs::write(&media, b"cam").unwrap();
+        let wave = Wave { peak: vec![1, 2], rms: vec![1, 2] };
+        save_with_cam(&media, &wave, &[10], Some(42));
+        save(&media, &wave, &[10, 20]);
+        let kept = load(&media).and_then(|(_, _, c)| c);
+        assert_eq!(kept, Some(42));
+        let cache = cache_file(&media);
+        let _ = std::fs::remove_file(&media);
+        let _ = std::fs::remove_file(&cache);
+    }
 }

@@ -66,22 +66,22 @@ fn notes_modal(ctx: &egui::Context, id: &str, title: &str, subtitle: &str, text:
 
 /// Markdown del release con lo justo: títulos (`#`), viñetas (`-`, `*`) y párrafos, sin los adornos
 /// (`**`, `` ` ``). La línea "Full Changelog" que agrega GitHub no le sirve a quien usa la app.
-fn release_notes(ui: &mut egui::Ui, text: &str) {
+fn release_notes(ui: &mut egui::Ui, markdown: &str) {
     ui.spacing_mut().item_spacing.y = 6.0;
-    for line in text.lines().map(str::trim) {
+    for line in markdown.lines().map(str::trim) {
         if line.is_empty() || line.starts_with("**Full Changelog**") {
             continue;
         }
         if let Some(h) = line.strip_prefix('#') {
             ui.add_space(4.0);
-            ui.label(RichText::new(plain(h.trim_start_matches('#').trim())).family(bold()).size(15.0).color(TEXT));
+            ui.label(RichText::new(plain(h.trim_start_matches('#').trim())).family(bold()).size(15.0).color(text()));
         } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new("•").color(MUTED));
-                ui.add(egui::Label::new(RichText::new(plain(item)).color(TEXT)).wrap());
+                ui.label(RichText::new("•").color(muted()));
+                ui.add(egui::Label::new(RichText::new(plain(item)).color(text())).wrap());
             });
         } else {
-            ui.add(egui::Label::new(RichText::new(plain(line)).color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(plain(line)).color(muted())).wrap());
         }
     }
 }

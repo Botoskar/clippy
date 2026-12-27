@@ -5,6 +5,8 @@
 
 mod browser;
 pub mod library;
+mod library_view;
+mod outbox;
 mod inspector;
 mod media;
 mod player;
@@ -16,6 +18,7 @@ mod export;
 mod panels;
 mod playback;
 mod session;
+pub mod shell;
 mod timeline;
 #[cfg(feature = "devtools")]
 pub mod devtools;
@@ -25,15 +28,17 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, RichText, Stroke};
 
-use crate::app::mode::Window;
+use crate::app::appearance::{self, UiPrefs};
+use crate::app::mode::{find_tray, Window};
+use crate::app::status::{self, Status};
 use crate::config::{self, Config};
 use crate::i18n::{tr, trf};
 use crate::mf::Mf;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::watch::Watcher;
-use crate::ui_kit::window::{maximize_once, single_instance, window_options};
+use crate::ui_kit::window::{maximize_once, single_instance, window_options, DiskSpace};
 use shortcuts::Act;
 use library::{Asset, Loader};
 use prefs::Prefs;
@@ -58,7 +63,6 @@ const PREVIEW_MIN_W: f32 = 320.0;
 /// antes de que la imagen desaparezca.
 const PREVIEW_MIN_H: f32 = 180.0;
 /// Alto de la barra de arriba y aire dentro del panel de la línea de tiempo.
-const TOP_H: f32 = 60.0;
 const TIMELINE_PAD: egui::Vec2 = egui::vec2(14.0, 10.0);
 
 pub fn run(file: Option<PathBuf>) {
@@ -68,11 +72,16 @@ pub fn run(file: Option<PathBuf>) {
     let _ = eframe::run_native(
         &title,
         window_options(&title, MIN_SIZE),
-        Box::new(move |cc| {
-            setup_style(&cc.egui_ctx);
-            Ok(Box::new(EditorApp::new(cc.egui_ctx.clone(), file)))
-        }),
+        Box::new(move |cc| Ok(Box::new(EditorApp::new(cc.egui_ctx.clone(), file)))),
     );
+}
+
+/// Envío a Discord en segundo plano (WinHTTP en streaming).
+pub(super) struct DiscordUploadJob {
+    pub(super) progress: std::sync::Arc<crate::discord::UploadProgress>,
+    pub(super) result: std::sync::Arc<std::sync::Mutex<Option<Result<(), crate::discord::DiscordError>>>>,
+    pub(super) file: PathBuf,
+    pub(super) from_library: bool,
 }
 
 /// Pestañas de la ventana de la tuerca.
@@ -91,8 +100,19 @@ struct EditorApp {
     loader: Loader,
     /// Los videos de la carpeta que se ve en la biblioteca.
     assets: Vec<Asset>,
+    /// Catálogo completo (`scan_all`) para la vista Biblioteca.
+    catalog: Vec<Asset>,
+    /// Exportaciones en la carpeta de salida (vista Salida).
+    outbox_assets: Vec<Asset>,
+    scan_due: bool,
+    last_scan: Option<Instant>,
     imported: Vec<PathBuf>,
+    favorites: std::collections::HashSet<PathBuf>,
     browser: Browser,
+    /// Espacio en disco del volumen de clips (se actualiza al escanear).
+    disk_space: Option<DiskSpace>,
+    /// Límite Discord (20/50/100 MB) para «Copiar para Discord» en esta sesión del editor.
+    discord_copy_limit_mb: u32,
     /// Avisa cuando cambia la carpeta de clips o la config (por ejemplo, un clip recién guardado).
     watcher: Watcher,
 
@@ -162,6 +182,9 @@ struct EditorApp {
     settle: Option<(f64, Vec<(u64, f32)>)>,
 
     job: Option<ExportJob>,
+    discord_job: Option<DiscordUploadJob>,
+    /// Clip que superó el límite de Discord: (archivo, bytes, límite MB, desde biblioteca).
+    discord_oversize: Option<(PathBuf, u64, Option<u32>, bool)>,
     message: Option<(bool, String, Option<PathBuf>)>,
     maximized: bool,
     /// Ventana de la tuerca abierta, y en qué pestaña.
@@ -172,7 +195,14 @@ struct EditorApp {
     confirm_close: bool,
     allow_close: bool,
     keys_editor: shortcuts::Editor,
-    cfg_mtime: Option<std::time::SystemTime>,
+    cfg_sig: Option<(std::time::SystemTime, u64)>,
+    ui: UiPrefs,
+    ui_sig: u64,
+    system_theme_sig: Option<u32>,
+    view: shell::View,
+    main_running: bool,
+    recorder: Status,
+    banner_hidden: bool,
 }
 
 impl eframe::App for EditorApp {
@@ -181,13 +211,17 @@ impl eframe::App for EditorApp {
         self.test_pointer(ctx, raw);
     }
 
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        crate::ui_kit::theme::bg().to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         maximize_once(ctx, &mut self.maximized, &Window::Editor.title());
-        if self.watcher.take_changed() {
-            self.reload_config();
-            self.scan();
-        }
+        appearance::sync_system_theme(ctx, &self.ui, &mut self.system_theme_sig);
+        self.poll_recorder();
+        self.poll_scan();
         self.poll_export();
+        self.poll_discord();
         self.poll_copies();
         self.shortcuts(ctx);
         self.autosave();
@@ -206,54 +240,74 @@ impl eframe::App for EditorApp {
         let screen = ctx.screen_rect();
         let mut resized = false;
 
-        egui::TopBottomPanel::top("top")
-            .exact_height(TOP_H)
-            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(18.0, 12.0)))
-            .show(ctx, |ui| self.top_bar(ui));
+        egui::TopBottomPanel::top("shell")
+            .exact_height(shell::BAR_H)
+            .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::symmetric(18.0, 6.0)))
+            .show(ctx, |ui| self.shell_bar(ui));
+        if self.banner_visible() {
+            egui::TopBottomPanel::top("banner")
+                .frame(egui::Frame::none().fill(Color32::TRANSPARENT).inner_margin(Margin::symmetric(14.0, 0.0)))
+                .show(ctx, |ui| self.shell_banner(ui));
+        }
         forget_panel_size(ctx, "timeline");
+        let chrome = shell::BAR_H + if self.banner_visible() { 56.0 } else { 0.0 };
         // Hasta un 60 % del alto, dejando siempre lugar para la vista previa. Lo menos es lo que necesitan sus pistas
         // para que no se pisen sus nombres y botones (con muchas pistas crece; si la ventana es muy baja, gana la vista
         // previa).
-        let timeline_max = (screen.height() * 0.6).min(screen.height() - TOP_H - PREVIEW_MIN_H).max(TIMELINE_MIN);
-        let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
-        let shown = egui::TopBottomPanel::bottom("timeline")
-            .resizable(true)
-            .default_height(self.prefs.timeline_h)
-            .height_range(timeline_min..=timeline_max)
-            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y)))
-            .show(ctx, |ui| self.timeline_panel(ui))
-            .response
-            .rect;
-        resized |= follow_panel_size(ctx, "timeline", &mut self.prefs.timeline_h, shown.height());
-        // El de la izquierda deja lugar para el de la derecha en su mínimo; el de la derecha, para lo que quedó.
-        let side_max = |other: f32| (screen.width() * 0.45).min(screen.width() - other - PREVIEW_MIN_W).max(SIDE_MIN);
-        forget_panel_size(ctx, "library");
-        let shown = egui::SidePanel::left("library")
-            .resizable(true)
-            .default_width(self.prefs.library_w)
-            .width_range(SIDE_MIN..=side_max(SIDE_MIN))
-            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(16.0, 14.0)))
-            .show(ctx, |ui| self.library_panel(ui))
-            .response
-            .rect;
-        resized |= follow_panel_size(ctx, "library", &mut self.prefs.library_w, shown.width());
-        forget_panel_size(ctx, "props");
-        let shown = egui::SidePanel::right("props")
-            .resizable(true)
-            .default_width(self.prefs.props_w)
-            .width_range(SIDE_MIN..=side_max(shown.width()))
-            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(18.0, 14.0)))
-            // Con la ventana baja no entra todo: se desplaza.
-            .show(ctx, |ui| egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| self.props_panel(ui)))
-            .response
-            .rect;
-        resized |= follow_panel_size(ctx, "props", &mut self.prefs.props_w, shown.width());
-        if resized {
-            self.prefs.save();
+        let timeline_max = (screen.height() * 0.6).min(screen.height() - chrome - PREVIEW_MIN_H).max(TIMELINE_MIN);
+        match self.view {
+            shell::View::Library => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 14.0)))
+                    .show(ctx, |ui| self.library_view(ui));
+            }
+            shell::View::Outbox => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
+                    .show(ctx, |ui| self.outbox_view(ui));
+            }
+            shell::View::Edit => {
+                let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
+                let shown = egui::TopBottomPanel::bottom("timeline")
+                    .resizable(true)
+                    .default_height(self.prefs.timeline_h)
+                    .height_range(timeline_min..=timeline_max)
+                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y)))
+                    .show(ctx, |ui| self.timeline_panel(ui))
+                    .response
+                    .rect;
+                resized |= follow_panel_size(ctx, "timeline", &mut self.prefs.timeline_h, shown.height());
+                // El de la izquierda deja lugar para el de la derecha en su mínimo; el de la derecha, para lo que quedó.
+                let side_max = |other: f32| (screen.width() * 0.45).min(screen.width() - other - PREVIEW_MIN_W).max(SIDE_MIN);
+                forget_panel_size(ctx, "library");
+                let shown = egui::SidePanel::left("library")
+                    .resizable(true)
+                    .default_width(self.prefs.library_w)
+                    .width_range(SIDE_MIN..=side_max(SIDE_MIN))
+                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 14.0)))
+                    .show(ctx, |ui| self.library_panel(ui))
+                    .response
+                    .rect;
+                resized |= follow_panel_size(ctx, "library", &mut self.prefs.library_w, shown.width());
+                forget_panel_size(ctx, "props");
+                let shown = egui::SidePanel::right("props")
+                    .resizable(true)
+                    .default_width(self.prefs.props_w)
+                    .width_range(SIDE_MIN..=side_max(shown.width()))
+                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(18.0, 14.0)))
+                    // Con la ventana baja no entra todo: se desplaza.
+                    .show(ctx, |ui| egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| self.props_panel(ui)))
+                    .response
+                    .rect;
+                resized |= follow_panel_size(ctx, "props", &mut self.prefs.props_w, shown.width());
+                if resized {
+                    self.prefs.save();
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
+                    .show(ctx, |ui| self.preview(ui));
+            }
         }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::same(18.0)))
-            .show(ctx, |ui| self.preview(ui));
 
         self.library_drag(ctx);
         self.help_window(ctx);
@@ -269,10 +323,46 @@ impl eframe::App for EditorApp {
 }
 
 impl EditorApp {
+    pub(super) fn library_view(&mut self, ui: &mut egui::Ui) {
+        library_view::draw(self, ui);
+    }
+
+    pub(super) fn outbox_view(&mut self, ui: &mut egui::Ui) {
+        outbox::draw(self, ui);
+    }
+
+    pub(super) fn discord_copy_cap_bytes(&self) -> u64 {
+        let limit_mb = if crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_copy_limit_mb) {
+            self.discord_copy_limit_mb
+        } else {
+            crate::discord::DEFAULT_LIMIT_MB
+        };
+        crate::discord::limit_bytes(limit_mb)
+    }
+
+    pub(super) fn toggle_favorite(&mut self, path: &std::path::Path) {
+        let key = path.to_path_buf();
+        if self.favorites.contains(&key) {
+            self.favorites.remove(&key);
+        } else {
+            self.favorites.insert(key);
+        }
+        library::save_favorites(&self.favorites);
+    }
+
+    pub(super) fn is_favorite(&self, path: &std::path::Path) -> bool {
+        self.favorites.contains(path)
+    }
+
     fn new(ctx: egui::Context, file: Option<PathBuf>) -> Self {
+        let ui = appearance::load();
+        let ui_sig = appearance::ui_sig();
+        appearance::apply_appearance(&ctx, &ui);
         let cfg = config::load();
+        let discord_copy_limit_mb = cfg.discord_limit_mb;
         let imported = library::load_imported();
-        let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), false);
+        let favorites = library::load_favorites();
+        let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), true);
         browser::drag_cursor_hook(&ctx);
         let mut app = Self {
             loader: Loader::new(ctx.clone()),
@@ -281,8 +371,15 @@ impl EditorApp {
             cfg,
             prefs: Prefs::load(),
             assets: Vec::new(),
+            catalog: Vec::new(),
+            outbox_assets: Vec::new(),
+            scan_due: false,
+            last_scan: None,
             imported,
+            favorites,
             browser: Browser::default(),
+            disk_space: None,
+            discord_copy_limit_mb,
             watcher,
             tracks: vec![Track::new(1, TrackKind::Video), Track::new(2, TrackKind::Audio)],
             markers: Vec::new(),
@@ -322,6 +419,8 @@ impl EditorApp {
             menu: Menu::None,
             settle: None,
             job: None,
+            discord_job: None,
+            discord_oversize: None,
             message: None,
             maximized: false,
             help: None,
@@ -330,7 +429,14 @@ impl EditorApp {
             confirm_close: false,
             allow_close: false,
             keys_editor: shortcuts::Editor::default(),
-            cfg_mtime: config::config_mtime(),
+            cfg_sig: config::config_sig(),
+            ui,
+            ui_sig,
+            system_theme_sig: None,
+            view: shell::View::Library,
+            main_running: find_tray().is_some(),
+            recorder: status::load(),
+            banner_hidden: false,
         };
         app.scan();
         let notice = app.restore_session();
@@ -339,11 +445,17 @@ impl EditorApp {
         #[cfg(feature = "devtools")]
         crate::devtools::crash_at("editor");
         // Un video abierto con el editor (desde el Explorador) se suma a la edición, como si se arrastrara.
+        let had_file = file.is_some();
         if let Some(f) = file {
             app.import(vec![f], true);
         }
         if let Some(n) = notice {
-            app.message = Some((false, n, None));
+            app.set_message(Some((false, n, None)));
+        }
+        app.view = shell::initial_view(had_file, !app.is_blank());
+        #[cfg(feature = "devtools")]
+        if let Some(v) = shell::View::from_env() {
+            app.view = v;
         }
         app
     }
@@ -371,11 +483,12 @@ impl EditorApp {
         if added && self.browser.dir.is_some() {
             self.open_dir(None);
         } else {
-            self.scan();
+            self.request_scan();
         }
         if !bad.is_empty() {
             let files = bad.join(", ");
-            self.message = Some((false, trf!("No se pudo abrir: {files}", "Couldn't open: {files}", "Não foi possível abrir: {files}"), None));
+            self.set_message(Some((false, trf!("No se pudo abrir: {files}", "Couldn't open: {files}", "Não foi possível abrir: {files}"), None)));
+            self.on_notice_changed();
         }
     }
 
@@ -388,6 +501,15 @@ impl EditorApp {
             self.exit_fullscreen();
         }
         for act in shortcuts::pressed(ctx, &self.prefs.keys) {
+            if self.view != shell::View::Edit
+                && (act.edits_timeline() || matches!(act, Act::Undo | Act::Redo | Act::NewEdit | Act::Export))
+            {
+                // En Biblioteca, Supr y Ctrl+A siguen valiendo para la selección de clips.
+                let library_pick = self.view == shell::View::Library && matches!(act, Act::Delete | Act::SelectAll);
+                if !library_pick {
+                    continue;
+                }
+            }
             // En pantalla completa no se ve la línea de tiempo: solo se mueve por el video.
             if self.fullscreen.is_some() && !act.in_fullscreen() {
                 continue;
@@ -407,6 +529,10 @@ impl EditorApp {
             // Elegir todo con lo último tocado en la biblioteca: todos sus videos.
             if act == Act::SelectAll && self.browser.focus {
                 self.select_all_library();
+                continue;
+            }
+            // Fuera de Editar, Supr/Ctrl+A no tienen que borrar ni elegir piezas de la línea de tiempo.
+            if self.view != shell::View::Edit && matches!(act, Act::Delete | Act::SelectAll) {
                 continue;
             }
             self.run_action(act);
@@ -459,6 +585,12 @@ impl EditorApp {
                 }
                 self.keys_editor.capturing = None;
             }
+            Act::Find => {
+                if self.view == shell::View::Library {
+                    self.browser.find_focus = true;
+                    self.browser.focus = true;
+                }
+            }
         }
     }
 
@@ -470,17 +602,150 @@ impl EditorApp {
         }
     }
 
-    /// Relee la config si cambió (por ejemplo, otra carpeta de clips elegida en Ajustes).
+    pub(super) fn save_ui(&mut self) {
+        appearance::save(&self.ui);
+        self.ui_sig = appearance::ui_sig();
+        appearance::apply_appearance(&self.ctx, &self.ui);
+    }
+
+    fn reload_ui(&mut self) {
+        appearance::sync_system_theme(&self.ctx, &self.ui, &mut self.system_theme_sig);
+        let sig = appearance::ui_sig();
+        if sig == self.ui_sig {
+            return;
+        }
+        self.ui_sig = sig;
+        self.ui = appearance::load();
+        appearance::apply_appearance(&self.ctx, &self.ui);
+    }
+
+    /// Relee la config si cambió (carpeta de clips, idioma, Discord, etc.) sin reiniciar el editor.
     fn reload_config(&mut self) {
-        let m = config::config_mtime();
-        if m != self.cfg_mtime {
-            self.cfg_mtime = m;
+        let sig = config::config_sig();
+        if sig != self.cfg_sig {
+            self.cfg_sig = sig;
             let dir = self.cfg.output_dir.clone();
             self.cfg = config::load();
             if self.cfg.output_dir != dir {
                 self.browser.dir = None;
             }
             self.watcher.set_clips(&self.cfg.output_dir);
+        }
+    }
+
+    /// Inicia un envío manual de un clip a Discord en un hilo aparte (nunca se llama solo).
+    pub(super) fn start_discord_upload(&mut self, path: PathBuf, from_library: bool) {
+        self.reload_config();
+        if self.discord_job.is_some() {
+            return;
+        }
+        self.discord_oversize = None;
+        if !self.cfg.discord_enabled {
+            self.set_message(Some((
+                false,
+                tr!(
+                    "Activá Discord en Ajustes.",
+                    "Enable Discord in Settings.",
+                    "Ative o Discord em Ajustes."
+                )
+                .into(),
+                None,
+            )));
+            return;
+        }
+        let url = match self.cfg.discord_webhook() {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                self.set_message(Some((
+                    false,
+                    tr!(
+                        "Configurá el webhook en Ajustes.",
+                        "Set up the webhook in Settings.",
+                        "Configure o webhook em Ajustes."
+                    )
+                    .into(),
+                    None,
+                )));
+                return;
+            }
+            Err(_) => {
+                self.set_message(Some((
+                    false,
+                    tr!(
+                        "No se pudo leer el webhook guardado. Volvé a pegarlo en Ajustes.",
+                        "Couldn't read the saved webhook. Paste it again in Settings.",
+                        "Não foi possível ler o webhook salvo. Cole-o novamente em Ajustes."
+                    )
+                    .into(),
+                    None,
+                )));
+                return;
+            }
+        };
+        let limit_mb = self.cfg.discord_limit_mb;
+        let file_len = match std::fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.set_message(Some((false, crate::discord::DiscordError::Io(e.to_string()).user_message(), None)));
+                return;
+            }
+        };
+        if file_len > crate::discord::limit_bytes(limit_mb) {
+            self.discord_oversize = Some((path, file_len, Some(limit_mb), from_library));
+            self.set_message(Some((
+                false,
+                crate::discord::DiscordError::TooLarge { file_bytes: file_len, limit_mb }.user_message(),
+                None,
+            )));
+            return;
+        }
+        let progress = std::sync::Arc::new(crate::discord::UploadProgress::new(file_len));
+        let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let p_thread = progress.clone();
+        let r_thread = result.clone();
+        let file_thread = path.clone();
+        std::thread::spawn(move || {
+            let r = crate::discord::upload_file(&url, &file_thread, limit_mb, &p_thread);
+            *r_thread.lock().unwrap() = Some(r);
+        });
+        self.discord_job = Some(DiscordUploadJob { progress, result, file: path, from_library });
+        self.on_notice_changed();
+        self.ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn poll_discord(&mut self) {
+        let Some(job) = &self.discord_job else { return };
+        let done = job.result.lock().unwrap().take();
+        let Some(res) = done else {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        };
+        let job = self.discord_job.take().unwrap();
+        match res {
+            Ok(()) => {
+                self.discord_oversize = None;
+                self.set_message(Some((
+                    true,
+                    tr!("Enviado a Discord.", "Sent to Discord.", "Enviado ao Discord.").into(),
+                    Some(job.file),
+                )));
+            }
+            Err(crate::discord::DiscordError::TooLarge { file_bytes, limit_mb }) => {
+                let msg = crate::discord::DiscordError::TooLarge { file_bytes, limit_mb }.user_message();
+                self.discord_oversize = Some((job.file, file_bytes, Some(limit_mb), job.from_library));
+                self.set_message(Some((false, msg, None)));
+            }
+            Err(crate::discord::DiscordError::RejectedTooLarge { file_bytes }) => {
+                let msg =
+                    crate::discord::DiscordError::RejectedTooLarge { file_bytes }.user_message();
+                self.discord_oversize = crate::discord::export_size_cap_mb(file_bytes)
+                    .map(|cap| (job.file, file_bytes, Some(cap), job.from_library));
+                self.set_message(Some((false, msg, None)));
+            }
+            Err(e) => {
+                self.discord_oversize = None;
+                self.set_message(Some((false, e.user_message(), None)));
+            }
         }
     }
 
@@ -623,19 +888,20 @@ impl EditorApp {
             ),
         ];
         ui.columns(2, |cols| {
-            for (n, (title, text)) in topics.iter().enumerate() {
+            for (n, (title, body)) in topics.iter().enumerate() {
                 let ui = &mut cols[n % 2];
-                ui.label(RichText::new(*title).family(bold()).size(13.5).color(TEXT));
-                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MUTED)).wrap());
+                ui.label(RichText::new(*title).family(bold()).size(13.5).color(text()));
+                ui.add(egui::Label::new(RichText::new(body).size(13.0).color(muted())).wrap());
                 ui.add_space(12.0);
             }
         });
     }
 
-    /// Mientras se exporta, preguntar antes de cerrar: cerrar cancela la exportación. La edición no hace falta,
-    /// se guarda sola.
+    /// Mientras se exporta o se envía a Discord, preguntar antes de cerrar. La edición no hace falta, se guarda sola.
     fn close_guard(&mut self, ctx: &egui::Context) {
-        if self.job.is_none() {
+        let exporting = self.job.is_some();
+        let discord = self.discord_job.as_ref();
+        if !exporting && discord.is_none() {
             self.confirm_close = false;
             return;
         }
@@ -646,12 +912,50 @@ impl EditorApp {
         if !self.confirm_close {
             return;
         }
-        let title = tr!("Se está exportando el video", "The video is being exported", "O vídeo está sendo exportado");
-        let body = tr!("Si cerrás ahora, se cancela la exportación.", "If you close now, the export is canceled.", "Se você fechar agora, a exportação é cancelada.");
+        let (title, body) = if exporting {
+            (
+                tr!(
+                    "Se está exportando el video",
+                    "The video is being exported",
+                    "O vídeo está sendo exportado"
+                ),
+                tr!(
+                    "Si cerrás ahora, se cancela la exportación.",
+                    "If you close now, the export is canceled.",
+                    "Se você fechar agora, a exportação é cancelada."
+                ),
+            )
+        } else if discord.is_some_and(|j| j.progress.is_waiting_response()) {
+            (
+                tr!(
+                    "Esperando respuesta de Discord",
+                    "Waiting for a response from Discord",
+                    "Aguardando resposta do Discord"
+                ),
+                tr!(
+                    "Si cerrás ahora, el envío sigue en segundo plano. Puede que el clip ya haya llegado al canal.",
+                    "If you close now, sending continues in the background. The clip may already be in the channel.",
+                    "Se você fechar agora, o envio continua em segundo plano. O clipe pode já estar no canal."
+                ),
+            )
+        } else {
+            (
+                tr!(
+                    "Se está enviando a Discord",
+                    "Sending to Discord",
+                    "Enviando ao Discord"
+                ),
+                tr!(
+                    "Si cerrás ahora, se cancela el envío.",
+                    "If you close now, sending is canceled.",
+                    "Se você fechar agora, o envio é cancelado."
+                ),
+            )
+        };
         let mut close = None;
         let x = modal(ctx, "close", title, "", 480.0, |ui| {
             modal_body(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(body).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(body).color(muted())).wrap());
             });
             modal_footer(ui, |ui| {
                 if button_sized(ui, tr!("Seguir editando", "Keep editing", "Continuar editando"), Kind::Secondary, egui::vec2(0.0, 38.0)).clicked() {
@@ -668,6 +972,11 @@ impl EditorApp {
             Some(true) => {
                 if let Some(j) = &self.job {
                     j.progress.cancel.store(true, Ordering::Relaxed);
+                }
+                if let Some(dj) = &self.discord_job {
+                    if !dj.progress.is_waiting_response() {
+                        dj.progress.request_cancel();
+                    }
                 }
                 self.allow_close = true;
                 self.confirm_close = false;

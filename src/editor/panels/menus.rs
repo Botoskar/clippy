@@ -223,7 +223,7 @@ impl EditorApp {
                 act = Some((ti, false));
             }
             let name = one_line(ui.painter(), self.track_name(ti), FontId::proportional(12.5), x - 16.0 - row.left());
-            ui.painter().galley(Pos2::new(row.left() + 4.0, row.center().y - name.size().y / 2.0), name, MUTED);
+            ui.painter().galley(Pos2::new(row.left() + 4.0, row.center().y - name.size().y / 2.0), name, muted());
         }
         match act {
             Some((ti, false)) => self.toggle_track(ti),

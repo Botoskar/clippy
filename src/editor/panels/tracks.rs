@@ -11,7 +11,18 @@ use crate::editor::media::Curve;
 use crate::editor::timeline::{TrackKind, TrackRole};
 use crate::editor::EditorApp;
 use crate::i18n::{tr, trf};
+use crate::ui_kit::theme::colors::dark;
 use crate::ui_kit::theme::*;
+
+fn tl_muted() -> egui::Color32 {
+    egui::Color32::from_rgb(dark::MUTED.0, dark::MUTED.1, dark::MUTED.2)
+}
+fn tl_line() -> egui::Color32 {
+    egui::Color32::from_rgb(dark::LINE.0, dark::LINE.1, dark::LINE.2)
+}
+fn tl_split() -> egui::Color32 {
+    egui::Color32::from_rgb(dark::BORDER.0, dark::BORDER.1, dark::BORDER.2)
+}
 impl EditorApp {
     /// Con el imán, `dt` corrido para que `from + dt` caiga justo en el punto de `snaps` más cercano, si está a
     /// menos de SNAP px; anota dónde se enganchó para marcarlo.
@@ -587,30 +598,31 @@ impl EditorApp {
             .into_iter()
             .find(|s| s * pps >= 70.0)
             .unwrap_or(600.0);
+        painter.rect_filled(ruler, 0.0, track_video());
         let mut s = 0.0f32;
         let end_s = (rect.width() - PAD) / pps;
         while s <= end_s {
             let x = x0 + s * pps;
-            painter.line_segment([Pos2::new(x, ruler.bottom() - 8.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0_f32, MUTED));
-            painter.text(Pos2::new(x + 4.0, ruler.top() + 2.0), Align2::LEFT_TOP, fmt_ruler(s), FontId::proportional(11.0), MUTED);
+            painter.line_segment([Pos2::new(x, ruler.bottom() - 8.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0_f32, tl_muted()));
+            painter.text(Pos2::new(x + 4.0, ruler.top() + 2.0), Align2::LEFT_TOP, fmt_ruler(s), FontId::proportional(11.0), tl_muted());
             let half = x + step * pps / 2.0;
-            painter.line_segment([Pos2::new(half, ruler.bottom() - 4.0), Pos2::new(half, ruler.bottom())], Stroke::new(1.0_f32, LINE));
+            painter.line_segment([Pos2::new(half, ruler.bottom() - 4.0), Pos2::new(half, ruler.bottom())], Stroke::new(1.0_f32, tl_line()));
             s += step;
         }
-        painter.hline(rect.x_range(), ruler.bottom(), Stroke::new(1.0_f32, LINE));
+        painter.hline(rect.x_range(), ruler.bottom(), Stroke::new(1.0_f32, tl_line()));
         for (_, yr) in &rows {
-            painter.rect_filled(Rect::from_x_y_ranges(rect.x_range(), *yr), 4.0, TRACK_LANE);
+            painter.rect_filled(Rect::from_x_y_ranges(rect.x_range(), *yr), 4.0, track_lane());
         }
 
         if self.is_empty() && incoming.is_none() {
             let r = Rect::from_min_max(Pos2::new(x0, ruler.bottom() + LANE_GAP), Pos2::new(rect.right() - PAD, lanes_bottom));
-            painter.rect_stroke(r, 8.0, Stroke::new(1.0_f32, CONTROL_HOVER));
+            painter.rect_stroke(r, 8.0, Stroke::new(1.0_f32, control_hover()));
             let hint = tr!(
                 "Arrastrá acá un video de la biblioteca o hacé doble clic en él",
                 "Drag a video from the library here or double-click it",
                 "Arraste para cá um vídeo da biblioteca ou clique duas vezes nele"
             );
-            painter.text(r.center(), Align2::CENTER_CENTER, hint, FontId::proportional(14.0), MUTED);
+            painter.text(r.center(), Align2::CENTER_CENTER, hint, FontId::proportional(14.0), tl_muted());
             return;
         }
 
@@ -745,14 +757,14 @@ impl EditorApp {
         if let (Drag::Fade { parts, out, .. }, Some(h)) = (&self.drag, pointer) {
             let (crossed, len) = self.fade_len(&parts[0], *out);
             let len = fmt_len(len);
-            let text = if crossed {
+            let fade_tip = if crossed {
                 trf!("Fundido {len}", "Crossfade {len}", "Transição {len}")
             } else if *out {
                 trf!("Se va en {len}", "Fades out over {len}", "Desaparece em {len}")
             } else {
                 trf!("Aparece en {len}", "Fades in over {len}", "Surge em {len}")
             };
-            let g = painter.layout_no_wrap(text, FontId::proportional(12.0), WHITE);
+            let g = painter.layout_no_wrap(fade_tip, FontId::proportional(12.0), WHITE);
             let r = Rect::from_min_size(Pos2::new(h.x + 12.0, h.y - g.size().y - 12.0), g.size() + egui::vec2(12.0, 6.0));
             painter.rect_filled(r, 4.0, BADGE);
             painter.galley(r.min + egui::vec2(6.0, 3.0), g, WHITE);
@@ -762,7 +774,7 @@ impl EditorApp {
         // claro mientras se arrastra.
         if let Some(r) = split.filter(|_| on_split) {
             let y = rows[nv - 1].1.max + LANE_GAP / 2.0;
-            painter.hline(rect.x_range(), y, Stroke::new(2.0_f32, if r.dragged() { TEXT } else { BORDER }));
+            painter.hline(rect.x_range(), y, Stroke::new(2.0_f32, if r.dragged() { on_video() } else { tl_split() }));
         }
 
         // Marcadores: una cinta en la regla y una línea tenue por las pistas.
@@ -771,7 +783,7 @@ impl EditorApp {
             painter.vline(x, Rangef::new(ruler.bottom(), lanes_bottom), Stroke::new(1.0_f32, WHITE.gamma_multiply(0.18)));
             let (top, w) = (ruler.bottom() - 15.0, MARKER_W);
             let pts = vec![Pos2::new(x - w, top), Pos2::new(x + w, top), Pos2::new(x + w, top + 9.0), Pos2::new(x, top + 14.0), Pos2::new(x - w, top + 9.0)];
-            painter.add(Shape::convex_polygon(pts, ICON, Stroke::new(1.0_f32, BLACK)));
+            painter.add(Shape::convex_polygon(pts, on_video(), Stroke::new(1.0_f32, BLACK)));
         }
 
         // Cursor de reproducción

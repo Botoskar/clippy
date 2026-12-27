@@ -34,7 +34,7 @@ impl SimCanvas {
             app.tick();
             app.update_texture();
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(crate::ui_kit::theme::BG).inner_margin(egui::Margin::same(18.0)))
+                .frame(egui::Frame::none().fill(crate::ui_kit::theme::bg()).inner_margin(egui::Margin::same(18.0)))
                 .show(ctx, |ui| app.preview(ui));
         });
     }
@@ -96,6 +96,7 @@ pub(super) fn test_canvas(clip: &Path) -> i32 {
     let ctx = egui::Context::default();
     crate::ui_kit::theme::setup_style(&ctx);
     let mut app = EditorApp::new(ctx.clone(), None);
+    app.set_view(crate::editor::shell::View::Edit);
     app.add_to_timeline(clip);
     let mut sim = SimCanvas { ctx, app, time: 0.0, mods: egui::Modifiers::NONE, at: Pos2::ZERO };
     // El imán no depende de la configuración de quien corre la prueba: apagado para los casos de siempre.

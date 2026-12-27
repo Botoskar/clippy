@@ -83,6 +83,11 @@ pub fn window_options(title: &str, min: [f32; 2]) -> eframe::NativeOptions {
         Some(size) => viewport.with_inner_size(size),
         None => viewport,
     };
+    #[cfg(feature = "devtools")]
+    let viewport = match test_position() {
+        Some([x, y]) => viewport.with_position(egui::pos2(x as f32, y as f32)),
+        None => viewport,
+    };
     eframe::NativeOptions { viewport, ..Default::default() }
 }
 
@@ -93,6 +98,14 @@ fn test_window() -> Option<[f32; 2]> {
     let s = std::env::var("CLIPPY_TEST_WINDOW").ok()?;
     let (w, h) = s.split_once('x')?;
     Some([w.parse().ok()?, h.parse().ok()?])
+}
+
+/// Prueba (`CLIPPY_TEST_POS=x,y`): posición en pantalla de la esquina superior izquierda (píxeles físicos aprox.).
+#[cfg(feature = "devtools")]
+fn test_position() -> Option<[i32; 2]> {
+    let s = std::env::var("CLIPPY_TEST_POS").ok()?;
+    let (x, y) = s.split_once(',')?;
+    Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
 }
 
 /// Ventana de nivel superior con ese título que pertenezca a un proceso clippy.exe
@@ -181,4 +194,30 @@ pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 pub fn open_folder(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::process::Command::new("explorer").arg(dir).spawn();
+}
+
+/// Abre la Papelera de reciclaje de Windows.
+pub fn open_recycle_bin() {
+    let _ = std::process::Command::new("explorer").arg("shell:RecycleBinFolder").spawn();
+}
+
+/// Espacio en el volumen de `path` (solo se consulta al escanear la biblioteca).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub free: u64,
+    pub total: u64,
+}
+
+/// Bytes libres y tamaño del volumen que contiene `path`.
+pub fn disk_space(path: &std::path::Path) -> Option<DiskSpace> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free = 0u64;
+    let mut total = 0u64;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), Some(&mut total), None) }
+        .ok()
+        .map(|_| DiskSpace { free, total })
 }

@@ -70,7 +70,7 @@ fn rounded_image(painter: &egui::Painter, tex: egui::TextureId, tile: Rect, r: R
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, (a, b): (f32, f32), row: Rect, video: bool, pps: f32, selected: bool, alpha: f32, xfade: (i64, i64)) -> Vec<usize> {
     let r = Rect::from_x_y_ranges(body(painter.ctx(), (a, b)), row.y_range());
-    painter.rect_filled(r, PIECE_R, (if video { TRACK_VIDEO } else { TRACK_AUDIO }).gamma_multiply(alpha));
+    painter.rect_filled(r, PIECE_R, (if video { track_video() } else { track_audio() }).gamma_multiply(alpha));
     let mut missing = Vec::new();
     if video {
         // Miniaturas: cada cuadro muestra siempre la misma (`thumb_for`), o nada hasta que llega. El cuadro de cada
@@ -176,7 +176,7 @@ pub(super) fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&librar
     let half = (ar.height() / 2.0 - 4.0).max(1.0);
     let note = |text: &str| {
         if ar.width() > 80.0 && ar.height() >= 18.0 {
-            clip.text(Pos2::new(ar.left() + 8.0, mid), Align2::LEFT_CENTER, text, FontId::proportional(11.5), MUTED);
+            clip.text(Pos2::new(ar.left() + 8.0, mid), Align2::LEFT_CENTER, text, FontId::proportional(11.5), muted());
         }
     };
     match info.and_then(|i| i.wave.as_ref()) {
@@ -186,8 +186,8 @@ pub(super) fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&librar
             // por dentro. Escala en dB de -48 a 0: el audio bajo (lo normal en clips de juego) se ve, y como el
             // RMS queda varios dB debajo del pico, lo fuerte no se vuelve un bloque.
             let gain = p.gain.min(2.0);
-            let peak_col = WAVE.gamma_multiply(alpha * 0.45);
-            let rms_col = WAVE.gamma_multiply(alpha);
+            let peak_col = wave().gamma_multiply(alpha * 0.45);
+            let rms_col = wave().gamma_multiply(alpha);
             let px = 1.0 / painter.ctx().pixels_per_point();
             let left = ar.left().max(clip.clip_rect().left());
             let right = ar.right().min(clip.clip_rect().right());
@@ -211,7 +211,7 @@ pub(super) fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&librar
             clip.add(egui::Shape::mesh(mesh));
         }
         Some(_) => {
-            clip.hline(ar.x_range(), mid, Stroke::new(1.0_f32, MUTED));
+            clip.hline(ar.x_range(), mid, Stroke::new(1.0_f32, muted()));
             note(tr!("Silenciado", "Muted", "Silenciado"));
         }
         None => note(tr!("Cargando audio…", "Loading audio…", "Carregando áudio…")),

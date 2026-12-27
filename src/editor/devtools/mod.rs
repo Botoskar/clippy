@@ -32,7 +32,9 @@ use ui::test_ui;
 /// `--test-canvas <archivo>` (ver `test_canvas`)
 /// `--test-copy <archivo> <carpeta>` (como un importado soltado en una carpeta)
 /// `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...` (videos soltados en la línea de tiempo)
-/// Con ventana: `--editor` con `CLIPPY_TEST_POINTER` (ver `test_pointer`) mueve el mouse y aprieta solo.
+/// Con ventana: `CLIPPY_TEST_WINDOW` / `CLIPPY_TEST_POS` (ver `ui_kit::window`) fijan tamaño y posición;
+/// `CLIPPY_TEST_VIEW` = `library` | `edit` | `outbox` fuerza la vista del shell.
+/// `--editor` con `CLIPPY_TEST_POINTER` (ver `test_pointer`) mueve el mouse y aprieta solo.
 fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
 }
@@ -191,6 +193,7 @@ impl EditorApp {
             Ok("recortar") => self.start_crop(),
             _ => {}
         }
+        self.set_view(super::shell::View::Edit);
     }
 }
 

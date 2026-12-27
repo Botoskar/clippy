@@ -6,19 +6,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Layout, Margin, RichText};
 
+use crate::app::appearance::{self, UiPrefs};
 use crate::app::autostart;
 use crate::app::keys::{self, hotkey_name};
 use crate::app::mode::{close_tray, find_tray, post_tray, Window, WM_HOTKEY_SUSPEND, WM_RELOAD};
 use crate::app::status::{self, Status};
 use crate::app::update;
-use crate::config::{self, Config, GlobalAction};
+use crate::config::{self, Codec, Config, GlobalAction};
 use crate::i18n::{self, tr, trf};
 use crate::record::audio;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::watch::Watcher;
 use crate::ui_kit::window::{maximize_once, single_instance, window_options};
-use pages::page_title;
-
 mod news;
 mod pages;
 
@@ -44,10 +43,7 @@ pub fn run() {
     let _ = eframe::run_native(
         &title,
         window_options(&title, MIN_SIZE),
-        Box::new(|cc| {
-            setup_style(&cc.egui_ctx);
-            Ok(Box::new(SettingsApp::new(cc.egui_ctx.clone())))
-        }),
+        Box::new(|cc| Ok(Box::new(SettingsApp::new(cc.egui_ctx.clone())))),
     );
 }
 
@@ -58,6 +54,11 @@ struct SettingsApp {
     cfg: Config,
     saved: Config,
     prev: Config,
+    ui: UiPrefs,
+    ui_saved: UiPrefs,
+    ui_sig: u64,
+    system_theme_sig: Option<u32>,
+    clips_bytes: u64,
     last_edit: Option<Instant>,
     /// Atajo global que se está eligiendo.
     capturing: Option<GlobalAction>,
@@ -93,25 +94,49 @@ struct SettingsApp {
     maximized: bool,
     page: Page,
     confirm_quit: bool,
+    confirm_clear_cache: bool,
     /// Se eligió "Personalizada" en la calidad (aunque el valor coincida con uno de los fijos).
     custom_quality: bool,
+    /// Entrada enmascarada para pegar/cambiar el webhook de Discord.
+    discord_input: String,
+    /// Versión enmascarada del webhook guardado (ej. https://discord.com/api/webhooks/<id>/••••).
+    discord_masked: Option<String>,
+    /// Error de validación al pegar el webhook (sin incluir el token).
+    discord_error: Option<String>,
+    /// Resultado de "Probar webhook" en segundo plano.
+    discord_test: Shared<Result<(), String>>,
+    discord_testing: bool,
+    discord_test_note: Option<(bool, String)>,
+    /// Códecs por hardware (se actualiza con «Volver a detectar»; si sale vacío, se conserva la lista anterior).
+    detected_codecs: Vec<Codec>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
-    Home,
-    Keys,
-    General,
+    Capture,
+    Audio,
+    TimingKeys,
+    Storage,
+    DiscordShare,
+    Appearance,
 }
 
 impl SettingsApp {
     fn new(ctx: egui::Context) -> Self {
+        let ui = appearance::load();
+        let ui_sig = appearance::ui_sig();
+        appearance::apply_appearance(&ctx, &ui);
         let cfg = config::load();
-        let watcher = Watcher::new(ctx, cfg.output_dir.clone(), true);
+        let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), true);
         let mut s = Self {
             saved: cfg.clone(),
             prev: cfg.clone(),
             cfg,
+            ui: ui.clone(),
+            ui_saved: ui,
+            ui_sig,
+            system_theme_sig: None,
+            clips_bytes: 0,
             last_edit: None,
             capturing: None,
             global_note: None,
@@ -134,18 +159,37 @@ impl SettingsApp {
             news: None,
             confirm_update: None,
             maximized: false,
-            page: Page::Home,
+            page: Page::Capture,
             confirm_quit: false,
+            confirm_clear_cache: false,
             custom_quality: false,
+            discord_input: String::new(),
+            discord_masked: None,
+            discord_error: None,
+            discord_test: Default::default(),
+            discord_testing: false,
+            discord_test_note: None,
+            detected_codecs: {
+                let mut v = crate::record::supported_codecs();
+                if v.is_empty() {
+                    v.push(Codec::H264);
+                }
+                v
+            },
         };
+        s.refresh_discord_masked();
         // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse.
         #[cfg(feature = "devtools")]
         match std::env::var("CLIPPY_TEST_PAGE").as_deref() {
-            Ok("atajos") => s.page = Page::Keys,
-            Ok("general") => s.page = Page::General,
+            Ok("captura" | "capture") => s.page = Page::Capture,
+            Ok("audio") => s.page = Page::Audio,
+            Ok("atajos") => s.page = Page::TimingKeys,
+            Ok("almacenamiento" | "storage") => s.page = Page::Storage,
+            Ok("discord") => s.page = Page::DiscordShare,
+            Ok("general" | "apariencia" | "appearance") => s.page = Page::Appearance,
             _ => {}
         }
-        s.poll_outside();
+        s.poll_outside(&ctx);
         s
     }
 
@@ -156,6 +200,27 @@ impl SettingsApp {
             self.prev = self.cfg.clone();
             self.mtime = config::config_mtime();
             post_tray(WM_RELOAD, 0);
+        }
+    }
+
+    pub(super) fn save_ui(&mut self, ctx: &egui::Context) {
+        appearance::save(&self.ui);
+        self.ui_saved = self.ui.clone();
+        self.ui_sig = appearance::ui_sig();
+        appearance::apply_appearance(ctx, &self.ui);
+    }
+
+    fn reload_ui(&mut self, ctx: &egui::Context) {
+        appearance::sync_system_theme(ctx, &self.ui, &mut self.system_theme_sig);
+        let sig = appearance::ui_sig();
+        if sig == self.ui_sig {
+            return;
+        }
+        self.ui_sig = sig;
+        if self.ui == self.ui_saved {
+            self.ui = appearance::load();
+            self.ui_saved = self.ui.clone();
+            appearance::apply_appearance(ctx, &self.ui);
         }
     }
 
@@ -254,7 +319,8 @@ impl SettingsApp {
     }
 
     /// Relee lo que cambia desde afuera (la grabadora, la bandeja, clips nuevos), solo si hubo un aviso.
-    fn poll_outside(&mut self) {
+    fn poll_outside(&mut self, ctx: &egui::Context) {
+        self.reload_ui(ctx);
         self.watcher.set_clips(&self.cfg.output_dir);
         if !self.watcher.take_changed() {
             return;
@@ -273,6 +339,7 @@ impl SettingsApp {
         if self.clips_seen != seen {
             self.clips = count_clips(&seen);
             self.clips_seen = seen;
+            self.clips_bytes = clips_folder_bytes(&self.clips_seen);
         }
         // Si se cambió algo desde la bandeja (ej. pausar), reflejarlo acá.
         let m = config::config_mtime();
@@ -283,7 +350,137 @@ impl SettingsApp {
                 self.cfg = c.clone();
                 self.saved = c.clone();
                 self.prev = c;
+                self.refresh_discord_masked();
             }
+        }
+        self.reload_ui(ctx);
+    }
+
+    fn refresh_discord_masked(&mut self) {
+        match self.cfg.discord_webhook() {
+            Ok(Some(u)) => {
+                self.discord_masked = Some(u.masked());
+                self.discord_error = None;
+            }
+            Ok(None) => {
+                self.discord_masked = None;
+            }
+            Err(_) => {
+                self.discord_masked = None;
+                self.discord_error = Some(
+                    tr!(
+                        "No se pudo leer el webhook guardado. Volvé a pegarlo.",
+                        "Couldn't read the saved webhook. Paste it again.",
+                        "Não foi possível ler o webhook salvo. Cole-o novamente."
+                    )
+                    .into(),
+                );
+            }
+        }
+    }
+
+    pub(super) fn save_discord_input(&mut self) {
+        let raw = self.discord_input.trim().to_string();
+        match crate::discord::WebhookUrl::parse(&raw) {
+            Ok(parsed) => match crate::discord::protect(&raw) {
+                Ok(blob) => {
+                    self.cfg.discord_webhook_dpapi = crate::config::SecretBlob(blob);
+                    self.discord_masked = Some(parsed.masked());
+                    self.discord_error = None;
+                    self.discord_test_note = None;
+                    self.discord_input.clear();
+                    self.apply();
+                }
+                Err(_) => {
+                    self.discord_error = Some(
+                        tr!(
+                            "No se pudo cifrar el webhook con Windows (DPAPI).",
+                            "Couldn't encrypt the webhook with Windows (DPAPI).",
+                            "Não foi possível criptografar o webhook com o Windows (DPAPI)."
+                        )
+                        .into(),
+                    );
+                }
+            },
+            Err(e) => {
+                self.discord_error = Some(e.user_message().into());
+            }
+        }
+    }
+
+    pub(super) fn clear_discord_webhook(&mut self) {
+        self.cfg.discord_webhook_dpapi = crate::config::SecretBlob::default();
+        self.discord_input.clear();
+        self.discord_masked = None;
+        self.discord_error = None;
+        self.discord_test_note = None;
+        self.apply();
+    }
+
+    pub(super) fn start_discord_test(&mut self) {
+        if self.discord_testing {
+            return;
+        }
+        let url = match self.cfg.discord_webhook() {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                self.discord_test_note = Some((
+                    false,
+                    tr!(
+                        "Configurá el webhook primero.",
+                        "Set up the webhook first.",
+                        "Configure o webhook primeiro."
+                    )
+                    .into(),
+                ));
+                return;
+            }
+            Err(_) => {
+                self.discord_test_note = Some((
+                    false,
+                    tr!(
+                        "No se pudo leer el webhook guardado. Volvé a pegarlo.",
+                        "Couldn't read the saved webhook. Paste it again.",
+                        "Não foi possível ler o webhook salvo. Cole-o novamente."
+                    )
+                    .into(),
+                ));
+                return;
+            }
+        };
+        self.discord_testing = true;
+        self.discord_test_note = None;
+        let st = self.discord_test.clone();
+        *st.lock().unwrap() = None;
+        std::thread::spawn(move || {
+            let r = crate::discord::test_webhook(&url).map_err(|e| e.user_message());
+            *st.lock().unwrap() = Some(r);
+        });
+    }
+
+    fn finish_discord_test(&mut self, ctx: &egui::Context) {
+        if !self.discord_testing {
+            return;
+        }
+        let res = self.discord_test.lock().unwrap().clone();
+        match res {
+            Some(Ok(())) => {
+                self.discord_testing = false;
+                self.discord_test_note = Some((
+                    true,
+                    tr!(
+                        "Mensaje de prueba enviado a Discord.",
+                        "Test message sent to Discord.",
+                        "Mensagem de teste enviada ao Discord."
+                    )
+                    .into(),
+                ));
+            }
+            Some(Err(e)) => {
+                self.discord_testing = false;
+                self.discord_test_note = Some((false, e));
+            }
+            None => ctx.request_repaint_after(Duration::from_millis(100)),
         }
     }
 
@@ -322,6 +519,9 @@ impl Drop for SettingsApp {
         if self.cfg != self.saved {
             self.apply();
         }
+        if self.ui != self.ui_saved {
+            appearance::save(&self.ui);
+        }
     }
 }
 
@@ -330,49 +530,30 @@ impl eframe::App for SettingsApp {
         maximize_once(ctx, &mut self.maximized, &Window::Settings.title());
         // El idioma se aplica al toque al elegirlo (y si cambia desde afuera, al recargar config.json).
         i18n::set(self.cfg.language);
-        self.poll_outside();
+        self.poll_outside(ctx);
         self.capture_key(ctx);
         self.finish_update(ctx);
+        self.finish_discord_test(ctx);
 
         egui::SidePanel::left("nav")
             .exact_width(260.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(CARD).inner_margin(Margin::symmetric(16.0, 18.0)))
+            .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 18.0)))
             .show(ctx, |ui| self.nav(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(PAGE_MARGIN.x, 0.0)))
+            .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::symmetric(PAGE_MARGIN.x, 0.0)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add_space(PAGE_MARGIN.y);
                     centered(ui, 860.0, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                         match self.page {
-                            Page::Home => self.home_page(ui),
-                            Page::Keys => {
-                                page_title(
-                                    ui,
-                                    tr!("Atajos", "Shortcuts", "Atalhos"),
-                                    tr!(
-                                        "Teclas que funcionan en cualquier momento, incluso dentro del juego.",
-                                        "Keys that work at any time, even inside the game.",
-                                        "Teclas que funcionam a qualquer momento, até dentro do jogo."
-                                    ),
-                                );
-                                self.global_keys_section(ui);
-                            }
-                            Page::General => {
-                                page_title(
-                                    ui,
-                                    tr!("General", "General", "Geral"),
-                                    tr!(
-                                        "Idioma, inicio con Windows, sonidos y datos de la app.",
-                                        "Language, start with Windows, sounds and app data.",
-                                        "Idioma, iniciar com o Windows, sons e dados do app."
-                                    ),
-                                );
-                                self.general_section(ui);
-                                self.about_section(ui);
-                            }
+                            Page::Capture => self.capture_page(ui),
+                            Page::Audio => self.audio_page(ui),
+                            Page::TimingKeys => self.timing_keys_page(ui),
+                            Page::Storage => self.storage_page(ui),
+                            Page::DiscordShare => self.discord_share_page(ui),
+                            Page::Appearance => self.appearance_page(ui),
                         }
                     });
                     ui.add_space(PAGE_MARGIN.y);
@@ -408,7 +589,7 @@ impl eframe::App for SettingsApp {
                                 "O editor e esta janela são fechados. O que você ainda não salvou como clipe se perde.\n\n\
                                  Se quiser só fechar a janela, use o X: o Clippy continua gravando em segundo plano.",
                             ))
-                            .color(MUTED),
+                            .color(muted()),
                         )
                         .wrap(),
                     );
@@ -436,6 +617,54 @@ impl eframe::App for SettingsApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        if self.confirm_clear_cache {
+            let mut doit = false;
+            let title = tr!("¿Limpiar la caché del editor?", "Clear the editor cache?", "Limpar o cache do editor?");
+            let sub = tr!(
+                "Se borran miniaturas y formas de onda guardadas. Los videos no se tocan.",
+                "Saved thumbnails and waveforms are removed. Your videos are not touched.",
+                "Miniaturas e formas de onda salvas são removidas. Os vídeos não são alterados."
+            );
+            let x = modal(ctx, "clear_cache", title, sub, 480.0, |ui| {
+                modal_body(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(sub).color(muted())).wrap());
+                });
+                modal_footer(ui, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button_sized(ui, tr!("Limpiar", "Clear", "Limpar"), Kind::Danger, egui::vec2(120.0, 38.0)).clicked() {
+                            doit = true;
+                        }
+                        if button_sized(ui, tr!("Cancelar", "Cancel", "Cancelar"), Kind::Secondary, egui::vec2(120.0, 38.0)).clicked() {
+                            self.confirm_clear_cache = false;
+                        }
+                    });
+                });
+            });
+            if x {
+                self.confirm_clear_cache = false;
+            }
+            if doit {
+                self.confirm_clear_cache = false;
+                match crate::clipcache::clear_all() {
+                    Ok(n) => {
+                        let c = fmt_count(n);
+                        self.global_note = Some(trf!(
+                            "Se borraron {c} archivos de caché.",
+                            "Removed {c} cache files.",
+                            "Foram removidos {c} arquivos de cache."
+                        ));
+                    }
+                    Err(e) => {
+                        let err = e.to_string();
+                        self.global_note = Some(trf!(
+                            "No se pudo limpiar la caché: {err}",
+                            "Couldn't clear the cache: {err}",
+                            "Não foi possível limpar o cache: {err}"
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -450,6 +679,21 @@ fn clip_dirs(root: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
             (d, m)
         })
         .collect()
+}
+
+pub(super) fn clips_folder_bytes(dirs: &[(PathBuf, Option<SystemTime>)]) -> u64 {
+    let mut sum = 0u64;
+    for (dir, _) in dirs {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
+                    sum += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+            }
+        }
+    }
+    sum
 }
 
 fn count_clips(dirs: &[(PathBuf, Option<SystemTime>)]) -> (usize, Option<SystemTime>) {

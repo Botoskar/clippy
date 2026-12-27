@@ -56,7 +56,7 @@ impl EditorApp {
         let p = ui.painter_at(area);
         let layer = self.layers.iter().find(|l| l.piece() == id);
         let Some(l) = layer else {
-            p.text(area.center(), Align2::CENTER_CENTER, tr!("Llevá el cursor a un lugar donde se vea este clip", "Move the playhead to where this clip is visible", "Leve o cursor a um ponto onde este clipe apareça"), FontId::proportional(14.0), MUTED);
+            p.text(area.center(), Align2::CENTER_CENTER, tr!("Llevá el cursor a un lugar donde se vea este clip", "Move the playhead to where this clip is visible", "Leve o cursor a um ponto onde este clipe apareça"), FontId::proportional(14.0), muted());
             self.crop_bar(ui, bar, c, (16.0, 9.0));
             return;
         };
@@ -142,7 +142,7 @@ impl EditorApp {
         let (tex_id, s) = match self.cam_layer.as_ref() {
             Some((tex, _)) => (tex.id(), tex.size_vec2()),
             None => {
-                p.text(area.center(), Align2::CENTER_CENTER, tr!("Llevá el cursor a un lugar donde se vea este clip", "Move the playhead to where this clip is visible", "Leve o cursor a um ponto onde este clipe apareça"), FontId::proportional(14.0), MUTED);
+                p.text(area.center(), Align2::CENTER_CENTER, tr!("Llevá el cursor a un lugar donde se vea este clip", "Move the playhead to where this clip is visible", "Leve o cursor a um ponto onde este clipe apareça"), FontId::proportional(14.0), muted());
                 self.crop_bar(ui, bar, c, (16.0, 9.0));
                 return;
             }

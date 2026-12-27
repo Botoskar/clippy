@@ -12,7 +12,7 @@ use super::timeline::TrackRole;
 use super::{EditorApp, HelpTab};
 
 /// Velocidades a un toque (en el panel y en el clic derecho).
-pub(super) const SPEEDS: [f64; 5] = [0.5, 1.0, 1.5, 2.0, 3.0];
+pub(super) const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
 /// 0.5 -> "0.5×", 2 -> "2×", 1.25 -> "1.25×".
 pub(super) fn fmt_speed(s: f64) -> String {
@@ -34,25 +34,33 @@ impl EditorApp {
         let n = self.selected_groups().len();
         if n > 1 {
             let n = fmt_count(n);
-            ui.label(RichText::new(trf!("{n} clips elegidos", "{n} clips selected", "{n} clipes escolhidos")).family(bold()).size(17.0).color(TEXT));
+            ui.label(RichText::new(trf!("{n} clips elegidos", "{n} clips selected", "{n} clipes escolhidos")).family(bold()).size(17.0).color(text()));
             ui.add_space(6.0);
             let hint = tr!(
                 "Lo que hagas desde la barra de la línea de tiempo, el teclado o el clic derecho vale para todos. Para ajustar la imagen, la velocidad o el sonido, elegí uno solo.",
                 "Whatever you do from the timeline bar, the keyboard or the right-click menu applies to all of them. To adjust the picture, speed or sound, select just one.",
                 "O que você fizer pela barra da linha do tempo, pelo teclado ou pelo botão direito vale para todos. Para ajustar a imagem, a velocidade ou o som, escolha só um."
             );
-            ui.label(RichText::new(hint).color(MUTED));
+            ui.label(RichText::new(hint).color(muted()));
+            if !self.is_empty() {
+                ui.add_space(16.0);
+                self.discord_section(ui);
+            }
             return;
         }
         let Some((ti, i)) = self.single() else {
-            ui.label(RichText::new(tr!("Clip", "Clip", "Clipe")).family(bold()).size(17.0).color(TEXT));
+            ui.label(RichText::new(tr!("Clip", "Clip", "Clipe")).family(bold()).size(17.0).color(text()));
             ui.add_space(6.0);
             let hint = tr!(
                 "Tocá un clip en la línea de tiempo para ajustar su imagen, su velocidad y su sonido.",
                 "Click a clip on the timeline to adjust its picture, speed and sound.",
                 "Clique em um clipe na linha do tempo para ajustar a imagem, a velocidade e o som."
             );
-            ui.label(RichText::new(hint).color(MUTED));
+            ui.label(RichText::new(hint).color(muted()));
+            if !self.is_empty() {
+                ui.add_space(16.0);
+                self.discord_section(ui);
+            }
             ui.add_space(12.0);
             let text = format!("{} ({})", Act::Shortcuts.label(), shortcuts::short(&self.prefs.keys, Act::Shortcuts));
             if button(ui, &text, Kind::Ghost).clicked() {
@@ -62,13 +70,15 @@ impl EditorApp {
         };
         let p = self.tracks[ti].clips[i].clone();
         let video = self.selected_video();
-        ui.add(egui::Label::new(RichText::new(library::pretty_name(&p.path)).family(bold()).size(17.0).color(TEXT)).truncate())
+        ui.add(egui::Label::new(RichText::new(library::pretty_name(&p.path)).family(bold()).size(17.0).color(text())).truncate())
             .on_hover_text(p.path.display().to_string());
         let mut meta = vec![if p.still() { format!("{} · {}", tr!("Imagen congelada", "Frozen frame", "Imagem congelada"), fmt_time(p.len)) } else { fmt_time(p.len) }];
         if let (Some(_), Some(pr)) = (video, self.loader.probe(&p.path)) {
             meta.push(format!("{}×{} · {:.0} fps · {}", pr.width, pr.height, pr.fps(), pr.codec()));
         }
-        ui.label(RichText::new(meta.join("  ·  ")).size(12.5).color(MUTED));
+        ui.label(RichText::new(meta.join("  ·  ")).size(12.5).color(muted()));
+        ui.add_space(14.0);
+        self.discord_section(ui);
         ui.add_space(16.0);
 
         if let Some((tv, iv)) = video {
@@ -82,7 +92,7 @@ impl EditorApp {
                 "Drag its edge on the timeline to make it longer or shorter.",
                 "Arraste a borda na linha do tempo para durar mais ou menos."
             );
-            ui.label(RichText::new(hint).size(13.0).color(MUTED));
+            ui.label(RichText::new(hint).size(13.0).color(muted()));
             return;
         }
         self.speed_section(ui, p.speed);
@@ -111,7 +121,7 @@ impl EditorApp {
                     "You recorded the second screen: you can show it on top of the video, at the size and corner you want. Its clips go in the timeline's top track: move, trim or split them to choose where it shows.",
                     "Você gravou a segunda tela: pode mostrá-la sobre o vídeo, no tamanho e canto que quiser. Os clipes dela ficam na faixa de cima da linha do tempo: mova, corte ou divida-os para escolher onde aparece."
                 ))
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(6.0);
             if button(ui, tr!("Mostrar la cámara", "Show camera", "Mostrar a câmera"), Kind::Secondary).clicked() {
@@ -185,11 +195,11 @@ impl EditorApp {
         // Si la cámara no se deja abrir o decodificar, avisarlo acá (el video principal sigue igual); si
         // anda pero quedó alineada sin el corrimiento anotado, avisar que la sincronización es aproximada.
         if let Some((_, msg)) = &self.cam_error {
-            ui.label(RichText::new(msg.clone()).color(DANGER));
+            ui.label(RichText::new(msg.clone()).color(danger()));
             ui.add_space(6.0);
         }
         if let Some(msg) = &self.cam_warn {
-            ui.label(RichText::new(msg.clone()).color(MUTED));
+            ui.label(RichText::new(msg.clone()).color(muted()));
             ui.add_space(6.0);
         }
         // Cuánto de la línea cubren las piezas de cámara.
@@ -205,7 +215,7 @@ impl EditorApp {
                 "It shows during {pct}% of the video: move, trim or split its clips in the top track to choose where.",
                 "Aparece em {pct}% do vídeo: mova, corte ou divida os clipes dela na faixa de cima para escolher onde."
             ))
-            .color(MUTED),
+            .color(muted()),
         );
         ui.add_space(6.0);
         if pct < 100 && button(ui, tr!("Mostrarla en todo el video", "Show it for the whole video", "Mostrá-la em todo o vídeo"), Kind::Secondary).clicked() {
@@ -386,15 +396,141 @@ impl EditorApp {
         }
     }
 
+    fn discord_section(&mut self, ui: &mut egui::Ui) {
+        caption(ui, tr!("Discord", "Discord", "Discord"));
+        let scope = if self.single().is_some() {
+            tr!("Peso del clip elegido al copiar", "Selected clip size when copying", "Tamanho do clipe escolhido ao copiar")
+        } else {
+            tr!("Peso de la línea al copiar", "Timeline size when copying", "Tamanho da linha ao copiar")
+        };
+        ui.label(RichText::new(scope).size(12.0).color(muted()));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let sel = format!("{} MB", self.discord_copy_limit_mb);
+            egui::ComboBox::from_id_salt("discord_copy_limit_props")
+                .selected_text(sel)
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for mb in crate::discord::DISCORD_LIMITS_MB {
+                        if ui.selectable_label(self.discord_copy_limit_mb == mb, format!("{mb} MB")).clicked() {
+                            self.discord_copy_limit_mb = mb;
+                        }
+                    }
+                });
+        });
+        ui.add_space(6.0);
+        let cap = self.discord_copy_cap_bytes();
+        let limit_mb = self.discord_copy_limit_mb;
+        let estimate = self.discord_copy_estimate();
+        if let Some((plan, exact)) = &estimate {
+            let est = if *exact {
+                fmt_bytes(plan.bytes)
+            } else {
+                format!("~{}", fmt_bytes(plan.bytes))
+            };
+            ui.label(RichText::new(est).family(bold()).size(15.0).color(text()));
+            if !exact {
+                ui.label(
+                    RichText::new(tr!(
+                        "Estimado: puede variar con la exportación real.",
+                        "Estimate: actual export may differ.",
+                        "Estimativa: a exportação real pode variar."
+                    ))
+                    .size(11.0)
+                    .color(muted()),
+                );
+            }
+            let fits = plan.bytes as u64 <= cap;
+            let badge = if fits {
+                trf!(
+                    "Entra en Discord ({} MB)",
+                    "Fits Discord ({} MB)",
+                    "Cabe no Discord ({} MB)",
+                    limit_mb
+                )
+            } else {
+                trf!(
+                    "No entra: se puede exportar «Por tamaño» al copiar",
+                    "Doesn't fit: “By size” export when copying",
+                    "Não cabe: exportação “Por tamanho” ao copiar"
+                )
+            };
+            ui.label(RichText::new(badge).size(12.0).color(if fits { accent() } else { danger() }));
+            if plan.low_quality {
+                ui.label(
+                    RichText::new(trf!(
+                        "Puede quedar muy comprimido para {limit_mb} MB.",
+                        "May end up very compressed for {limit_mb} MB.",
+                        "Pode ficar muito comprimido para {limit_mb} MB."
+                    ))
+                    .size(12.5)
+                    .color(warn()),
+                );
+            }
+            if plan.size_wont_fit {
+                ui.label(
+                    RichText::new(tr!(
+                        "Ni bajando a 480p y 30 fps este video entra en ese tamaño. Podés exportar igual, pero puede quedar más grande que el tope.",
+                        "Even at 480p and 30 fps this video does not fit that size. You can still export, but it may end up larger than the limit.",
+                        "Nem em 480p e 30 fps este vídeo cabe nesse tamanho. Você ainda pode exportar, mas pode ficar maior que o limite."
+                    ))
+                    .size(12.5)
+                    .color(danger()),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new(tr!(
+                    "Agregá un clip de video a la línea de tiempo.",
+                    "Add a video clip to the timeline.",
+                    "Adicione um clipe de vídeo à linha do tempo."
+                ))
+                .size(12.0)
+                .color(muted()),
+            );
+        }
+        ui.add_space(8.0);
+        let busy = self.job.is_some();
+        let can_discord = estimate.is_some() && !busy;
+        ui.add_enabled_ui(can_discord, |ui| {
+            if wide_button(ui, tr!("Copiar para Discord", "Copy for Discord", "Copiar para o Discord"), Kind::Accent, 0.0).clicked() {
+                self.copy_for_discord_inspector();
+            }
+        });
+        if busy {
+            ui.label(
+                RichText::new(tr!(
+                    "Hay una exportación en curso…",
+                    "An export is in progress…",
+                    "Há uma exportação em andamento…"
+                ))
+                .size(12.0)
+                .color(muted()),
+            );
+        }
+        ui.add_space(6.0);
+        let export_ok = !self.is_empty() && !busy;
+        ui.add_enabled_ui(export_ok, |ui| {
+            if button(ui, tr!("Exportar video", "Export video", "Exportar vídeo"), Kind::Secondary).clicked() {
+                self.export();
+            }
+        });
+    }
+
     fn speed_section(&mut self, ui: &mut egui::Ui, speed: f64) {
         caption(ui, tr!("Velocidad", "Speed", "Velocidade"));
-        let mut pick = (speed * 100.0).round() as u32;
-        let labels: Vec<(u32, String)> = SPEEDS.iter().map(|&s| ((s * 100.0) as u32, fmt_speed(s))).collect();
-        let opts: Vec<(u32, &str)> = labels.iter().map(|(v, l)| (*v, l.as_str())).collect();
-        if seg(ui, &mut pick, &opts) {
-            self.push_undo();
-            self.set_speed(pick as f64 / 100.0);
-        }
+        let pick = (speed * 100.0).round() as u32;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for &s in &SPEEDS {
+                let v = (s * 100.0).round() as u32;
+                let kind = if pick == v { Kind::Selected } else { Kind::Secondary };
+                if button(ui, &fmt_speed(s), kind).clicked() {
+                    self.push_undo();
+                    self.set_speed(s);
+                }
+            }
+        });
         ui.add_space(4.0);
         let mut s = speed;
         ui.spacing_mut().slider_width = ui.available_width() - 70.0;
@@ -415,7 +551,7 @@ impl EditorApp {
             } else {
                 tr!("Este clip no tiene sonido.", "This clip has no sound.", "Este clipe não tem som.")
             };
-            ui.label(RichText::new(why).size(13.0).color(MUTED));
+            ui.label(RichText::new(why).size(13.0).color(muted()));
             return;
         };
         let p = &self.tracks[ta].clips[ia];
@@ -426,7 +562,7 @@ impl EditorApp {
             let tip = if on { tr!("Silenciar", "Mute", "Silenciar") } else { tr!("Activar el sonido", "Unmute", "Ativar o som") };
             changed |= toggle(ui, &mut on).on_hover_text(format!("{tip} ({key})")).changed();
             let state = if on { tr!("Con sonido", "Sound on", "Com som") } else { tr!("Silenciado", "Muted", "Silenciado") };
-            ui.label(RichText::new(state).color(if on { TEXT } else { MUTED }));
+            ui.label(RichText::new(state).color(if on { text() } else { muted() }));
         });
         let mut start = changed;
         ui.add_enabled_ui(on, |ui| {

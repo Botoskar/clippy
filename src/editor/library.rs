@@ -31,6 +31,7 @@ pub struct Folder {
     pub count: usize,
 }
 
+#[derive(Clone)]
 pub struct Asset {
     pub path: PathBuf,
     pub title: String,
@@ -492,7 +493,11 @@ impl Strip {
 fn start_strip(p: &Path, info: &Infos, waves: &Queue, ctx: &egui::Context) -> Option<Strip> {
     let pr = ensure_probe(p, info)?;
     let (wave, kf, cam_src) = match crate::clipcache::load(p) {
-        Some((w, k, c)) => (Some(w), k, c),
+        Some((w, k, c)) => {
+            let wave = if w.is_empty() { None } else { Some(w) };
+            let kf = if k.is_empty() { media::keyframes(p).unwrap_or_default() } else { k };
+            (wave, kf, c)
+        }
         None => (None, media::keyframes(p).unwrap_or_default(), None),
     };
     let plan = strip_plan(pr.duration, &kf);
@@ -618,16 +623,96 @@ fn library_file() -> PathBuf {
     app_dir().join("library.json")
 }
 
-pub fn load_imported() -> Vec<PathBuf> {
-    std::fs::read_to_string(library_file())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+pub struct LibraryStore {
+    #[serde(default)]
+    pub imported: Vec<PathBuf>,
+    #[serde(default)]
+    pub favorites: Vec<PathBuf>,
+}
+
+pub fn load_library_store() -> LibraryStore {
+    let Some(s) = std::fs::read_to_string(library_file()).ok() else {
+        return LibraryStore::default();
+    };
+    if let Ok(store) = serde_json::from_str::<LibraryStore>(&s) {
+        return store;
+    }
+  serde_json::from_str::<Vec<PathBuf>>(&s)
+        .map(|imported| LibraryStore { imported, ..LibraryStore::default() })
         .unwrap_or_default()
 }
 
-pub fn save_imported(v: &[PathBuf]) {
+fn save_library_store(store: &LibraryStore) {
     let _ = std::fs::create_dir_all(app_dir());
-    let _ = std::fs::write(library_file(), serde_json::to_string_pretty(v).unwrap_or_default());
+    let _ = std::fs::write(library_file(), serde_json::to_string_pretty(store).unwrap_or_default());
+}
+
+pub fn load_imported() -> Vec<PathBuf> {
+    load_library_store().imported
+}
+
+pub fn save_imported(v: &[PathBuf]) {
+    let mut store = load_library_store();
+    store.imported = v.to_vec();
+    save_library_store(&store);
+}
+
+pub fn load_favorites() -> std::collections::HashSet<PathBuf> {
+    load_library_store().favorites.into_iter().collect()
+}
+
+pub fn save_favorites(fav: &std::collections::HashSet<PathBuf>) {
+    let mut store = load_library_store();
+    store.favorites = fav.iter().cloned().collect();
+    store.favorites.sort_unstable();
+    save_library_store(&store);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExportMeta {
+    source_bytes: u64,
+}
+
+pub fn write_export_meta(out: &Path, source_bytes: u64) {
+    let p = export_meta_path(out);
+    let m = ExportMeta { source_bytes };
+    let _ = std::fs::write(p, serde_json::to_string(&m).unwrap_or_default());
+}
+
+pub fn read_export_source_bytes(out: &Path) -> Option<u64> {
+    let p = export_meta_path(out);
+    let v: ExportMeta = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+    (v.source_bytes > 0).then_some(v.source_bytes)
+}
+
+fn export_meta_path(out: &Path) -> PathBuf {
+    out.with_extension("clippy-meta.json")
+}
+
+/// Contadores para el sidebar de Biblioteca (todos / editados / importados / favoritos).
+pub fn lib_filter_counts(assets: &[Asset], on_timeline: &HashSet<PathBuf>, favorites: &HashSet<PathBuf>) -> (usize, usize, usize, usize) {
+    let mut all = 0usize;
+    let mut edited = 0usize;
+    let mut imported = 0usize;
+    let mut fav = 0usize;
+    for a in assets {
+        all += 1;
+        if a.imported {
+            imported += 1;
+        }
+        if on_timeline.contains(&a.path) {
+            edited += 1;
+        }
+        if favorites.contains(&a.path) {
+            fav += 1;
+        }
+    }
+    (all, edited, imported, fav)
+}
+
+pub fn assets_in_folder(assets: &[Asset], dir: &Path) -> usize {
+    assets.iter().filter(|a| a.path.parent() == Some(dir)).count()
 }
 
 /// El `.cam.mp4` de una segunda pantalla: "Clippy 4.cam.mp4" junto a "Clippy 4.mp4". No se lista solo en la
@@ -653,10 +738,54 @@ pub fn is_video(p: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+/// Nombre de carpeta de exportación (biblioteca y `scan_all` la omiten).
+pub fn is_exports_dir_name(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "exportados" | "exports")
+}
+
+/// Archivo temporal de copia o exportación en curso.
+pub fn is_temp_clip_path(p: &Path) -> bool {
+    p.to_string_lossy().contains("clippy-tmp")
+}
+
+/// Subcarpeta de la raíz de clips que no entra en `scan_all`.
+pub fn skip_library_subdir(root: &Path, dir: &Path) -> bool {
+    dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_exports_dir_name)
+}
+
+/// Está dentro de la carpeta de exportados de la biblioteca.
+pub fn under_exports(root: &Path, p: &Path) -> bool {
+    p.strip_prefix(root).ok().and_then(|rel| rel.components().next()).and_then(|c| c.as_os_str().to_str()).is_some_and(is_exports_dir_name)
+}
+
+/// Video que la biblioteca puede listar (no cámara `.cam`, temporal ni exportado).
+pub fn listable_clip(root: &Path, p: &Path) -> bool {
+    is_video(p) && !is_cam(p) && !is_temp_clip_path(p) && !under_exports(root, p)
+}
+
 /// Videos de `dir` que se muestran (el archivo temporal de una exportación en curso y las cámaras `.cam.mp4`
 /// de las segundas pantallas, que acompañan a su clip, no).
 fn videos_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_video(p) && !is_cam(p) && !p.to_string_lossy().contains("clippy-tmp"))
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_video(p) && !is_cam(p) && !is_temp_clip_path(p))
+}
+
+fn asset_from_path(p: PathBuf, imported: bool) -> Option<Asset> {
+    std::fs::metadata(&p).ok().map(|m| Asset {
+        title: pretty_name(&p),
+        size: m.len(),
+        modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        path: p,
+        imported,
+    })
 }
 
 /// Las carpetas de adentro de la de los clips (`root`) y los videos que se ven: en la de los clips (`dir` None), los
@@ -688,12 +817,394 @@ pub fn scan(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folde
     }
     let rd = std::fs::read_dir(root).into_iter().flatten().flatten();
     let mut folders: Vec<Folder> = rd
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !skip_library_subdir(root, &e.path()))
         .map(|e| Folder { name: e.file_name().to_string_lossy().into_owned(), count: videos_in(&e.path()).count(), path: e.path() })
         .collect();
     folders.sort_by_key(|f| f.name.to_lowercase());
     v.sort_by_key(|a| std::cmp::Reverse(a.modified));
     (folders, v)
+}
+
+/// Todos los clips listables: raíz, un nivel de subcarpetas e importados (sin exportados, temporales ni `.cam`).
+pub fn scan_all(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
+    let mut v = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |p: PathBuf, imported: bool| {
+        if !listable_clip(root, &p) || !seen.insert(p.clone()) {
+            return;
+        }
+        if let Some(a) = asset_from_path(p, imported) {
+            v.push(a);
+        }
+    };
+    for p in videos_in(root).filter(|p| listable_clip(root, p)) {
+        add(p, false);
+    }
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let sub = e.path();
+            if !e.file_type().is_ok_and(|t| t.is_dir()) || skip_library_subdir(root, &sub) {
+                continue;
+            }
+            for p in videos_in(&sub).filter(|p| listable_clip(root, p)) {
+                add(p, false);
+            }
+        }
+    }
+    for p in imported {
+        if p.exists() {
+            add(p.clone(), true);
+        }
+    }
+    v.sort_by_key(|a| std::cmp::Reverse(a.modified));
+    v
+}
+
+/// Export con prefijo Clippy cuando la carpeta de salida es la raíz de clips o está fuera de ella.
+pub fn is_clippy_export_stem(stem: &str) -> bool {
+    stem.starts_with("Clippy_edit_") || stem.starts_with("Clippy_discord_")
+}
+
+/// Hay que listar solo `Clippy_edit_*` y `Clippy_discord_*` (carpeta de export = raíz de clips o ruta externa).
+pub fn export_scan_strict_filter(export_dir: &Path, clips_root: &Path) -> bool {
+    export_dir == clips_root || !export_dir.starts_with(clips_root)
+}
+
+/// Videos en la carpeta de exportación, del más nuevo al más viejo (vista Salida).
+pub fn scan_exports(export_dir: &Path, clips_root: &Path) -> Vec<Asset> {
+    if !export_dir.is_dir() {
+        return Vec::new();
+    }
+    let strict = export_scan_strict_filter(export_dir, clips_root);
+    let mut v: Vec<Asset> = videos_in(export_dir)
+        .filter(|p| {
+            if !strict {
+                return true;
+            }
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_clippy_export_stem)
+        })
+        .filter_map(|p| asset_from_path(p, false))
+        .collect();
+    v.sort_by_key(|a| std::cmp::Reverse(a.modified));
+    v
+}
+
+/// Filtro del sidebar de la vista Biblioteca.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum LibFilter {
+    #[default]
+    All,
+    /// Clips que están en la línea de tiempo.
+    Edited,
+    Imported,
+    Favorites,
+    Folder(PathBuf),
+}
+
+pub fn filter_section(
+    assets: &[Asset],
+    indices: Vec<usize>,
+    filter: &LibFilter,
+    on_timeline: &HashSet<PathBuf>,
+    favorites: &HashSet<PathBuf>,
+) -> Vec<usize> {
+    indices
+        .into_iter()
+        .filter(|&i| {
+            let a = &assets[i];
+            match filter {
+                LibFilter::All => true,
+                LibFilter::Edited => on_timeline.contains(&a.path),
+                LibFilter::Imported => a.imported,
+                LibFilter::Favorites => favorites.contains(&a.path),
+                LibFilter::Folder(dir) => a.path.parent() == Some(dir.as_path()),
+            }
+        })
+        .collect()
+}
+
+pub fn sort_uses_day_groups(sort: LibSort) -> bool {
+    matches!(sort, LibSort::ModifiedDesc | LibSort::ModifiedAsc)
+}
+
+pub fn build_catalog_cells(assets: &[Asset], indices: &[usize], sort: LibSort) -> Vec<GridCell> {
+    if sort_uses_day_groups(sort) {
+        catalog_grid_cells(&group_by_local_day(assets, indices, local_offset_secs()))
+    } else {
+        indices.iter().copied().map(GridCell::Asset).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum LibSort {
+    #[default]
+    ModifiedDesc,
+    ModifiedAsc,
+    TitleAsc,
+    TitleDesc,
+}
+
+impl LibSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            LibSort::ModifiedDesc => tr!("Más recientes", "Newest first", "Mais recentes"),
+            LibSort::ModifiedAsc => tr!("Más antiguos", "Oldest first", "Mais antigos"),
+            LibSort::TitleAsc => tr!("Nombre A–Z", "Name A–Z", "Nome A–Z"),
+            LibSort::TitleDesc => tr!("Nombre Z–A", "Name Z–A", "Nome Z–A"),
+        }
+    }
+
+    pub const CHOICES: [LibSort; 4] = [LibSort::ModifiedDesc, LibSort::ModifiedAsc, LibSort::TitleAsc, LibSort::TitleDesc];
+}
+
+/// Índices en `assets` cuyo título o nombre de archivo contiene `query` (sin distinguir mayúsculas).
+pub fn filter_indices(assets: &[Asset], query: &str) -> Vec<usize> {
+    let q = query.trim();
+    if q.is_empty() {
+        return (0..assets.len()).collect();
+    }
+    let q = q.to_ascii_lowercase();
+    (0..assets.len())
+        .filter(|&i| {
+            let a = &assets[i];
+            a.title.to_ascii_lowercase().contains(&q)
+                || a.path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+pub fn sort_indices(assets: &[Asset], indices: &mut [usize], sort: LibSort) {
+    indices.sort_by(|&a, &b| {
+        let (x, y) = (&assets[a], &assets[b]);
+        match sort {
+            LibSort::ModifiedDesc => y.modified.cmp(&x.modified),
+            LibSort::ModifiedAsc => x.modified.cmp(&y.modified),
+            LibSort::TitleAsc => x.title.to_ascii_lowercase().cmp(&y.title.to_ascii_lowercase()),
+            LibSort::TitleDesc => y.title.to_ascii_lowercase().cmp(&x.title.to_ascii_lowercase()),
+        }
+    });
+}
+
+/// Día civil local a partir de `SystemTime` (`offset_secs`: segundos al este de UTC).
+pub fn local_day(utc: SystemTime, offset_secs: i32) -> (i32, u32, u32) {
+    let secs = utc.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64 + offset_secs as i64;
+    civil_from_days(secs.div_euclid(86_400) as i32)
+}
+
+/// Algoritmo estándar: día civil desde el epoch (1970-01-01).
+fn civil_from_days(days: i32) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_097 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// Segundos al este de UTC para un instante concreto (en Windows respeta DST).
+pub fn local_offset_secs_at(utc: SystemTime) -> i32 {
+    #[cfg(windows)]
+    {
+        if let Some((y, mo, d, h, mi, s)) = local_wall_clock(utc) {
+            let utc_secs = utc.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            let local_secs = i64::from(days_from_civil(y, mo, d)) * 86_400 + i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s);
+            return (local_secs - utc_secs) as i32;
+        }
+    }
+    timezone_bias_offset_secs()
+}
+
+pub fn local_offset_secs() -> i32 {
+    local_offset_secs_at(SystemTime::now())
+}
+
+#[cfg(windows)]
+fn local_wall_clock(utc: SystemTime) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, GetTimeZoneInformation, SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION};
+    let secs = utc.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    let ft_ticks = (secs + 11_644_473_600u64).saturating_mul(10_000_000);
+    let ft = FILETIME {
+        dwLowDateTime: ft_ticks as u32,
+        dwHighDateTime: (ft_ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    unsafe { FileTimeToSystemTime(&ft, &mut utc_st).ok() };
+    let mut tzi = TIME_ZONE_INFORMATION::default();
+    unsafe { GetTimeZoneInformation(&mut tzi) };
+    let mut loc = SYSTEMTIME::default();
+    unsafe { SystemTimeToTzSpecificLocalTime(Some(&tzi), &utc_st, &mut loc).ok() };
+    Some((i32::from(loc.wYear), u32::from(loc.wMonth), u32::from(loc.wDay), u32::from(loc.wHour), u32::from(loc.wMinute), u32::from(loc.wSecond)))
+}
+
+#[cfg(windows)]
+fn timezone_bias_offset_secs() -> i32 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    unsafe {
+        let mut tzi = TIME_ZONE_INFORMATION::default();
+        GetTimeZoneInformation(&mut tzi);
+        -tzi.Bias * 60
+    }
+}
+
+#[cfg(not(windows))]
+fn timezone_bias_offset_secs() -> i32 {
+    0
+}
+
+/// Día civil → días desde el epoch Unix (algoritmo estándar, inverso de `civil_from_days`).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
+    let mut y = year;
+    let mut m = month as i32;
+    if m <= 2 {
+        y -= 1;
+        m += 12;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m - 3) + 2) / 5 + day as i32 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn day_heading(ymd: (i32, u32, u32), today: (i32, u32, u32), yesterday: (i32, u32, u32)) -> String {
+    if ymd == today {
+        tr!("Hoy", "Today", "Hoje").into()
+    } else if ymd == yesterday {
+        tr!("Ayer", "Yesterday", "Ontem").into()
+    } else {
+        let (y, m, d) = ymd;
+        trf!("{d}/{m}/{y}", "{m}/{d}/{y}", "{d}/{m}/{y}")
+    }
+}
+
+/// Agrupa índices (ya ordenados) por día local; cada grupo trae su título.
+pub fn group_by_local_day(assets: &[Asset], indices: &[usize], offset_secs: i32) -> Vec<(String, Vec<usize>)> {
+    let today = local_day(SystemTime::now(), offset_secs);
+    let yesterday = local_day(SystemTime::now() - Duration::from_secs(86_400), offset_secs);
+    let mut out = Vec::new();
+    for &i in indices {
+        let day = local_day(assets[i].modified, offset_secs);
+        let title = day_heading(day, today, yesterday);
+        if out.last().is_some_and(|(h, _): &(String, Vec<usize>)| h == &title) {
+            out.last_mut().unwrap().1.push(i);
+        } else {
+            out.push((title, vec![i]));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GridCell {
+    Folder(usize),
+    Asset(usize),
+    DayHeader(String),
+}
+
+pub fn panel_grid_cells(folder_count: usize, asset_count: usize) -> Vec<GridCell> {
+    let mut cells = Vec::with_capacity(folder_count + asset_count);
+    cells.extend((0..folder_count).map(GridCell::Folder));
+    cells.extend((0..asset_count).map(GridCell::Asset));
+    cells
+}
+
+pub fn catalog_grid_cells(groups: &[(String, Vec<usize>)]) -> Vec<GridCell> {
+    let mut cells = Vec::new();
+    for (h, idxs) in groups {
+        cells.push(GridCell::DayHeader(h.clone()));
+        cells.extend(idxs.iter().copied().map(GridCell::Asset));
+    }
+    cells
+}
+
+/// Columnas de la grilla según ancho disponible.
+pub fn grid_columns(available_width: f32, min_card_w: f32, gap: f32) -> usize {
+    if available_width < min_card_w {
+        return 1;
+    }
+    (((available_width + gap) / (min_card_w + gap)).floor() as usize).clamp(2, 8)
+}
+
+pub const GRID_HEADER_H: f32 = 26.0;
+
+/// Posición de cada celda en coordenadas del contenido desplazable.
+pub fn layout_grid(cells: &[GridCell], columns: usize, col_w: f32, card_h: f32, gap_x: f32, gap_y: f32) -> (Vec<egui::Rect>, f32) {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    let columns = columns.max(1);
+    let full_w = columns as f32 * col_w + (columns - 1) as f32 * gap_x;
+    let mut rects = Vec::with_capacity(cells.len());
+    let mut col = 0usize;
+    let mut y = 0.0f32;
+    for cell in cells {
+        match cell {
+            GridCell::DayHeader(_) => {
+                if col > 0 {
+                    y += card_h + gap_y;
+                    col = 0;
+                }
+                rects.push(Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(full_w, GRID_HEADER_H)));
+                y += GRID_HEADER_H + gap_y;
+            }
+            GridCell::Folder(_) | GridCell::Asset(_) => {
+                let x = col as f32 * (col_w + gap_x);
+                rects.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(col_w, card_h)));
+                col += 1;
+                if col >= columns {
+                    col = 0;
+                    y += card_h + gap_y;
+                }
+            }
+        }
+    }
+    let total = if col > 0 { y + card_h } else { y };
+    (rects, total)
+}
+
+/// Índices de `cells` que son `Asset`, en orden visible (selección con Shift / recuadro).
+pub fn visible_asset_slots(cells: &[GridCell]) -> Vec<usize> {
+    cells.iter().enumerate().filter_map(|(i, c)| matches!(c, GridCell::Asset(_)).then_some(i)).collect()
+}
+
+/// Hora local corta (p. ej. en tarjetas chicas de «Hoy»).
+pub fn fmt_local_hm(utc: SystemTime, offset_secs: i32) -> String {
+    let secs = utc.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64 + i64::from(offset_secs);
+    let sod = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}", sod / 3600, (sod / 60) % 60)
+}
+
+/// Rango Shift + clic entre `anchor` y el slot `to`, sin salirse de `asset_slots` (ancla por ruta).
+pub fn shift_select_paths(
+    asset_slots: &[usize],
+    cells: &[GridCell],
+    assets: &[Asset],
+    anchor: &std::path::Path,
+    to: usize,
+) -> Option<Vec<PathBuf>> {
+    let from = asset_slots.iter().position(|&si| {
+        matches!(cells.get(si), Some(GridCell::Asset(ai)) if assets[*ai].path == anchor)
+    })?;
+    if to >= asset_slots.len() {
+        return None;
+    }
+    let (lo, hi) = (from.min(to), from.max(to));
+    let mut v = Vec::new();
+    for &si in &asset_slots[lo..=hi] {
+        if let GridCell::Asset(ai) = &cells[si] {
+            v.push(assets[*ai].path.clone());
+        }
+    }
+    Some(v)
 }
 
 /// Repite `op` un rato si falla: el editor (o el que lee las miniaturas) puede tener el archivo abierto un
@@ -982,6 +1493,122 @@ pub fn pretty_name(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_sort_group_and_grid_layout() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_704_067_200); // 2024-01-01 UTC
+        let t1 = t0 + Duration::from_secs(3_600);
+        let assets = vec![
+            Asset { path: PathBuf::from("a.mp4"), title: "Alpha clip".into(), size: 1, modified: t1, imported: false },
+            Asset { path: PathBuf::from("b.mp4"), title: "Beta".into(), size: 1, modified: t0, imported: false },
+        ];
+        let mut idx = filter_indices(&assets, "alp");
+        assert_eq!(idx, vec![0]);
+        sort_indices(&assets, &mut idx, LibSort::TitleAsc);
+        assert_eq!(idx, vec![0]);
+        let all = filter_indices(&assets, "");
+        let groups = group_by_local_day(&assets, &all, 0);
+        assert_eq!(groups.len(), 1);
+        let cells = catalog_grid_cells(&groups);
+        assert!(matches!(cells.first(), Some(GridCell::DayHeader(_))));
+        let cols = grid_columns(500.0, 140.0, 16.0);
+        assert!(cols >= 2);
+        let cells = panel_grid_cells(1, 2);
+        let (rects, h) = layout_grid(&cells, 2, 100.0, 80.0, 16.0, 10.0);
+        assert_eq!(rects.len(), 3);
+        assert!(h > 80.0);
+        let slots = visible_asset_slots(&cells);
+        assert_eq!(slots, vec![1, 2]);
+        assert!(!listable_clip(Path::new("C:/clips"), Path::new("C:/clips/Exportados/x.mp4")));
+        assert!(!listable_clip(Path::new("C:/clips"), Path::new("C:/clips/x.cam.mp4")));
+        let assets = vec![
+            Asset { path: PathBuf::from("a.mp4"), title: "a".into(), size: 1, modified: t0, imported: false },
+            Asset { path: PathBuf::from("i.mp4"), title: "i".into(), size: 1, modified: t0, imported: true },
+        ];
+        let all = vec![0, 1];
+        let mut tl = HashSet::new();
+        tl.insert(PathBuf::from("a.mp4"));
+        assert_eq!(filter_section(&assets, all.clone(), &LibFilter::Imported, &tl, &HashSet::new()), vec![1]);
+        assert_eq!(filter_section(&assets, all.clone(), &LibFilter::Edited, &tl, &HashSet::new()), vec![0]);
+        let mut fav = HashSet::new();
+        fav.insert(PathBuf::from("i.mp4"));
+        assert_eq!(filter_section(&assets, all.clone(), &LibFilter::Favorites, &tl, &fav), vec![1]);
+        let (a, e, i, f) = lib_filter_counts(&assets, &tl, &fav);
+        assert_eq!((a, e, i, f), (2, 1, 1, 1));
+        assert_eq!(assets_in_folder(&assets, Path::new(".")), 0);
+        assert_eq!(build_catalog_cells(&assets, &[0, 1], LibSort::TitleAsc).len(), 2);
+        assert!(matches!(build_catalog_cells(&assets, &[0, 1], LibSort::ModifiedDesc).first(), Some(GridCell::DayHeader(_))));
+    }
+
+    #[test]
+    fn shift_select_paths_uses_anchor_path_not_stale_index() {
+        let assets = vec![
+            Asset { path: PathBuf::from("a.mp4"), title: "a".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false },
+            Asset { path: PathBuf::from("b.mp4"), title: "b".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false },
+            Asset { path: PathBuf::from("c.mp4"), title: "c".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false },
+        ];
+        let cells = vec![
+            GridCell::Asset(0),
+            GridCell::DayHeader("x".into()),
+            GridCell::Asset(1),
+            GridCell::Asset(2),
+        ];
+        let slots = visible_asset_slots(&cells);
+        assert_eq!(slots, vec![0, 2, 3]);
+        let paths = shift_select_paths(&slots, &cells, &assets, Path::new("b.mp4"), 2).unwrap();
+        assert_eq!(paths, vec![PathBuf::from("b.mp4"), PathBuf::from("c.mp4")]);
+        assert!(shift_select_paths(&slots, &cells, &assets, Path::new("missing.mp4"), 2).is_none());
+        assert!(shift_select_paths(&slots, &cells, &assets, Path::new("b.mp4"), 99).is_none());
+    }
+
+    #[test]
+    fn scan_exports_strict_prefix_when_root_or_outside() {
+        let root = std::env::temp_dir().join(format!("clippy-s6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("random.mp4"), b"x").unwrap();
+        std::fs::write(root.join("Clippy_edit_1.mp4"), b"x").unwrap();
+        std::fs::write(root.join("Clippy_discord_2.mp4"), b"x").unwrap();
+        assert!(export_scan_strict_filter(&root, &root));
+        let listed = scan_exports(&root, &root);
+        let names: Vec<_> = listed.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"Clippy_edit_1.mp4"));
+        assert!(names.contains(&"Clippy_discord_2.mp4"));
+
+        let sub = root.join("Exportados");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("other.mp4"), b"x").unwrap();
+        std::fs::write(sub.join("clip.mp4"), b"x").unwrap();
+        assert!(!export_scan_strict_filter(&sub, &root));
+        let sub_listed = scan_exports(&sub, &root);
+        let sub_names: Vec<_> = sub_listed.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
+        assert_eq!(sub_names.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_all_skips_exports_and_one_level() {
+        let root = std::env::temp_dir().join(format!("clippy-s3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("root.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("Game")).unwrap();
+        std::fs::write(root.join("Game/inner.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("Game/Deep")).unwrap();
+        std::fs::write(root.join("Game/Deep/hidden.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("Exportados")).unwrap();
+        std::fs::write(root.join("Exportados/out.mp4"), b"x").unwrap();
+        let imported = vec![PathBuf::from("C:/ext/im.mp4")];
+        let list = scan_all(&root, &imported);
+        let names: Vec<_> = list.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
+        assert!(names.contains(&"root.mp4"));
+        assert!(names.contains(&"inner.mp4"));
+        assert!(!names.contains(&"hidden.mp4"));
+        assert!(!names.contains(&"out.mp4"));
+        assert!(!names.iter().any(|n| *n == "im.mp4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn playback_io_guard_counts_nested_and_releases() {

@@ -86,8 +86,8 @@ impl EditorApp {
         let canvas = Rect::from_center_size(area.center(), Vec2::new(cw, ch) * scale);
         p.rect_filled(canvas, 6.0, Color32::BLACK);
         if self.is_empty() {
-            p.text(area.center() - egui::vec2(0.0, 12.0), Align2::CENTER_CENTER, tr!("Tu video aparece acá", "Your video shows up here", "Seu vídeo aparece aqui"), FontId::proportional(20.0), TEXT);
-            p.text(area.center() + egui::vec2(0.0, 16.0), Align2::CENTER_CENTER, tr!("Elegí un clip de la biblioteca para empezar", "Pick a clip from the library to start", "Escolha um clipe da biblioteca para começar"), FontId::proportional(14.0), MUTED);
+            p.text(area.center() - egui::vec2(0.0, 12.0), Align2::CENTER_CENTER, tr!("Tu video aparece acá", "Your video shows up here", "Seu vídeo aparece aqui"), FontId::proportional(20.0), on_video());
+            p.text(area.center() + egui::vec2(0.0, 16.0), Align2::CENTER_CENTER, tr!("Elegí un clip de la biblioteca para empezar", "Pick a clip from the library to start", "Escolha um clipe da biblioteca para começar"), FontId::proportional(14.0), on_video().gamma_multiply(0.75));
             self.abort_frame_drag();
             if resp.clicked() {
                 self.toggle_play();
@@ -95,10 +95,10 @@ impl EditorApp {
             return;
         }
         if let Some(e) = self.preview_error() {
-            let mut job = LayoutJob::simple(e, FontId::proportional(14.0), MUTED, (canvas.width() - 48.0).clamp(120.0, 480.0));
+            let mut job = LayoutJob::simple(e, FontId::proportional(14.0), on_video(), (canvas.width() - 48.0).clamp(120.0, 480.0));
             job.halign = Align::Center;
             let g = p.layout_job(job);
-            p.galley(Pos2::new(canvas.center().x, canvas.center().y - g.size().y / 2.0), g, MUTED);
+            p.galley(Pos2::new(canvas.center().x, canvas.center().y - g.size().y / 2.0), g, on_video());
             self.abort_frame_drag();
             if resp.clicked() {
                 self.toggle_play();
@@ -506,7 +506,7 @@ impl EditorApp {
         if let Some(r) = pick {
             self.set_ratio(r);
         }
-        ui.label(RichText::new(label).size(13.0).color(MUTED));
+        ui.label(RichText::new(label).size(13.0).color(muted()));
     }
 }
 

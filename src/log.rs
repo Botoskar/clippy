@@ -8,6 +8,21 @@ use std::path::PathBuf;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub fn app_dir() -> PathBuf {
+    // En tests, carpeta temporal propia del proceso: ningún test escribe config, caché ni logs en el %APPDATA% real.
+    #[cfg(test)]
+    {
+        std::env::temp_dir()
+            .join(format!("clippy-test-appdata-{}", std::process::id()))
+            .join("Clippy")
+    }
+    #[cfg(not(test))]
+    {
+        real_app_dir()
+    }
+}
+
+#[cfg(not(test))]
+fn real_app_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)

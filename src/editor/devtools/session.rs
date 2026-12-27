@@ -6,6 +6,7 @@ use eframe::egui;
 use crate::editor::library;
 use crate::editor::media::{self, Curve, Frame};
 use super::secs;
+use crate::editor::shell::View;
 use crate::editor::timeline::{Piece, TrackKind, TrackRole, MAX_TRACKS};
 use crate::editor::EditorApp;
 /// La edición guardada en session.json, con un editor sin ventana (correr con `APPDATA` propio, porque la borra):
@@ -14,7 +15,13 @@ use crate::editor::EditorApp;
 /// un JSON roto arranca vacío. Imprime cada paso; sale con 1 si alguno falla.
 pub(super) fn test_session(clip: &Path) -> i32 {
     let ctx = egui::Context::default();
-    let open = |file: Option<PathBuf>| EditorApp::new(ctx.clone(), file);
+    #[cfg(feature = "devtools")]
+    crate::ui_kit::theme::setup_style(&ctx);
+    let open = |file: Option<PathBuf>| {
+        let mut app = EditorApp::new(ctx.clone(), file);
+        app.set_view(View::Edit);
+        app
+    };
     let edit = |app: &EditorApp| serde_json::to_string(&app.snapshot()).unwrap_or_default();
     let pieces = |app: &EditorApp| app.tracks.iter().flat_map(|t| t.clips.clone()).collect::<Vec<Piece>>();
     let file = crate::log::app_dir().join("session.json");
@@ -112,6 +119,8 @@ pub(super) fn test_session(clip: &Path) -> i32 {
 
     // Una sesión de la versión vieja (la cámara como overlay con tramos visibles) se migra a la pista de
     // cámara con piezas reales, con el corrimiento de la grabadora, y no se duplica al reabrir.
+    // Línea limpia: si queda la sesión de arriba, par.mp4 queda al final y los tramos 0–5 s no lo cruzan.
+    let _ = std::fs::remove_file(&file);
     let main = crate::log::app_dir().join("par.mp4");
     let camf = crate::log::app_dir().join("par.cam.mp4");
     std::fs::copy(clip, &main).unwrap();
@@ -276,11 +285,11 @@ pub(super) fn test_session(clip: &Path) -> i32 {
     m.cam_resync();
     m.add_track(TrackKind::Video);
     let vt2 = m.tracks.iter().position(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal && t.clips.is_empty()).unwrap();
-    let pr = m.loader.probe(clip).unwrap();
+    let pr = m.loader.probe(&main).unwrap();
     m.next_id += 1;
     m.tracks[vt2].clips.push(Piece {
         id: m.next_id,
-        path: clip.to_path_buf(),
+        path: main.clone(),
         start: secs("2"),
         len: pr.duration.min(secs("8")),
         src_in: 0,

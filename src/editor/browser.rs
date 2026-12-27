@@ -6,17 +6,21 @@
 //! llevados a una carpeta, se copian ahí).
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::open_folder;
-use super::library::{self, Asset, Folder};
+use super::library::{self, Asset, Folder, GridCell};
 use super::shortcuts::{self, Act};
+use super::shell::View;
 use super::EditorApp;
 
 /// Alto del título y los datos debajo de la miniatura de una tarjeta.
@@ -38,7 +42,7 @@ pub(super) struct Dragged {
     /// En el orden de la lista.
     pub(super) paths: Vec<PathBuf>,
     /// La carpeta donde están (None = la de los clips).
-    from: Option<PathBuf>,
+    pub(super) from: Option<PathBuf>,
     /// La miniatura que sigue al mouse: la portada de la tarjeta que se agarró y su tamaño.
     cover: Option<egui::TextureHandle>,
     size: Vec2,
@@ -76,6 +80,7 @@ struct Look {
     dragged: bool,
     /// Se está copiando a una carpeta: cuánto va.
     copying: Option<f32>,
+    favorite: bool,
 }
 
 #[derive(Default)]
@@ -86,12 +91,12 @@ pub(super) struct Browser {
     pub(super) folders: Vec<Folder>,
     /// Lo elegido.
     pub(super) sel: HashSet<PathBuf>,
-    /// Desde dónde elige Shift + clic (lugar en la lista de videos).
-    anchor: Option<usize>,
+    /// Desde qué archivo arranca Shift + clic (se resetea al cambiar filtro, orden o vista).
+    anchor: Option<PathBuf>,
+    pub(super) set_scroll: Option<f32>,
     /// Recuadro de selección: dónde empezó (en el contenido de la lista) y lo que estaba elegido antes (con Ctrl).
     marquee: Option<(Pos2, HashSet<PathBuf>)>,
     scroll: f32,
-    set_scroll: Option<f32>,
     /// Lo último que se tocó es la biblioteca: Supr borra lo elegido acá y no en la línea de tiempo.
     pub(super) focus: bool,
     dialog: Option<Dialog>,
@@ -100,9 +105,20 @@ pub(super) struct Browser {
     /// Desde cuándo está lo arrastrado sobre «Volver» (pasado T_DWELL se abre la biblioteca).
     dwell: Option<f64>,
     copies: Vec<Copying>,
+    /// Filtro de la vista Biblioteca (`scan_all`).
+    pub(super) query: String,
+    /// Pedir foco en el campo de búsqueda (Ctrl+F).
+    pub(super) find_focus: bool,
+    pub(super) lib_filter: library::LibFilter,
+    pub(super) lib_sort: library::LibSort,
 }
 
-enum Dialog {
+enum LibGridSource {
+    Panel,
+    Catalog,
+}
+
+pub(super) enum Dialog {
     /// Eliminar videos: los de la carpeta de clips van a la Papelera; los importados solo salen de la lista.
     Delete(Vec<PathBuf>),
     /// Eliminar una carpeta con lo que tiene.
@@ -121,8 +137,32 @@ fn videos(n: usize) -> String {
 }
 
 /// Lo que entra en el renglón de abajo de una tarjeta: tamaño y de dónde viene.
-fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool) {
-    let Look { selected, used, dragged, copying } = look;
+fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thumb: Rect, duration_ns: i64) {
+    if duration_ns <= 0 || thumb.width() < 8.0 {
+        return;
+    }
+    let wave_rect = Rect::from_min_max(
+        Pos2::new(thumb.left() + 4.0, thumb.bottom() - 22.0),
+        Pos2::new(thumb.right() - 4.0, thumb.bottom() - 6.0),
+    );
+    painter.rect_filled(wave_rect, 3.0, BADGE.gamma_multiply(0.85));
+    let mid = wave_rect.center().y;
+    let half = wave_rect.height() / 2.0 - 1.0;
+    let stroke = Stroke::new(1.0_f32, crate::ui_kit::theme::wave());
+    let w = wave_rect.width();
+    let mut x = wave_rect.left();
+    while x < wave_rect.right() {
+        let t0 = ((x - wave_rect.left()) / w * duration_ns as f32) as i64;
+        let t1 = ((x - wave_rect.left() + 1.0) / w * duration_ns as f32) as i64;
+        let (peak, _) = samples.range(t0, t1.max(t0 + 1));
+        let h = (peak * half).max(0.5);
+        painter.line_segment([Pos2::new(x, mid - h), Pos2::new(x, mid + h)], stroke);
+        x += 1.0;
+    }
+}
+
+fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool, bool) {
+    let Look { selected, used, dragged, copying, favorite } = look;
     let (resp, pressed) = card_response(ui, rect, ui.id().with(("asset", &a.path)));
     let thumb = card_thumb(rect);
     let opacity = ui.opacity();
@@ -130,7 +170,7 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         ui.multiply_opacity(0.4);
     }
     let p = ui.painter();
-    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, CONTROL)];
+    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, control())];
     match info.and_then(|i| i.cover.as_ref()) {
         Some(t) => shapes.push(Shape::image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
         // Copiándose, encima va cuánto falta.
@@ -141,15 +181,16 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
             } else {
                 tr!("Cargando…", "Loading…", "Carregando…")
             };
-            shapes.push(ui.fonts(|f| Shape::text(f, thumb.center(), Align2::CENTER_CENTER, msg, FontId::proportional(12.0), MUTED)));
+            shapes.push(ui.fonts(|f| Shape::text(f, thumb.center(), Align2::CENTER_CENTER, msg, FontId::proportional(12.0), muted())));
         }
     }
-    if let Some(pr) = info.and_then(|i| i.probe.as_ref()) {
+    let dur_badge = info.and_then(|i| i.probe.as_ref()).map(|pr| {
         let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
-        let r = Rect::from_min_size(thumb.right_bottom() - g.size() - egui::vec2(14.0, 10.0), g.size() + egui::vec2(8.0, 4.0));
-        shapes.push(Shape::rect_filled(r, 4.0, BADGE));
-        shapes.push(Shape::galley(r.min + egui::vec2(4.0, 2.0), g, WHITE));
-    }
+        Rect::from_min_size(thumb.right_bottom() - g.size() - egui::vec2(14.0, 10.0), g.size() + egui::vec2(8.0, 4.0))
+    });
+    let wave_draw = info.and_then(|i| i.probe.as_ref()).zip(
+        info.and_then(|i| i.wave.as_ref()).filter(|w| !w.is_empty()),
+    );
     if used {
         let c = thumb.min + egui::vec2(15.0, 15.0);
         shapes.push(Shape::circle_filled(c, 9.0, WHITE));
@@ -159,9 +200,9 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     let hovered = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
     if selected {
         shapes.push(Shape::rect_filled(thumb, 6.0, HOVER_DIM));
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, WHITE)));
+        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, accent())));
     } else if hovered {
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, BORDER)));
+        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, border())));
     }
     // Copiándose a una carpeta: cuánto va, encima de la miniatura.
     if let Some(f) = copying {
@@ -169,15 +210,36 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         let pct = (f * 100.0).floor();
         shapes.push(ui.fonts(|fo| Shape::text(fo, thumb.center() - egui::vec2(0.0, 8.0), Align2::CENTER_CENTER, trf!("Copiando… {pct}%", "Copying… {pct}%", "Copiando… {pct}%"), FontId::proportional(12.5), WHITE)));
         let bar = Rect::from_center_size(thumb.center() + egui::vec2(0.0, 12.0), egui::vec2(thumb.width() * 0.6, 4.0));
-        shapes.push(Shape::rect_filled(bar, 2.0, CONTROL_HOVER));
+        shapes.push(Shape::rect_filled(bar, 2.0, control_hover()));
         shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min, egui::vec2(bar.width() * f.clamp(0.0, 1.0), bar.height())), 2.0, WHITE));
     }
     let title = one_line(p, a.title.clone(), FontId::proportional(13.0), rect.width() - 4.0);
-    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, TEXT));
-    let sub = format!("{}{}", fmt_bytes(a.size as f64), if a.imported { tr!(" · importado", " · imported", " · importado") } else { "" });
+    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, text()));
+    let mut sub = format!("{}{}", fmt_bytes(a.size as f64), if a.imported { tr!(" · importado", " · imported", " · importado") } else { "" });
+    if rect.width() < 150.0 {
+        let off = library::local_offset_secs();
+        if library::local_day(a.modified, off) == library::local_day(std::time::SystemTime::now(), off) {
+            sub.push_str(" · ");
+            sub.push_str(&library::fmt_local_hm(a.modified, off));
+        }
+    }
     let sub = one_line(p, sub, FontId::proportional(11.5), rect.width() - 4.0);
-    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, MUTED));
+    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, muted()));
     paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
+    if let Some((pr, wave)) = wave_draw {
+        draw_card_wave(p, wave, thumb, pr.duration);
+    }
+    if let (Some(r), Some(pr)) = (dur_badge, info.and_then(|i| i.probe.as_ref())) {
+        let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
+        p.rect_filled(r, 4.0, BADGE);
+        p.galley(r.min + egui::vec2(4.0, 2.0), g, WHITE);
+    }
+    let star_c = thumb.min + egui::vec2(10.0, 10.0);
+    let star_r = ui.interact(Rect::from_center_size(star_c, Vec2::splat(22.0)), resp.id.with("fav"), Sense::click());
+    let star_txt = if favorite { "★" } else { "☆" };
+    let star_col = if favorite { accent() } else { WHITE.gamma_multiply(0.75) };
+    p.text(star_c, Align2::CENTER_CENTER, star_txt, FontId::proportional(14.0), star_col);
+    let fav_click = star_r.clicked();
     // "+": sumarla a la línea de tiempo, con el mouse encima o elegida.
     let mut add = false;
     if hovered || selected {
@@ -196,7 +258,7 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         "{title}\nDrag it to a folder or to the timeline; double-click to add it at the end of the timeline",
         "{title}\nArraste-o para uma pasta ou para a linha do tempo; com clique duplo vai para o fim da linha"
     ));
-    (resp, add)
+    (resp, add, fav_click)
 }
 
 /// La miniatura de una tarjeta (arriba de su nombre y sus datos).
@@ -224,17 +286,17 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
     let (resp, pressed) = card_response(ui, rect, ui.id().with(("folder", &f.path)));
     let thumb = card_thumb(rect);
     let p = ui.painter();
-    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, if drop { CONTROL_HOVER } else { CONTROL })];
+    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, if drop { control_hover() } else { control() })];
     if drop {
         shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, WHITE)));
     } else if ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none() {
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, BORDER)));
+        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, border())));
     }
-    shapes.extend(glyph(Glyph::Folder, thumb.center(), (thumb.height() * 0.32).clamp(18.0, 40.0), ICON));
+    shapes.extend(glyph(Glyph::Folder, thumb.center(), (thumb.height() * 0.32).clamp(18.0, 40.0), icon()));
     let title = one_line(p, f.name.clone(), FontId::proportional(13.0), rect.width() - 4.0);
-    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, TEXT));
+    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, text()));
     let sub = one_line(p, videos(f.count), FontId::proportional(11.5), rect.width() - 4.0);
-    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, MUTED));
+    shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, muted()));
     paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text({
         let name = &f.name;
@@ -243,18 +305,69 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
 }
 
 /// Lo que se pidió desde la lista (se hace después de dibujarla).
-enum Do {
+pub(super) fn library_delete_dialog(paths: Vec<PathBuf>) -> LibraryDo {
+    LibraryDo::Dialog(Dialog::Delete(paths))
+}
+
+pub(super) enum LibraryDo {
     Add(Vec<PathBuf>),
+    AddEdit(Vec<PathBuf>),
     Open(Option<PathBuf>),
     Reveal(PathBuf),
     Copy(Vec<PathBuf>),
+    SendDiscord(PathBuf),
+    CopyForDiscord(PathBuf),
+    Move(Vec<PathBuf>, PathBuf),
+    Dialog(Dialog),
+}
+
+enum Do {
+    Add(Vec<PathBuf>),
+    AddEdit(Vec<PathBuf>),
+    Open(Option<PathBuf>),
+    Reveal(PathBuf),
+    Copy(Vec<PathBuf>),
+    SendDiscord(PathBuf),
+    CopyForDiscord(PathBuf),
     Move(Vec<PathBuf>, PathBuf),
     Dialog(Dialog),
 }
 
 impl EditorApp {
-    /// Vuelve a leer la carpeta que se ve (si ya no existe, la de los clips).
+    /// Pide releer la biblioteca (como mucho una vez cada 500 ms; ver `poll_scan`).
+    pub(super) fn request_scan(&mut self) {
+        self.scan_due = true;
+    }
+
+    /// Corre un escaneo pendiente si ya pasó el intervalo mínimo.
+    pub(super) fn poll_scan(&mut self) {
+        if !self.scan_due {
+            return;
+        }
+        const MIN: Duration = Duration::from_millis(500);
+        if let Some(t) = self.last_scan {
+            let elapsed = t.elapsed();
+            if elapsed < MIN {
+                self.ctx.request_repaint_after(MIN - elapsed);
+                return;
+            }
+        }
+        self.scan_due = false;
+        self.last_scan = Some(Instant::now());
+        self.refresh_library_scan();
+        if self.scan_due {
+            self.ctx.request_repaint_after(MIN);
+        }
+    }
+
+    /// Vuelve a leer la carpeta que se ve y el catálogo completo (`scan_all`).
     pub(super) fn scan(&mut self) {
+        self.last_scan = Some(Instant::now());
+        self.scan_due = false;
+        self.refresh_library_scan();
+    }
+
+    fn refresh_library_scan(&mut self) {
         self.imported.retain(|p| p.exists());
         if self.browser.dir.as_ref().is_some_and(|d| !d.is_dir()) {
             self.open_dir(None);
@@ -263,8 +376,103 @@ impl EditorApp {
         let (folders, assets) = library::scan(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
         self.browser.folders = folders;
         self.assets = assets;
-        let shown: HashSet<&Path> = self.assets.iter().map(|a| a.path.as_path()).collect();
-        self.browser.sel.retain(|p| shown.contains(p.as_path()));
+        self.catalog = library::scan_all(&self.cfg.output_dir, &self.imported);
+        let export_dir = self.export_output_dir();
+        self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
+        self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
+        let shown_panel: HashSet<&Path> = self.assets.iter().map(|a| a.path.as_path()).collect();
+        let shown_catalog: HashSet<PathBuf> = self.filtered_catalog_paths().into_iter().collect();
+        if self.view == View::Library {
+            self.browser.sel.retain(|p| shown_catalog.contains(p));
+        } else {
+            self.browser.sel.retain(|p| shown_panel.contains(p.as_path()));
+        }
+    }
+
+    fn timeline_paths(&self) -> HashSet<PathBuf> {
+        self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.clone())).collect()
+    }
+
+    pub(super) fn filtered_catalog_indices(&self) -> Vec<usize> {
+        let mut idx = library::filter_indices(&self.catalog, &self.browser.query);
+        idx = library::filter_section(&self.catalog, idx, &self.browser.lib_filter, &self.timeline_paths(), &self.favorites);
+        library::sort_indices(&self.catalog, &mut idx, self.browser.lib_sort);
+        idx
+    }
+
+    fn filtered_catalog_paths(&self) -> Vec<PathBuf> {
+        self.filtered_catalog_indices().into_iter().map(|i| self.catalog[i].path.clone()).collect()
+    }
+
+    fn catalog_pick_order(&self) -> Vec<PathBuf> {
+        self.filtered_catalog_paths()
+    }
+
+    pub(super) fn prune_catalog_selection(&mut self) {
+        let visible: HashSet<_> = self.filtered_catalog_paths().into_iter().collect();
+        self.browser.sel.retain(|p| visible.contains(p));
+        if self.browser.anchor.as_ref().is_some_and(|a| !visible.contains(a)) {
+            self.browser.anchor = None;
+        }
+    }
+
+    pub(super) fn clear_shift_anchor(&mut self) {
+        self.browser.anchor = None;
+    }
+
+    pub(super) fn finish_library_actions(&mut self, actions: Vec<LibraryDo>) {
+        let todo: Vec<Do> = actions
+            .into_iter()
+            .map(|a| match a {
+                LibraryDo::Add(p) => Do::Add(p),
+                LibraryDo::AddEdit(p) => Do::AddEdit(p),
+                LibraryDo::Open(d) => Do::Open(d),
+                LibraryDo::Reveal(p) => Do::Reveal(p),
+                LibraryDo::Copy(p) => Do::Copy(p),
+                LibraryDo::SendDiscord(p) => Do::SendDiscord(p),
+                LibraryDo::CopyForDiscord(p) => Do::CopyForDiscord(p),
+                LibraryDo::Move(p, d) => Do::Move(p, d),
+                LibraryDo::Dialog(d) => Do::Dialog(d),
+            })
+            .collect();
+        self.finish_library_todo(todo);
+    }
+
+    pub(super) fn draw_catalog_grid(&mut self, ui: &mut egui::Ui, todo: &mut Vec<LibraryDo>) {
+        let idx = self.filtered_catalog_indices();
+        let mut local: Vec<Do> = Vec::new();
+        if idx.is_empty() {
+            ui.add_space(24.0);
+            if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
+                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
+            } else {
+                ui.label(RichText::new(tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde.")).color(text()));
+            }
+        } else {
+            let cells = library::build_catalog_cells(&self.catalog, &idx, self.browser.lib_sort);
+            let columns = library::grid_columns(ui.available_width(), 160.0, GAP);
+            let mut h = DefaultHasher::new();
+            self.browser.query.hash(&mut h);
+            self.browser.lib_sort.hash(&mut h);
+            std::mem::discriminant(&self.browser.lib_filter).hash(&mut h);
+            if let library::LibFilter::Folder(p) = &self.browser.lib_filter {
+                p.hash(&mut h);
+            }
+            self.library_grid(ui, &mut local, LibGridSource::Catalog, &cells, columns, ("lib_catalog", h.finish()));
+        }
+        for d in local {
+            todo.push(match d {
+                Do::Add(p) => LibraryDo::Add(p),
+                Do::AddEdit(p) => LibraryDo::AddEdit(p),
+                Do::Open(p) => LibraryDo::Open(p),
+                Do::Reveal(p) => LibraryDo::Reveal(p),
+                Do::Copy(p) => LibraryDo::Copy(p),
+                Do::SendDiscord(p) => LibraryDo::SendDiscord(p),
+                Do::CopyForDiscord(p) => LibraryDo::CopyForDiscord(p),
+                Do::Move(p, dir) => LibraryDo::Move(p, dir),
+                Do::Dialog(d) => LibraryDo::Dialog(d),
+            });
+        }
     }
 
     /// Muestra otra carpeta (None = la de los clips).
@@ -273,12 +481,50 @@ impl EditorApp {
         self.browser.sel.clear();
         self.browser.anchor = None;
         self.browser.set_scroll = Some(0.0);
-        self.scan();
+        self.request_scan();
     }
 
-    /// Lo elegido, en el orden de la lista.
-    fn selected_assets(&self) -> Vec<PathBuf> {
-        self.assets.iter().filter(|a| self.browser.sel.contains(&a.path)).map(|a| a.path.clone()).collect()
+    /// Lo elegido, en el orden visible de la lista.
+    pub(super) fn selected_assets(&self) -> Vec<PathBuf> {
+        let order = if self.view == View::Library {
+            self.catalog_pick_order()
+        } else {
+            self.assets.iter().map(|a| a.path.clone()).collect()
+        };
+        order.into_iter().filter(|p| self.browser.sel.contains(p)).collect()
+    }
+
+    /// Suma clips al final de la línea de tiempo y pasa a Editar (no vacía lo que ya había).
+    pub(super) fn add_clips_and_edit(&mut self, paths: Vec<PathBuf>) {
+        for p in &paths {
+            self.add_to_timeline(p);
+        }
+        self.set_view(super::shell::View::Edit);
+    }
+
+    fn finish_library_todo(&mut self, todo: Vec<Do>) {
+        for d in todo {
+            match d {
+                Do::Add(paths) => {
+                    for p in paths {
+                        self.add_to_timeline(&p);
+                    }
+                }
+                Do::AddEdit(paths) => self.add_clips_and_edit(paths),
+                Do::Open(dir) => self.open_dir(dir),
+                Do::Reveal(p) => {
+                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+                }
+                Do::Copy(paths) => {
+                    let shown = paths.first().cloned().unwrap_or_default();
+                    self.set_message(Some(super::export::copy_feedback(crate::clipboard::copy_files(&paths), shown)));
+                }
+                Do::SendDiscord(path) => self.start_discord_upload(path, true),
+                Do::CopyForDiscord(path) => self.copy_for_discord(path),
+                Do::Move(paths, dir) => self.move_assets(paths, &dir),
+                Do::Dialog(d) => self.browser.dialog = Some(d),
+            }
+        }
     }
 
     fn is_used(&self, p: &Path) -> bool {
@@ -301,7 +547,7 @@ impl EditorApp {
                 let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
                 let import = tr!("Importar", "Import", "Importar");
                 let title = tr!("Biblioteca", "Library", "Biblioteca");
-                let title_w = ui.painter().layout_no_wrap(title.to_owned(), FontId::new(17.0, bold()), TEXT).size().x;
+                let title_w = ui.painter().layout_no_wrap(title.to_owned(), FontId::new(17.0, bold()), text()).size().x;
                 let gaps = 2.0 * ui.spacing().item_spacing.x;
                 let compact = ui.available_width() < button_width(ui, Some(Glyph::Plus), import) + ICON_BUTTON + gaps + title_w;
                 let r = if compact {
@@ -333,7 +579,7 @@ impl EditorApp {
                             todo.push(Do::Open(None));
                         }
                         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let name = ui.add(egui::Label::new(RichText::new(name).family(bold()).size(17.0).color(TEXT)).truncate());
+                        let name = ui.add(egui::Label::new(RichText::new(name).family(bold()).size(17.0).color(text())).truncate());
                         // «Volver» y el nombre reciben lo que se arrastra: vuelve a la carpeta de clips. Si se queda un
                         // momento, se abre la biblioteca para soltarlo en otra carpeta.
                         let zone = back.rect.union(name.rect).expand(4.0);
@@ -356,7 +602,7 @@ impl EditorApp {
                     }
                     None => {
                         self.browser.dwell = None;
-                        ui.add(egui::Label::new(RichText::new(title).family(bold()).size(17.0).color(TEXT)).truncate());
+                        ui.add(egui::Label::new(RichText::new(title).family(bold()).size(17.0).color(text())).truncate());
                     }
                 });
             });
@@ -376,7 +622,7 @@ impl EditorApp {
                             1 => tr!("1 elegido", "1 selected", "1 escolhido").to_string(),
                             _ => trf!("{c} elegidos", "{c} selected", "{c} escolhidos"),
                         };
-                        ui.label(RichText::new(picked).size(13.0).color(MUTED));
+                        ui.label(RichText::new(picked).size(13.0).color(muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_only_button(ui, Glyph::Trash, Kind::Ghost, tr!("Eliminar (Supr)", "Delete (Del)", "Excluir (Del)")).clicked() {
                                 todo.push(Do::Dialog(Dialog::Delete(self.selected_assets())));
@@ -393,247 +639,284 @@ impl EditorApp {
         if nf + self.assets.len() == 0 {
             ui.add_space(24.0);
             if self.browser.dir.is_some() {
-                ui.label(RichText::new(tr!("Esta carpeta está vacía.", "This folder is empty.", "Esta pasta está vazia.")).color(TEXT));
+                ui.label(RichText::new(tr!("Esta carpeta está vacía.", "This folder is empty.", "Esta pasta está vazia.")).color(text()));
                 let hint = tr!(
                     "Para traer clips, arrastralos desde la biblioteca hasta esta carpeta o usá «Mover a» con el clic derecho.",
                     "To bring clips here, drag them from the library onto this folder or use “Move to” with a right-click.",
                     "Para trazer clipes, arraste-os da biblioteca até esta pasta ou use “Mover para” com o botão direito."
                 );
-                ui.label(RichText::new(hint).color(MUTED));
+                ui.label(RichText::new(hint).color(muted()));
             } else {
-                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(TEXT));
+                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
                 let hint = tr!(
                     "Guardá un clip mientras jugás, tocá Importar o arrastrá videos a la ventana.",
                     "Save a clip while you play, click Import or drag videos into the window.",
                     "Salve um clipe enquanto joga, clique em Importar ou arraste vídeos para a janela."
                 );
-                ui.label(RichText::new(hint).color(MUTED));
+                ui.label(RichText::new(hint).color(muted()));
             }
         } else {
-            self.library_grid(ui, &mut todo);
+            let nf = if self.browser.dir.is_none() { self.browser.folders.len() } else { 0 };
+            let cells = library::panel_grid_cells(nf, self.assets.len());
+            self.library_grid(ui, &mut todo, LibGridSource::Panel, &cells, 2, ("lib_panel", 0));
         }
-        for d in todo {
-            match d {
-                Do::Add(paths) => {
-                    for p in paths {
-                        self.add_to_timeline(&p);
-                    }
-                }
-                Do::Open(dir) => self.open_dir(dir),
-                Do::Reveal(p) => {
-                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
-                }
-                Do::Copy(paths) => {
-                    let shown = paths.first().cloned().unwrap_or_default();
-                    self.message = Some(super::export::copy_feedback(crate::clipboard::copy_files(&paths), shown));
-                }
-                Do::Move(paths, dir) => self.move_assets(paths, &dir),
-                Do::Dialog(d) => self.browser.dialog = Some(d),
-            }
-        }
+        self.finish_library_todo(todo);
     }
 
-    fn library_grid(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        let nf = if self.browser.dir.is_none() { self.browser.folders.len() } else { 0 };
-        let w = ((ui.available_width() - GAP) / 2.0).floor();
+    fn library_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        todo: &mut Vec<Do>,
+        source: LibGridSource,
+        cells: &[GridCell],
+        columns: usize,
+        scroll_salt: (&str, u64),
+    ) {
+        let (assets, drag_from) = match source {
+            LibGridSource::Panel => (&self.assets, self.browser.dir.clone()),
+            LibGridSource::Catalog => (&self.catalog, None),
+        };
+        let folders_owned = self.browser.folders.clone();
+        let folders = &folders_owned;
+        let columns = columns.max(1);
+        let w = ((ui.available_width() - GAP * (columns - 1) as f32) / columns as f32).floor();
         let card = egui::vec2(w, (w * 9.0 / 16.0).round() + CARD_TEXT_H);
-        let row_h = card.y + ROW_GAP;
-        let n = nf + self.assets.len();
+        let (layout, content_h) = library::layout_grid(cells, columns, card.x, card.y, GAP, ROW_GAP);
+        let asset_slots = library::visible_asset_slots(cells);
         let used: HashSet<&Path> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.path.as_path())).collect();
-        let mut sa = egui::ScrollArea::vertical().id_salt(("lib", &self.browser.dir)).auto_shrink([false, false]).drag_to_scroll(false);
+        let mut sa = egui::ScrollArea::vertical().id_salt(scroll_salt).auto_shrink([false, false]).drag_to_scroll(false);
         if let Some(y) = self.browser.set_scroll.take() {
             sa = sa.vertical_scroll_offset(y);
         }
         let dragged = Dragged::get(ui.ctx());
         let copying: Vec<(PathBuf, f32)> = self.browser.copies.iter().map(|c| (c.from.clone(), f32::from_bits(c.progress.load(Ordering::Relaxed)))).collect();
-        // Fondo: arrastrar desde cualquier lugar sin tarjetas, también los márgenes del panel, elige con un recuadro; un
-        // clic ahí no elige nada. Va antes que la lista, así las tarjetas quedan encima.
+        let favorites = self.favorites.clone();
+        let mut toggle_fav = Vec::new();
         let area = ui.available_rect_before_wrap();
-        let bg = ui.interact(Rect::from_x_y_ranges(ui.clip_rect().x_range(), area.y_range()), ui.id().with("lib_bg"), Sense::click_and_drag());
+        let bg = ui.interact(area, ui.id().with("lib_bg"), Sense::click_and_drag());
         let b = &mut self.browser;
+        let cfg_output = self.cfg.output_dir.clone();
+        let pick_selected = |b: &Browser, cells: &[GridCell], assets: &[Asset]| {
+            asset_slots
+                .iter()
+                .filter_map(|&ci| match &cells[ci] {
+                    GridCell::Asset(ai) if b.sel.contains(&assets[*ai].path) => Some(assets[*ai].path.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         let out = sa.show_viewport(ui, |ui, view| {
-            ui.set_height(n.div_ceil(2) as f32 * row_h);
+            ui.set_height(content_h);
             let origin = ui.max_rect().min;
-            let at = |k: usize| Rect::from_min_size(Pos2::new((k % 2) as f32 * (w + GAP), (k / 2) as f32 * row_h), card);
             let screen = view.translate(origin.to_vec2());
-            // El mouse sobre la lista (no sobre lo que quedó tapado arriba o abajo).
             let pointer = ui.input(|i| i.pointer.interact_pos()).filter(|h| screen.contains(*h));
             let mut over_card = false;
-            let first = (view.top() / row_h).floor().max(0.0) as usize * 2;
-            let last = ((view.bottom() / row_h).ceil() as usize * 2).min(n);
-            let visible: HashSet<&Path> = (first.max(nf)..last).map(|k| self.assets[k - nf].path.as_path()).collect();
-            self.loader.prune_covers(&visible);
-            for k in first.max(nf)..last {
-                let a = &self.assets[k - nf];
-                self.loader.want_cover(&a.path, (a.size, a.modified));
-            }
-            let info = self.loader.info.lock().unwrap();
-            for k in first..last {
-                let rect = at(k).translate(origin.to_vec2());
-                over_card |= pointer.is_some_and(|h| rect.contains(h));
-                if k < nf {
-                    let f = &b.folders[k];
-                    // Lo arrastrado cae en la carpeta (si no viene de ella).
-                    let drop = dragged.as_ref().is_some_and(|d| d.from.as_ref() != Some(&f.path)) && pointer.is_some_and(|h| rect.contains(h));
-                    let r = folder_card(ui, rect, f, drop);
-                    if drop {
-                        b.target = Some(Target::Dir(Some(f.path.clone())));
-                        if let Some(d) = r.dnd_release_payload::<Dragged>() {
-                            todo.push(Do::Move(d.paths.clone(), f.path.clone()));
-                        }
-                    }
-                    if r.clicked() {
-                        todo.push(Do::Open(Some(f.path.clone())));
-                    }
-                    r.context_menu(|ui| {
-                        if ui.button(tr!("Abrir", "Open", "Abrir")).clicked() {
-                            todo.push(Do::Open(Some(f.path.clone())));
-                            ui.close_menu();
-                        }
-                        if ui.button(tr!("Cambiar el nombre…", "Rename…", "Renomear…")).clicked() {
-                            todo.push(Do::Dialog(Dialog::Name { name: f.name.clone(), files: Vec::new(), rename: Some(f.path.clone()), error: None }));
-                            ui.close_menu();
-                        }
-                        if ui.button(tr!("Abrir en el Explorador", "Open in File Explorer", "Abrir no Explorador")).clicked() {
-                            open_folder(&f.path);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(RichText::new(tr!("Eliminar carpeta…", "Delete folder…", "Excluir pasta…")).color(DANGER)).clicked() {
-                            todo.push(Do::Dialog(Dialog::DeleteFolder(f.path.clone())));
-                            ui.close_menu();
-                        }
-                    });
+            let view_pad = 80.0;
+            let vis_lo = (view.top() - view_pad).max(0.0);
+            let vis_hi = view.bottom() + view_pad;
+            let mut visible_paths = HashSet::new();
+            for (ci, rect) in layout.iter().enumerate() {
+                if rect.max.y < vis_lo || rect.min.y > vis_hi {
                     continue;
                 }
-                let ai = k - nf;
-                let a = &self.assets[ai];
-                let look = Look {
-                    selected: b.sel.contains(&a.path),
-                    used: used.contains(a.path.as_path()),
-                    dragged: dragged.as_ref().is_some_and(|d| d.paths.contains(&a.path)),
-                    copying: copying.iter().find(|c| c.0 == a.path).map(|c| c.1),
-                };
-                let (r, add) = asset_card(ui, rect, a, info.get(&a.path), look);
-                // Arrastrar una tarjeta lleva lo elegido; si no estaba elegida, pasa a ser lo único elegido.
-                if r.drag_started() {
-                    if !b.sel.contains(&a.path) {
-                        b.sel = HashSet::from([a.path.clone()]);
-                        b.anchor = Some(ai);
-                    }
-                    let thumb = card_thumb(rect).size();
-                    r.dnd_set_drag_payload(Dragged {
-                        paths: self.assets.iter().filter(|x| b.sel.contains(&x.path)).map(|x| x.path.clone()).collect(),
-                        from: b.dir.clone(),
-                        cover: info.get(&a.path).and_then(|i| i.cover.clone()),
-                        size: thumb * (GHOST_W / thumb.x),
-                    });
+                if let GridCell::Asset(ai) = &cells[ci] {
+                    visible_paths.insert(assets[*ai].path.as_path());
+                    self.loader.want_cover(&assets[*ai].path, (assets[*ai].size, assets[*ai].modified));
+                    self.loader.want_strip(&assets[*ai].path);
                 }
-                if add {
-                    todo.push(Do::Add(if b.sel.contains(&a.path) { self.assets.iter().filter(|x| b.sel.contains(&x.path)).map(|x| x.path.clone()).collect() } else { vec![a.path.clone()] }));
-                } else if r.double_clicked() {
-                    todo.push(Do::Add(vec![a.path.clone()]));
-                } else if r.clicked() {
-                    let m = ui.input(|i| i.modifiers);
-                    match b.anchor.filter(|_| m.shift) {
-                        Some(from) => {
-                            let (lo, hi) = (from.min(ai), from.max(ai));
-                            if !m.command {
-                                b.sel.clear();
+            }
+            self.loader.prune_covers(&visible_paths);
+            let info = self.loader.info.lock().unwrap();
+            for (ci, rect) in layout.iter().enumerate() {
+                let rect = rect.translate(origin.to_vec2());
+                if rect.max.y < origin.y + vis_lo || rect.min.y > origin.y + vis_hi {
+                    continue;
+                }
+                over_card |= pointer.is_some_and(|h| rect.contains(h));
+                match &cells[ci] {
+                    GridCell::DayHeader(title) => {
+                        ui.painter().text(
+                            rect.left_bottom() + egui::vec2(2.0, -4.0),
+                            Align2::LEFT_BOTTOM,
+                            title,
+                            FontId::new(13.0, bold()),
+                            muted(),
+                        );
+                    }
+                    GridCell::Folder(fi) => {
+                        let f = &folders[*fi];
+                        let drop = dragged.as_ref().is_some_and(|d| d.from.as_ref() != Some(&f.path)) && pointer.is_some_and(|h| rect.contains(h));
+                        let r = folder_card(ui, rect, f, drop);
+                        if drop {
+                            b.target = Some(Target::Dir(Some(f.path.clone())));
+                            if let Some(d) = r.dnd_release_payload::<Dragged>() {
+                                todo.push(Do::Move(d.paths.clone(), f.path.clone()));
                             }
-                            b.sel.extend(self.assets[lo..=hi].iter().map(|x| x.path.clone()));
                         }
-                        None if m.command => {
-                            if !b.sel.remove(&a.path) {
-                                b.sel.insert(a.path.clone());
-                            }
-                            b.anchor = Some(ai);
+                        if r.clicked() {
+                            todo.push(Do::Open(Some(f.path.clone())));
                         }
-                        None => {
-                            b.sel = HashSet::from([a.path.clone()]);
-                            b.anchor = Some(ai);
-                        }
-                    }
-                }
-                if r.secondary_clicked() && !b.sel.contains(&a.path) {
-                    b.sel = HashSet::from([a.path.clone()]);
-                    b.anchor = Some(ai);
-                }
-                r.context_menu(|ui| {
-                    let paths: Vec<PathBuf> = self.assets.iter().filter(|x| b.sel.contains(&x.path)).map(|x| x.path.clone()).collect();
-                    let n = paths.len();
-                    let imported = self.assets.iter().filter(|x| b.sel.contains(&x.path) && x.imported).count();
-                    let label = if n == 1 {
-                        add_label().to_string()
-                    } else {
-                        let v = videos(n);
-                        trf!("Agregar {v} a la línea de tiempo", "Add {v} to the timeline", "Adicionar {v} à linha do tempo")
-                    };
-                    if ui.button(label).clicked() {
-                        todo.push(Do::Add(paths.clone()));
-                        ui.close_menu();
-                    }
-                    if n == 1 && ui.button(tr!("Mostrar en el Explorador", "Show in File Explorer", "Mostrar no Explorador")).clicked() {
-                        todo.push(Do::Reveal(paths[0].clone()));
-                        ui.close_menu();
-                    }
-                    let copy_label = if n == 1 {
-                        tr!("Copiar archivo", "Copy file", "Copiar arquivo")
-                    } else {
-                        tr!("Copiar archivos", "Copy files", "Copiar arquivos")
-                    };
-                    if ui.button(copy_label).clicked() {
-                        todo.push(Do::Copy(paths.clone()));
-                        ui.close_menu();
-                    }
-                    if imported == 0 {
-                        ui.menu_button(tr!("Mover a", "Move to", "Mover para"), |ui| {
-                            if b.dir.is_some() && ui.button(tr!("Biblioteca", "Library", "Biblioteca")).clicked() {
-                                todo.push(Do::Move(paths.clone(), self.cfg.output_dir.clone()));
+                        r.context_menu(|ui| {
+                            if ui.button(tr!("Abrir", "Open", "Abrir")).clicked() {
+                                todo.push(Do::Open(Some(f.path.clone())));
                                 ui.close_menu();
                             }
-                            for f in b.folders.iter().filter(|f| Some(&f.path) != b.dir.as_ref()) {
-                                if ui.button(&f.name).clicked() {
-                                    todo.push(Do::Move(paths.clone(), f.path.clone()));
-                                    ui.close_menu();
-                                }
+                            if ui.button(tr!("Cambiar el nombre…", "Rename…", "Renomear…")).clicked() {
+                                todo.push(Do::Dialog(Dialog::Name { name: f.name.clone(), files: Vec::new(), rename: Some(f.path.clone()), error: None }));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr!("Abrir en el Explorador", "Open in File Explorer", "Abrir no Explorador")).clicked() {
+                                open_folder(&f.path);
+                                ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button(format!("{}…", new_folder())).clicked() {
-                                todo.push(Do::Dialog(Dialog::Name { name: new_folder().into(), files: paths.clone(), rename: None, error: None }));
+                            if ui.button(RichText::new(tr!("Eliminar carpeta…", "Delete folder…", "Excluir pasta…")).color(danger())).clicked() {
+                                todo.push(Do::Dialog(Dialog::DeleteFolder(f.path.clone())));
                                 ui.close_menu();
                             }
                         });
                     }
-                    ui.separator();
-                    let del = if imported == n {
-                        tr!("Quitar de la biblioteca", "Remove from library", "Remover da biblioteca")
-                    } else {
-                        tr!("Eliminar…", "Delete…", "Excluir…")
-                    };
-                    if ui.button(RichText::new(del).color(DANGER)).clicked() {
-                        todo.push(Do::Dialog(Dialog::Delete(paths.clone())));
-                        ui.close_menu();
-                    }
-                });
-            }
-            drop(info);
-
-            // Cerca del borde de arriba o de abajo, la lista se desplaza sola: más rápido cuanto más cerca.
-            let edge = |y: f32| ((y - (screen.bottom() - EDGE)).max(0.0) - (screen.top() + EDGE - y).max(0.0)) / EDGE;
-            let mut push = 0.0;
-            // Videos de una carpeta llevados a la biblioteca (que se abrió al dejarlos sobre «Volver»): soltarlos entre
-            // las tarjetas también los trae acá.
-            if let (Some(d), Some(h)) = (&dragged, pointer) {
-                push = edge(h.y);
-                if !over_card && d.from != b.dir {
-                    b.target = Some(Target::Dir(b.dir.clone()));
-                    if let Some(d) = bg.dnd_release_payload::<Dragged>() {
-                        todo.push(Do::Move(d.paths.clone(), b.dir.clone().unwrap_or_else(|| self.cfg.output_dir.clone())));
+                    GridCell::Asset(ai) => {
+                        let a = &assets[*ai];
+                        let look = Look {
+                            selected: b.sel.contains(&a.path),
+                            used: used.contains(a.path.as_path()),
+                            dragged: dragged.as_ref().is_some_and(|d| d.paths.contains(&a.path)),
+                            copying: copying.iter().find(|c| c.0 == a.path).map(|c| c.1),
+                            favorite: favorites.contains(&a.path),
+                        };
+                        let (r, add, fav) = asset_card(ui, rect, a, info.get(&a.path), look);
+                        if fav {
+                            toggle_fav.push(a.path.clone());
+                        }
+                        let slot_pos = asset_slots.iter().position(|&s| s == ci);
+                        if r.drag_started() {
+                            if !b.sel.contains(&a.path) {
+                                b.sel = HashSet::from([a.path.clone()]);
+                                b.anchor = Some(a.path.clone());
+                            }
+                            let thumb = card_thumb(rect).size();
+                            r.dnd_set_drag_payload(Dragged {
+                                paths: pick_selected(b, cells, assets),
+                                from: drag_from.clone(),
+                                cover: info.get(&a.path).and_then(|i| i.cover.clone()),
+                                size: thumb * (GHOST_W / thumb.x),
+                            });
+                        }
+                        if add {
+                            todo.push(Do::Add(if b.sel.contains(&a.path) { pick_selected(b, cells, assets) } else { vec![a.path.clone()] }));
+                        } else if r.double_clicked() {
+                            if matches!(source, LibGridSource::Catalog) {
+                                todo.push(Do::AddEdit(vec![a.path.clone()]));
+                            } else {
+                                todo.push(Do::Add(vec![a.path.clone()]));
+                            }
+                        } else if r.clicked() {
+                            let m = ui.input(|i| i.modifiers);
+                            match (b.anchor.clone(), slot_pos, m.shift) {
+                                (Some(anchor), Some(to), true) => {
+                                    if let Some(paths) = library::shift_select_paths(&asset_slots, cells, assets, &anchor, to) {
+                                        if !m.command {
+                                            b.sel.clear();
+                                        }
+                                        for p in paths {
+                                            b.sel.insert(p);
+                                        }
+                                    }
+                                }
+                                _ if m.command => {
+                                    if !b.sel.remove(&a.path) {
+                                        b.sel.insert(a.path.clone());
+                                    }
+                                    b.anchor = Some(a.path.clone());
+                                }
+                                _ => {
+                                    b.sel = HashSet::from([a.path.clone()]);
+                                    b.anchor = Some(a.path.clone());
+                                }
+                            }
+                        }
+                        if r.secondary_clicked() && !b.sel.contains(&a.path) {
+                            b.sel = HashSet::from([a.path.clone()]);
+                            b.anchor = Some(a.path.clone());
+                        }
+                        let paths = pick_selected(b, cells, assets);
+                        let n = paths.len();
+                        let imported = paths.iter().filter(|p| assets.iter().any(|a| &a.path == *p && a.imported)).count();
+                        r.context_menu(|ui| {
+                            let label = if n == 1 {
+                                add_label().to_string()
+                            } else {
+                                let v = videos(n);
+                                trf!("Agregar {v} a la línea de tiempo", "Add {v} to the timeline", "Adicionar {v} à linha do tempo")
+                            };
+                            if ui.button(label).clicked() {
+                                todo.push(Do::Add(paths.clone()));
+                                ui.close_menu();
+                            }
+                            if n == 1 && ui.button(tr!("Mostrar en el Explorador", "Show in File Explorer", "Mostrar no Explorador")).clicked() {
+                                todo.push(Do::Reveal(paths[0].clone()));
+                                ui.close_menu();
+                            }
+                            let copy_label = if n == 1 {
+                                tr!("Copiar archivo", "Copy file", "Copiar arquivo")
+                            } else {
+                                tr!("Copiar archivos", "Copy files", "Copiar arquivos")
+                            };
+                            if ui.button(copy_label).clicked() {
+                                todo.push(Do::Copy(paths.clone()));
+                                ui.close_menu();
+                            }
+                            if n == 1 && ui.button(tr!("Copiar para Discord", "Copy for Discord", "Copiar para o Discord")).clicked() {
+                                todo.push(Do::CopyForDiscord(paths[0].clone()));
+                                ui.close_menu();
+                            }
+                            if imported == 0 {
+                                ui.menu_button(tr!("Mover a", "Move to", "Mover para"), |ui| {
+                                    if drag_from.is_some() && ui.button(tr!("Biblioteca", "Library", "Biblioteca")).clicked() {
+                                        todo.push(Do::Move(paths.clone(), cfg_output.clone()));
+                                        ui.close_menu();
+                                    }
+                                    for f in folders.iter().filter(|f| drag_from.as_ref() != Some(&f.path)) {
+                                        if ui.button(&f.name).clicked() {
+                                            todo.push(Do::Move(paths.clone(), f.path.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button(format!("{}…", new_folder())).clicked() {
+                                        todo.push(Do::Dialog(Dialog::Name { name: new_folder().into(), files: paths.clone(), rename: None, error: None }));
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            let del = if imported == n {
+                                tr!("Quitar de la biblioteca", "Remove from library", "Remover da biblioteca")
+                            } else {
+                                tr!("Eliminar…", "Delete…", "Excluir…")
+                            };
+                            if ui.button(RichText::new(del).color(danger())).clicked() {
+                                todo.push(Do::Dialog(Dialog::Delete(paths.clone())));
+                                ui.close_menu();
+                            }
+                        });
                     }
                 }
             }
-            // Recuadro de selección.
+            drop(info);
+
+            let edge = |y: f32| ((y - (screen.bottom() - EDGE)).max(0.0) - (screen.top() + EDGE - y).max(0.0)) / EDGE;
+            let mut push = 0.0;
+            if let (Some(d), Some(h)) = (&dragged, pointer) {
+                push = edge(h.y);
+                if !over_card && d.from.as_ref() != drag_from.as_ref() {
+                    b.target = Some(Target::Dir(drag_from.clone()));
+                    if let Some(d) = bg.dnd_release_payload::<Dragged>() {
+                        todo.push(Do::Move(d.paths.clone(), drag_from.clone().unwrap_or_else(|| cfg_output.clone())));
+                    }
+                }
+            }
             if bg.drag_started() {
                 let start = ui.input(|i| i.pointer.press_origin()).unwrap_or_default() - origin.to_vec2();
                 let keep = if ui.input(|i| i.modifiers.command) { b.sel.clone() } else { HashSet::new() };
@@ -642,9 +925,14 @@ impl EditorApp {
             if let (Some((start, keep)), Some(h), true) = (&b.marquee, ui.input(|i| i.pointer.interact_pos()), bg.dragged()) {
                 let r = Rect::from_two_pos(*start, h - origin.to_vec2());
                 b.sel = keep.clone();
-                b.sel.extend((nf..n).filter(|&k| at(k).intersects(r)).map(|k| self.assets[k - nf].path.clone()));
+                for (ci, rect) in layout.iter().enumerate() {
+                    if rect.intersects(r) {
+                        if let GridCell::Asset(ai) = &cells[ci] {
+                            b.sel.insert(assets[*ai].path.clone());
+                        }
+                    }
+                }
                 marquee(ui.painter(), r.translate(origin.to_vec2()));
-                // Con el recuadro, también con el mouse afuera.
                 push = edge(h.y);
             }
             if push != 0.0 {
@@ -660,6 +948,9 @@ impl EditorApp {
                 b.anchor = None;
             }
         });
+        for p in toggle_fav {
+            self.toggle_favorite(&p);
+        }
         self.browser.scroll = out.state.offset.y;
     }
 
@@ -679,10 +970,10 @@ impl EditorApp {
         // Varios: otras tarjetas asoman detrás.
         for k in (1..n.min(3)).rev() {
             let behind = r.translate(egui::vec2(4.0, -4.0) * k as f32);
-            p.rect_filled(behind, 6.0, CONTROL_HOVER);
-            p.rect_stroke(behind, 6.0, Stroke::new(1.0_f32, BORDER));
+            p.rect_filled(behind, 6.0, control_hover());
+            p.rect_stroke(behind, 6.0, Stroke::new(1.0_f32, border()));
         }
-        p.rect_filled(r, 6.0, CONTROL);
+        p.rect_filled(r, 6.0, control());
         if let Some(t) = &d.cover {
             p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(0.85));
         }
@@ -722,7 +1013,11 @@ impl EditorApp {
 
     /// Elegir todo con lo último tocado en la biblioteca: todos los videos de la carpeta que se ve.
     pub(super) fn select_all_library(&mut self) {
-        self.browser.sel = self.assets.iter().map(|a| a.path.clone()).collect();
+        self.browser.sel = if self.view == View::Library {
+            self.catalog_pick_order().into_iter().collect()
+        } else {
+            self.assets.iter().map(|a| a.path.clone()).collect()
+        };
         self.browser.anchor = None;
     }
 
@@ -737,14 +1032,14 @@ impl EditorApp {
 
     /// No se mueve ni se borra lo que está en la línea de tiempo mientras se exporta (se está leyendo).
     fn busy_with(&mut self, paths: &[PathBuf]) -> bool {
-        let busy = self.job.is_some() && paths.iter().any(|p| self.is_used(p));
+        let busy = self.job.as_ref().is_some_and(|j| paths.iter().any(|p| self.is_used(p) || j.sources.iter().any(|s| s == p)));
         if busy {
             let msg = tr!(
                 "Esperá a que termine la exportación: ese clip se está usando.",
                 "Wait for the export to finish: that clip is in use.",
                 "Espere a exportação terminar: esse clipe está em uso."
             );
-            self.message = Some((false, msg.into(), None));
+            self.set_message(Some((false, msg.into(), None)));
         }
         busy
     }
@@ -765,6 +1060,7 @@ impl EditorApp {
     /// Mueve los videos a la carpeta `dir`. Los importados se copian (en segundo plano): el original no se toca.
     fn move_assets(&mut self, paths: Vec<PathBuf>, dir: &Path) {
         let (imported, own): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| self.imported.contains(p));
+        let own: Vec<PathBuf> = own.into_iter().filter(|p| p.parent() != Some(dir)).collect();
         let all = self.with_cams(&own);
         if self.busy_with(&all) {
             return;
@@ -794,8 +1090,8 @@ impl EditorApp {
             }
         }
         self.browser.sel.clear();
-        self.scan();
-        not_moved(&mut self.message, &failed);
+        self.request_scan();
+        not_moved(self, &failed);
     }
 
     /// Copia un importado a la carpeta `dir` en un hilo; su tarjeta muestra cuánto va. Al terminar sale de la lista de
@@ -845,8 +1141,8 @@ impl EditorApp {
         }
         self.imported.retain(|p| !copied.contains(p));
         library::save_imported(&self.imported);
-        self.scan();
-        not_moved(&mut self.message, &failed);
+        self.request_scan();
+        not_moved(self, &failed);
     }
 
     fn delete_assets(&mut self, paths: Vec<PathBuf>) {
@@ -882,10 +1178,10 @@ impl EditorApp {
         }
         self.forget_files(&gone);
         self.browser.sel.clear();
-        self.scan();
+        self.request_scan();
         if !failed.is_empty() {
             let files = failed.join(", ");
-            self.message = Some((false, trf!("No se pudo eliminar: {files}", "Couldn't delete: {files}", "Não foi possível excluir: {files}"), None));
+            self.set_message(Some((false, trf!("No se pudo eliminar: {files}", "Couldn't delete: {files}", "Não foi possível excluir: {files}"), None)));
         }
     }
 
@@ -904,7 +1200,7 @@ impl EditorApp {
                 if self.browser.dir.as_deref() == Some(dir) {
                     self.open_dir(None);
                 }
-                self.scan();
+                self.request_scan();
             }
             Err(e) => {
                 crate::log::log(&format!("biblioteca: no se pudo eliminar {}: {e}", dir.display()));
@@ -913,7 +1209,7 @@ impl EditorApp {
                     "Couldn't delete the folder: something inside is open in another program.",
                     "Não foi possível excluir a pasta: algo dentro dela está aberto em outro programa."
                 );
-                self.message = Some((false, msg.into(), None));
+                self.set_message(Some((false, msg.into(), None)));
             }
         }
     }
@@ -966,7 +1262,7 @@ impl EditorApp {
                 }
             }
         }
-        self.scan();
+        self.request_scan();
         Ok(())
     }
 
@@ -1072,7 +1368,7 @@ impl EditorApp {
                             action = 2;
                         }
                         if let Some(e) = error {
-                            ui.label(RichText::new(e.as_str()).size(12.5).color(DANGER));
+                            ui.label(RichText::new(e.as_str()).size(12.5).color(danger()));
                         }
                     });
                     modal_footer(ui, |ui| {
@@ -1137,10 +1433,10 @@ fn new_folder() -> &'static str {
 }
 
 /// "No se pudo mover: …" con los videos que fallaron, si alguno falló.
-fn not_moved(message: &mut Option<(bool, String, Option<PathBuf>)>, failed: &[String]) {
+fn not_moved(app: &mut super::EditorApp, failed: &[String]) {
     if !failed.is_empty() {
         let files = failed.join(", ");
-        *message = Some((false, trf!("No se pudo mover: {files}", "Couldn't move: {files}", "Não foi possível mover: {files}"), None));
+        app.set_message(Some((false, trf!("No se pudo mover: {files}", "Couldn't move: {files}", "Não foi possível mover: {files}"), None)));
     }
 }
 
@@ -1174,7 +1470,7 @@ fn confirm(ctx: &egui::Context, title: &str, lines: &[String], ok: &str, action:
     modal(ctx, "lib_confirm", title, "", 500.0, |ui| {
         modal_body(ui, |ui| {
             for l in lines {
-                ui.add(egui::Label::new(RichText::new(l).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(l).color(muted())).wrap());
             }
         });
         modal_footer(ui, |ui| {

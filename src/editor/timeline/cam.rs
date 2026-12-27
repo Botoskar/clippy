@@ -45,7 +45,7 @@ impl EditorApp {
             return Some(ti);
         }
         if !self.cam_track_room() {
-            self.message = Some((false, self.cam_track_full_msg(), None));
+            self.set_message(Some((false, self.cam_track_full_msg(), None)));
             return None;
         }
         let mut t = Track::new(self.new_id(), TrackKind::Video);
@@ -230,7 +230,7 @@ impl EditorApp {
         // Si la pista tiene que crearse y no queda lugar, no se cambia nada y no se anota ningún undo:
         // el que llama no pisa el aviso de «no queda lugar» con el de «ya está alineada».
         if self.cam_track().is_none() && !self.cam_track_room() {
-            self.message = Some((false, self.cam_track_full_msg(), None));
+            self.set_message(Some((false, self.cam_track_full_msg(), None)));
             return (false, approx);
         }
         self.push_undo();
@@ -267,7 +267,7 @@ impl EditorApp {
     pub(in crate::editor) fn cam_resync_action(&mut self) {
         let (changed, approx) = self.cam_resync();
         if changed && approx {
-            self.message = Some((
+            self.set_message(Some((
                 false,
                 tr!(
                     "La cámara quedó alineada de forma aproximada: la grabadora no anotó el corrimiento de alguna segunda pantalla.",
@@ -276,11 +276,11 @@ impl EditorApp {
                 )
                 .into(),
                 None,
-            ));
+            )));
         } else if !changed && self.message.is_none() {
             // Sin cambios y sin aviso de otro motivo (por ejemplo, «no queda lugar», que ya dejó
             // `cam_resync`): recién ahí corresponde decir que ya estaba alineada.
-            self.message = Some((
+            self.set_message(Some((
                 false,
                 tr!(
                     "La cámara ya está alineada con el video principal.",
@@ -289,7 +289,7 @@ impl EditorApp {
                 )
                 .into(),
                 None,
-            ));
+            )));
         }
     }
 

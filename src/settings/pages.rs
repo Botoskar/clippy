@@ -1,9 +1,10 @@
-//! Páginas de la ventana principal: navegación, Inicio (grabación y audio), Atajos y General.
+//! Páginas de la ventana principal: Captura, Audio, Tiempos y atajos, Almacenamiento, Discord y Apariencia.
 
 use std::time::SystemTime;
 
 use eframe::egui::{self, Align, Layout, Margin, RichText};
 
+use crate::app::appearance::ThemeMode;
 use crate::app::autostart;
 use crate::app::keys::hotkey_name;
 use crate::app::mode::Mode;
@@ -13,31 +14,18 @@ use crate::i18n::{tr, trf, Lang, Language};
 
 /// Calidades de video de un toque (Mbps): baja, media y alta.
 const QUALITY: [u32; 3] = [15, 30, 60];
-
-/// Los códecs que la placa codifica por hardware, preguntados a Windows una sola vez.
-fn codec_options() -> Vec<Codec> {
-    static CODECS: std::sync::OnceLock<Vec<Codec>> = std::sync::OnceLock::new();
-    CODECS
-        .get_or_init(|| {
-            let mut v = supported_codecs();
-            if v.is_empty() {
-                v.push(Codec::H264);
-            }
-            v
-        })
-        .clone()
-}
 use crate::log::app_dir;
+use crate::app::status::{self, LiveState};
 use crate::record::{audio, screen, supported_codecs, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
 use crate::ui_kit::sound;
 use crate::ui_kit::theme::*;
-use crate::ui_kit::window::open_folder;
+use crate::ui_kit::window::{disk_space, open_folder};
 
 use super::{capture_hint, Page, SettingsApp, LABEL_W};
 
 pub(super) fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.label(RichText::new(title).family(bold()).size(26.0).color(TEXT));
-    ui.label(RichText::new(sub).color(MUTED));
+    ui.label(RichText::new(title).family(bold()).size(26.0).color(text()));
+    ui.label(RichText::new(sub).color(muted()));
     ui.add_space(14.0);
 }
 
@@ -57,58 +45,50 @@ impl SettingsApp {
     fn nav_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             app_mark(ui, 28.0);
-            ui.label(RichText::new("Clippy").family(bold()).size(20.0).color(TEXT));
+            ui.label(RichText::new("Clippy").family(bold()).size(20.0).color(text()));
         });
         ui.add_space(16.0);
 
-        egui::Frame::none().fill(BG).stroke(egui::Stroke::new(1.0_f32, LINE)).rounding(8.0).inner_margin(Margin::same(12.0)).show(ui, |ui| {
+        egui::Frame::none().fill(bg()).stroke(egui::Stroke::new(1.0_f32, line())).rounding(8.0).inner_margin(Margin::same(12.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if self.main_running {
-                // Si no puede grabar se ve acá, en todas las páginas, con el motivo (la bandeja avisa una sola vez).
-                let error = self.recorder.error.clone().filter(|_| self.cfg.enabled);
-                // El juego oculto para la captura también es un problema: los clips salen con el escritorio.
-                let hidden = self.recorder.hidden.clone().filter(|_| self.cfg.enabled && error.is_none());
+            let state = status::live(self.main_running, self.cfg.enabled, &self.recorder);
+            if state == LiveState::Closed {
+                ui.label(RichText::new(status::live_title(state)).color(text()));
+                ui.add_space(4.0);
+                ui.label(RichText::new(status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods))).size(12.5).color(muted()));
+                ui.add_space(6.0);
+                if wide_button(ui, tr!("Iniciar grabadora", "Start recorder", "Iniciar gravador"), Kind::Primary, 34.0).clicked() {
+                    Mode::Tray { background: false }.launch();
+                }
+            } else {
+                let col = match state {
+                    LiveState::Recording => live(),
+                    LiveState::Starting => accent(),
+                    LiveState::GameHidden => warn(),
+                    LiveState::Error => danger(),
+                    LiveState::Paused => muted(),
+                    LiveState::Closed => muted(),
+                };
                 ui.horizontal(|ui| {
-                    let (txt, col) = if error.is_some() {
-                        (tr!("No puede grabar", "Can't record", "Não consegue gravar"), DANGER)
-                    } else if hidden.is_some() {
-                        (tr!("No ve el juego", "Can't see the game", "Não vê o jogo"), DANGER)
-                    } else if self.cfg.enabled {
-                        (tr!("Grabando", "Recording", "Gravando"), TEXT)
-                    } else {
-                        (tr!("En pausa", "Paused", "Pausado"), MUTED)
-                    };
                     status_dot(ui, col);
-                    ui.label(RichText::new(txt).family(bold()).color(col));
+                    ui.label(RichText::new(status::live_title(state)).family(bold()).color(col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         toggle(ui, &mut self.cfg.enabled).on_hover_text(if self.cfg.enabled { tr!("Pausar", "Pause", "Pausar") } else { tr!("Reanudar", "Resume", "Retomar") });
                     });
                 });
-                let sub = if let Some(e) = error {
-                    trf!("{e} Clippy vuelve a intentar solo.", "{e} Clippy keeps trying by itself.", "{e} O Clippy tenta de novo sozinho.")
-                } else if let Some(h) = hidden {
-                    h
-                } else if self.cfg.enabled {
-                    let (key, secs) = (hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods), fmt_secs(self.cfg.seconds));
-                    trf!("{key} guarda los últimos {secs}", "{key} saves the last {secs}", "{key} salva os últimos {secs}")
-                } else {
-                    tr!("No se está guardando nada", "Nothing is being saved", "Nada está sendo salvo").into()
-                };
-                ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(MUTED)).wrap());
-            } else {
-                ui.label(RichText::new(tr!("La grabadora está cerrada", "The recorder is closed", "O gravador está fechado")).color(TEXT));
-                ui.add_space(4.0);
-                if wide_button(ui, tr!("Iniciar grabadora", "Start recorder", "Iniciar gravador"), Kind::Primary, 34.0).clicked() {
-                    Mode::Tray { background: false }.launch();
-                }
+                let sub = status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods));
+                ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(muted())).wrap());
             }
         });
         ui.add_space(16.0);
 
         for (page, label) in [
-            (Page::Home, tr!("Inicio", "Home", "Início")),
-            (Page::Keys, tr!("Atajos", "Shortcuts", "Atalhos")),
-            (Page::General, tr!("General", "General", "Geral")),
+            (Page::Capture, tr!("Captura", "Capture", "Captura")),
+            (Page::Audio, tr!("Audio", "Audio", "Áudio")),
+            (Page::TimingKeys, tr!("Tiempos y atajos", "Times & shortcuts", "Tempos e atalhos")),
+            (Page::Storage, tr!("Almacenamiento", "Storage", "Armazenamento")),
+            (Page::DiscordShare, tr!("Compartir (Discord)", "Share (Discord)", "Compartilhar (Discord)")),
+            (Page::Appearance, tr!("Apariencia y salud", "Appearance & health", "Aparência e saúde")),
         ] {
             if nav_item(ui, label, self.page == page).clicked() {
                 self.page = page;
@@ -144,15 +124,94 @@ impl SettingsApp {
         }
     }
 
-    pub(super) fn home_page(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, tr!("Inicio", "Home", "Início"), tr!("Cómo se graban tus clips.", "How your clips are recorded.", "Como seus clipes são gravados."));
-        // Lo primero que se busca: con qué tecla se guarda un clip. Va arriba y se cambia ahí mismo.
-        self.clip_key_hero(ui);
-        ui.add_space(12.0);
-        self.editor_hero(ui);
-        ui.add_space(18.0);
-        self.recording_section(ui);
+    pub(super) fn capture_page(&mut self, ui: &mut egui::Ui) {
+        page_title(
+            ui,
+            tr!("Captura", "Capture", "Captura"),
+            tr!(
+                "Pausá o reanudá desde la barra lateral. Acá configurás qué y cómo se graba.",
+                "Pause or resume from the sidebar. Here you set what gets recorded and how.",
+                "Pause ou retome pela barra lateral. Aqui você configura o que e como gravar."
+            ),
+        );
+        self.capture_preferences_section(ui);
+        self.capture_video_section(ui);
+    }
+
+    pub(super) fn audio_page(&mut self, ui: &mut egui::Ui) {
+        page_title(
+            ui,
+            tr!("Audio", "Audio", "Áudio"),
+            tr!("Juego, escritorio y micrófono en tus clips.", "Game, desktop and microphone in your clips.", "Jogo, área de trabalho e microfone nos seus clipes."),
+        );
         self.audio_section(ui);
+    }
+
+    pub(super) fn timing_keys_page(&mut self, ui: &mut egui::Ui) {
+        page_title(
+            ui,
+            tr!("Tiempos y atajos", "Times & shortcuts", "Tempos e atalhos"),
+            tr!(
+                "Tecla principal, duración del clip, reach-back, RAM y atajos globales.",
+                "Main key, clip length, reach-back, RAM and global shortcuts.",
+                "Tecla principal, duração do clipe, reach-back, RAM e atalhos globais."
+            ),
+        );
+        self.clip_key_hero(ui);
+        ui.add_space(14.0);
+        self.timing_section(ui);
+        ui.add_space(14.0);
+        self.notifications_section(ui);
+        ui.add_space(14.0);
+        self.global_keys_section(ui);
+    }
+
+    pub(super) fn storage_page(&mut self, ui: &mut egui::Ui) {
+        page_title(
+            ui,
+            tr!("Almacenamiento", "Storage", "Armazenamento"),
+            tr!("Dónde se guardan los clips y cuánto espacio ocupan.", "Where clips are stored and how much space they use.", "Onde os clipes são salvos e quanto espaço ocupam."),
+        );
+        self.storage_section(ui);
+    }
+
+    pub(super) fn discord_share_page(&mut self, ui: &mut egui::Ui) {
+        page_title(
+            ui,
+            tr!("Compartir (Discord)", "Share (Discord)", "Compartilhar (Discord)"),
+            tr!(
+                "Webhook y límite por archivo. Nunca sube solo: solo desde el editor.",
+                "Webhook and file size limit. Never uploads on its own: only from the editor.",
+                "Webhook e limite por arquivo. Nunca envia sozinho: só pelo editor."
+            ),
+        );
+        self.discord_section(ui);
+    }
+
+    pub(super) fn appearance_page(&mut self, ui: &mut egui::Ui) {
+        page_title(
+            ui,
+            tr!("Apariencia y salud", "Appearance & health", "Aparência e saúde"),
+            tr!(
+                "Tema, idioma, animaciones, encoders y datos de la app.",
+                "Theme, language, animations, encoders and app info.",
+                "Tema, idioma, animações, encoders e dados do app."
+            ),
+        );
+        self.theme_section(ui);
+        ui.add_space(12.0);
+        self.language_section(ui);
+        ui.add_space(12.0);
+        self.encoders_detected_section(ui);
+        ui.add_space(12.0);
+        self.about_section(ui);
+    }
+
+    fn refresh_detected_codecs(&mut self) {
+        let found = supported_codecs();
+        if !found.is_empty() {
+            self.detected_codecs = found;
+        }
     }
 
     /// Versión nueva: un botón más al pie de la barra lateral, del tamaño de los otros (como en
@@ -174,7 +233,7 @@ impl SettingsApp {
         }
         if let Some(Err(e)) = self.update_status.lock().unwrap().clone() {
             let msg = trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}");
-            ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(DANGER)).wrap());
+            ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(danger())).wrap());
         }
     }
 
@@ -191,16 +250,16 @@ impl SettingsApp {
         hero_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 22.0;
-                    let text = if waiting { tr!("Apretá…", "Press…", "Aperte…").to_string() } else { hotkey_name(vk, mods) };
+                    let key_label = if waiting { tr!("Apretá…", "Press…", "Aperte…").to_string() } else { hotkey_name(vk, mods) };
                     let tip = tr!("Tocá para cambiar la tecla", "Click to change the key", "Clique para mudar a tecla");
-                    if keycap(ui, &text, waiting).on_hover_text(tip).clicked() {
+                    if keycap(ui, &key_label, waiting).on_hover_text(tip).clicked() {
                         self.start_capture(a);
                     }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.add_space(4.0);
                         let title = tr!("Tu tecla para guardar clips", "Your key to save clips", "Sua tecla para salvar clipes");
-                        ui.label(RichText::new(title).family(bold()).size(20.0).color(TEXT));
+                        ui.label(RichText::new(title).family(bold()).size(20.0).color(text()));
                         let sub = if waiting {
                             let hint = capture_hint();
                             trf!("Apretá la tecla nueva. {hint}", "Press the new key. {hint}", "Aperte a tecla nova. {hint}")
@@ -219,50 +278,12 @@ impl SettingsApp {
                                 ),
                             }
                         };
-                        ui.add(egui::Label::new(RichText::new(sub).color(MUTED)).wrap());
+                        ui.add(egui::Label::new(RichText::new(sub).color(muted())).wrap());
                         let note = match &self.global_note {
                             Some(n) if !waiting => n.clone(),
                             _ => tr!("Tocá la tecla para cambiarla.", "Click the key to change it.", "Clique na tecla para mudá-la.").to_string(),
                         };
-                        ui.label(RichText::new(note).size(12.5).color(MUTED));
-                    });
-                });
-            });
-    }
-
-    /// Tarjeta destacada para abrir el editor.
-    fn editor_hero(&mut self, ui: &mut egui::Ui) {
-        hero_card(ui, |ui| {
-                let open = tr!("Abrir editor", "Open editor", "Abrir editor");
-                let button_w = button_width(ui, Some(Glyph::Film), open).max(150.0);
-                ui.horizontal(|ui| {
-                    // El botón tiene su lugar a la derecha; el texto usa el que queda y sigue en otra línea si no entra.
-                    let text_w = ui.available_width() - button_w - ui.spacing().item_spacing.x;
-                    ui.vertical(|ui| {
-                        ui.set_width(text_w);
-                        ui.label(RichText::new(tr!("Editor de clips", "Clip editor", "Editor de clipes")).family(bold()).size(17.0).color(TEXT));
-                        let sub = tr!(
-                            "Recortá, uní y exportá tus jugadas en un solo video.",
-                            "Trim, join and export your plays into a single video.",
-                            "Corte, junte e exporte suas jogadas em um só vídeo."
-                        );
-                        ui.label(RichText::new(sub).color(MUTED));
-                        let info = match self.clips {
-                            (0, _) => tr!("Todavía no hay clips guardados.", "No saved clips yet.", "Ainda não há clipes salvos.").to_string(),
-                            (n, last) => {
-                                let (count, when) = (fmt_count(n), last.map(ago).unwrap_or_default());
-                                match n {
-                                    1 => trf!("{count} clip guardado · el último {when}", "{count} saved clip · the last one {when}", "{count} clipe salvo · o último {when}"),
-                                    _ => trf!("{count} clips guardados · el último {when}", "{count} saved clips · the last one {when}", "{count} clipes salvos · o último {when}"),
-                                }
-                            }
-                        };
-                        ui.label(RichText::new(info).size(12.5).color(MUTED));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, Glyph::Film, open, Kind::Secondary, egui::vec2(button_w, 40.0)).clicked() {
-                            Mode::Editor(None).launch();
-                        }
+                        ui.label(RichText::new(note).size(12.5).color(muted()));
                     });
                 });
             });
@@ -297,7 +318,7 @@ impl SettingsApp {
                     }
                     // La versión, en lo que deja el botón.
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(format!("Clippy {}", env!("CARGO_PKG_VERSION"))).color(TEXT)).truncate());
+                        ui.add(egui::Label::new(RichText::new(format!("Clippy {}", env!("CARGO_PKG_VERSION"))).color(text())).truncate());
                     });
                 });
             });
@@ -312,7 +333,7 @@ impl SettingsApp {
                         open_folder(&app_dir());
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(app_dir().display().to_string()).color(MUTED)).truncate());
+                        ui.add(egui::Label::new(RichText::new(app_dir().display().to_string()).color(muted())).truncate());
                     });
                 });
             });
@@ -328,7 +349,7 @@ impl SettingsApp {
                 Device::Gpu(None) => tr!("Placa de video", "Graphics card", "Placa de vídeo").into(),
                 Device::Cpu => tr!("Procesador", "Processor", "Processador").into(),
             };
-            ui.add(egui::Label::new(RichText::new(label).color(TEXT)).truncate());
+            ui.add(egui::Label::new(RichText::new(label).color(text())).truncate());
         });
         if *d == Device::Cpu {
             let (p, fps) = (CPU_MAX_SHORT, CPU_MAX_FPS);
@@ -344,8 +365,22 @@ impl SettingsApp {
         }
     }
 
-    fn recording_section(&mut self, ui: &mut egui::Ui) {
-        section(ui, tr!("Grabación", "Recording", "Gravação"), |ui| {
+    fn capture_preferences_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Sistema", "System", "Sistema"), |ui| {
+            row(ui, tr!("Iniciar con Windows", "Start with Windows", "Iniciar com o Windows"), LABEL_W, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut a = self.autostart;
+                    if toggle(ui, &mut a).changed() {
+                        autostart::set(a);
+                        self.autostart = autostart::enabled();
+                    }
+                });
+            });
+        });
+    }
+
+    fn timing_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Tiempos", "Timing", "Tempos"), |ui| {
             let max = self.cfg.max_seconds();
             row(ui, tr!("Duración del clip", "Clip length", "Duração do clipe"), LABEL_W, |ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 104.0).max(80.0);
@@ -389,6 +424,214 @@ impl SettingsApp {
                 ),
             );
             divider(ui);
+            row(ui, tr!("Memoria", "Memory", "Memória"), LABEL_W, |ui| {
+                let ram = fmt_bytes(self.cfg.typical_ram_mb() as f64 * 1e6);
+                let txt = trf!("Unos {ram} de RAM mientras graba", "About {ram} of RAM while recording", "Cerca de {ram} de RAM enquanto grava");
+                ui.add(egui::Label::new(RichText::new(txt).family(bold()).color(text())).wrap());
+            });
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "Aproximado, como lo muestra el Administrador de tareas. Sube un poco con más segundos, más calidad o mucho movimiento en pantalla.",
+                    "Approximate, as Task Manager shows it. It goes up a bit with more seconds, higher quality or lots of motion on screen.",
+                    "Aproximado, como o Gerenciador de Tarefas mostra. Sobe um pouco com mais segundos, mais qualidade ou muito movimento na tela."
+                ),
+            );
+        });
+    }
+
+    fn notifications_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Sonido y aviso", "Sound and notification", "Som e aviso"), |ui| {
+            row(ui, tr!("Sonido al guardar", "Sound on save", "Som ao salvar"), LABEL_W, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    toggle(ui, &mut self.cfg.sound_on_save);
+                    if button(ui, tr!("Probar sonido", "Test sound", "Testar som"), Kind::Secondary).clicked() {
+                        sound::play_saved();
+                    }
+                });
+            });
+            divider(ui);
+            row(ui, tr!("Aviso al guardar", "Notification on save", "Aviso ao salvar"), LABEL_W, |ui| {
+                toggle(ui, &mut self.cfg.notify_on_save);
+            });
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "Muestra una notificación de Windows con cada clip guardado: la tocás y se abre en el editor. Jugando en pantalla completa, Windows puede dejarla en el centro de notificaciones.",
+                    "Shows a Windows notification with each saved clip: click it to open the editor. While you play in full screen, Windows may keep it in the notification center.",
+                    "Mostra uma notificação do Windows com cada clipe salvo: clique nela para abrir no editor. Jogando em tela cheia, o Windows pode deixá-la na central de notificações."
+                ),
+            );
+        });
+    }
+
+    fn storage_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Clips", "Clips", "Clipes"), |ui| {
+            row(ui, tr!("Carpeta", "Folder", "Pasta"), LABEL_W, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, tr!("Cambiar", "Change", "Alterar"), Kind::Secondary).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_title(tr!("Carpeta para los clips", "Folder for clips", "Pasta para os clipes"))
+                            .set_directory(&self.cfg.output_dir)
+                            .pick_folder()
+                        {
+                            self.cfg.output_dir = p;
+                        }
+                    }
+                    let path = self.cfg.output_dir.display().to_string();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&path).color(muted())).truncate()).on_hover_text(path);
+                    });
+                });
+            });
+            divider(ui);
+            let (n, last) = self.clips;
+            let count = fmt_count(n);
+            let count_txt = match n {
+                0 => tr!("Ningún clip guardado", "No saved clips", "Nenhum clipe salvo").to_string(),
+                1 => trf!("{count} clip guardado", "{count} saved clip", "{count} clipe salvo"),
+                _ => trf!("{count} clips guardados", "{count} saved clips", "{count} clipes salvos"),
+            };
+            row(ui, tr!("Cantidad", "Count", "Quantidade"), LABEL_W, |ui| {
+                let mut line = count_txt;
+                if let Some(t) = last {
+                    line.push_str(" · ");
+                    line.push_str(&trf!("último {}", "last {}", "último {}", ago(t)));
+                }
+                ui.add(egui::Label::new(RichText::new(line).color(text())).wrap());
+            });
+            divider(ui);
+            let used = self.clips_bytes;
+            row(ui, tr!("Espacio usado", "Space used", "Espaço usado"), LABEL_W, |ui| {
+                ui.label(RichText::new(fmt_bytes(used as f64)).color(text()));
+            });
+            if let Some(d) = disk_space(&self.cfg.output_dir) {
+                row(ui, tr!("Espacio libre", "Free space", "Espaço livre"), LABEL_W, |ui| {
+                    let free = fmt_bytes(d.free as f64);
+                    let total = fmt_bytes(d.total as f64);
+                    ui.label(RichText::new(trf!("{free} de {total}", "{free} of {total}", "{free} de {total}")).color(text()));
+                });
+            }
+            divider(ui);
+            row(ui, tr!("Caché del editor", "Editor cache", "Cache do editor"), LABEL_W, |ui| {
+                ui.label(
+                    RichText::new(tr!(
+                        "Miniaturas y formas de onda (se vuelven a calcular solas).",
+                        "Thumbnails and waveforms (they rebuild on their own).",
+                        "Miniaturas e formas de onda (recalculam sozinhas)."
+                    ))
+                    .color(muted())
+                    .size(12.5),
+                );
+            });
+            row(ui, tr!("Limpiar caché", "Clear cache", "Limpar cache"), LABEL_W, |ui| {
+                if button(ui, tr!("Limpiar ahora…", "Clear now…", "Limpar agora…"), Kind::Secondary).clicked() {
+                    self.confirm_clear_cache = true;
+                }
+            });
+            if let Some(n) = &self.global_note {
+                ui.add_space(4.0);
+                hint(ui, LABEL_W + 8.0, n.clone());
+            }
+        });
+    }
+
+    fn theme_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Tema e interfaz", "Theme & interface", "Tema e interface"), |ui| {
+            row(ui, tr!("Tema", "Theme", "Tema"), LABEL_W, |ui| {
+                let opts = [
+                    (ThemeMode::Dark, ThemeMode::Dark.label()),
+                    (ThemeMode::Light, ThemeMode::Light.label()),
+                    (ThemeMode::System, ThemeMode::System.label()),
+                ];
+                let mut t = self.ui.theme;
+                if seg(ui, &mut t, &opts) {
+                    self.ui.theme = t;
+                    self.save_ui(ui.ctx());
+                }
+            });
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "El editor y esta ventana usan el mismo tema. La vista previa y la línea de tiempo siguen oscuras.",
+                    "The editor and this window share the same theme. Preview and timeline stay dark.",
+                    "O editor e esta janela usam o mesmo tema. A prévia e a linha do tempo continuam escuras."
+                ),
+            );
+            divider(ui);
+            row(ui, tr!("Reducir animaciones", "Reduce animations", "Reduzir animações"), LABEL_W, |ui| {
+                if toggle(ui, &mut self.ui.reduce_animations).changed() {
+                    self.save_ui(ui.ctx());
+                }
+            });
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "Se suma a la opción de Windows «Mostrar animaciones en Windows»: si Windows las tiene apagadas, también se reducen aquí.",
+                    "Adds to Windows’ “Show animations in Windows”: if Windows has them off, animations are reduced here too.",
+                    "Soma-se à opção do Windows «Mostrar animações no Windows»: se o Windows as desativou, também se reduzem aqui."
+                ),
+            );
+        });
+    }
+
+    fn language_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Idioma", "Language", "Idioma"), |ui| {
+            row(ui, tr!("Idioma", "Language", "Idioma"), LABEL_W, |ui| {
+                let mut opts = vec![(Language::Auto, tr!("Automático", "Automatic", "Automático"))];
+                opts.extend(Lang::ALL.map(|l| (Language::from(l), l.name())));
+                dropdown(ui, &mut self.cfg.language, &opts);
+            });
+            let system = Language::Auto.resolve().name();
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                trf!(
+                    "Automático usa el idioma de Windows ({system}).",
+                    "Automatic follows the Windows language ({system}).",
+                    "Automático segue o idioma do Windows ({system})."
+                ),
+            );
+        });
+    }
+
+    fn encoders_detected_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Encoders detectados", "Detected encoders", "Encoders detectados"), |ui| {
+            row(ui, tr!("Hardware", "Hardware", "Hardware"), LABEL_W, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, tr!("Volver a detectar", "Detect again", "Detectar de novo"), Kind::Secondary).clicked() {
+                        self.refresh_detected_codecs();
+                        let supported = self.detected_codecs.clone();
+                        if !supported.contains(&self.cfg.codec) {
+                            self.cfg.codec = Codec::H264;
+                        }
+                    }
+                    if self.detected_codecs.is_empty() {
+                        ui.label(RichText::new(tr!("Ninguno detectado todavía", "None detected yet", "Nenhum detectado ainda")).color(muted()));
+                    } else {
+                        let list = self.detected_codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
+                        ui.add(egui::Label::new(RichText::new(list).color(text())).wrap());
+                    }
+                });
+            });
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "Códecs que alguna placa de tu PC puede codificar por hardware. En Captura elegís cuál usar al grabar.",
+                    "Codecs your PC's graphics can encode in hardware. On Capture you pick which one to record with.",
+                    "Codecs que alguma placa do seu PC pode codificar por hardware. Em Captura você escolhe qual usar ao gravar."
+                ),
+            );
+        });
+    }
+
+    fn capture_video_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, tr!("Video", "Video", "Vídeo"), |ui| {
             row(ui, tr!("Calidad", "Quality", "Qualidade"), LABEL_W, |ui| {
                 // 0 = "Personalizada": se elige el bitrate a mano.
                 let mut q = if self.custom_quality || !QUALITY.contains(&self.cfg.bitrate_mbps) { 0 } else { self.cfg.bitrate_mbps };
@@ -451,7 +694,7 @@ impl SettingsApp {
                 ),
             );
             // Solo se ofrecen los códecs que alguna placa de la PC codifica por hardware.
-            let supported = codec_options();
+            let supported = self.detected_codecs.clone();
             if !supported.contains(&self.cfg.codec) {
                 self.cfg.codec = Codec::H264;
             }
@@ -460,7 +703,7 @@ impl SettingsApp {
                 if opts.len() > 1 {
                     seg(ui, &mut self.cfg.codec, &opts);
                 } else {
-                    ui.add(egui::Label::new(RichText::new("H.264").color(TEXT)).truncate());
+                    ui.add(egui::Label::new(RichText::new("H.264").color(text())).truncate());
                 }
             });
             hint(
@@ -586,39 +829,6 @@ impl SettingsApp {
                     );
                 });
             }
-            divider(ui);
-            row(ui, tr!("Memoria", "Memory", "Memória"), LABEL_W, |ui| {
-                let ram = fmt_bytes(self.cfg.typical_ram_mb() as f64 * 1e6);
-                let txt = trf!("Unos {ram} de RAM mientras graba", "About {ram} of RAM while recording", "Cerca de {ram} de RAM enquanto grava");
-                ui.add(egui::Label::new(RichText::new(txt).family(bold()).color(TEXT)).wrap());
-            });
-            hint(
-                ui,
-                LABEL_W + 8.0,
-                tr!(
-                    "Aproximado, como lo muestra el Administrador de tareas. Sube un poco con más segundos, más calidad o mucho movimiento en pantalla.",
-                    "Approximate, as Task Manager shows it. It goes up a bit with more seconds, higher quality or lots of motion on screen.",
-                    "Aproximado, como o Gerenciador de Tarefas mostra. Sobe um pouco com mais segundos, mais qualidade ou muito movimento na tela."
-                ),
-            );
-            divider(ui);
-            row(ui, tr!("Carpeta", "Folder", "Pasta"), LABEL_W, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, tr!("Cambiar", "Change", "Alterar"), Kind::Secondary).clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_title(tr!("Carpeta para los clips", "Folder for clips", "Pasta para os clipes"))
-                            .set_directory(&self.cfg.output_dir)
-                            .pick_folder()
-                        {
-                            self.cfg.output_dir = p;
-                        }
-                    }
-                    let path = self.cfg.output_dir.display().to_string();
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&path).color(MUTED)).truncate()).on_hover_text(path);
-                    });
-                });
-            });
         });
     }
 
@@ -690,7 +900,7 @@ impl SettingsApp {
     }
 
     pub(super) fn global_keys_section(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
+        card_panel(ui, |ui| {
             for a in GlobalAction::ALL {
                 // Guardar clip siempre tiene tecla; los demás se pueden quitar.
                 let optional = a != GlobalAction::SaveClip;
@@ -733,7 +943,7 @@ impl SettingsApp {
                 )
                 .to_string()
             };
-            ui.label(RichText::new(note).size(12.5).color(MUTED));
+            ui.label(RichText::new(note).size(12.5).color(muted()));
         });
     }
 
@@ -826,55 +1036,137 @@ impl SettingsApp {
         });
     }
 
-    pub(super) fn general_section(&mut self, ui: &mut egui::Ui) {
-        section(ui, tr!("Preferencias", "Preferences", "Preferências"), |ui| {
-            row(ui, tr!("Idioma", "Language", "Idioma"), LABEL_W, |ui| {
-                let mut opts = vec![(Language::Auto, tr!("Automático", "Automatic", "Automático"))];
-                opts.extend(Lang::ALL.map(|l| (Language::from(l), l.name())));
-                dropdown(ui, &mut self.cfg.language, &opts);
-            });
-            let system = Language::Auto.resolve().name();
-            hint(
+    pub(super) fn discord_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Discord", |ui| {
+            row(
                 ui,
-                LABEL_W + 8.0,
-                trf!(
-                    "Automático usa el idioma de Windows ({system}).",
-                    "Automatic follows the Windows language ({system}).",
-                    "Automático segue o idioma do Windows ({system})."
-                ),
+                tr!("Enviar clips a Discord", "Send clips to Discord", "Enviar clipes ao Discord"),
+                LABEL_W,
+                |ui| {
+                    toggle(ui, &mut self.cfg.discord_enabled);
+                },
             );
-            divider(ui);
-            row(ui, tr!("Sonido al guardar", "Sound on save", "Som ao salvar"), LABEL_W, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    toggle(ui, &mut self.cfg.sound_on_save);
-                    if button(ui, tr!("Probar sonido", "Test sound", "Testar som"), Kind::Secondary).clicked() {
-                        sound::play_saved();
-                    }
-                });
-            });
-            divider(ui);
-            row(ui, tr!("Aviso al guardar", "Notification on save", "Aviso ao salvar"), LABEL_W, |ui| {
-                toggle(ui, &mut self.cfg.notify_on_save);
-            });
             hint(
                 ui,
                 LABEL_W + 8.0,
                 tr!(
-                    "Muestra una notificación de Windows con cada clip guardado: la tocás y se abre en el editor. Jugando en pantalla completa, Windows puede dejarla en el centro de notificaciones.",
-                    "Shows a Windows notification with each saved clip: click it to open the editor. While you play in full screen, Windows may keep it in the notification center.",
-                    "Mostra uma notificação do Windows com cada clipe salvo: clique nela para abrir no editor. Jogando em tela cheia, o Windows pode deixá-la na central de notificações."
+                    "Apagado por defecto. Nunca sube nada solo: solo cuando tocás «Enviar a Discord» en el editor.",
+                    "Off by default. Never uploads on its own: only when you click “Send to Discord” in the editor.",
+                    "Desligado por padrão. Nunca envia sozinho: apenas quando você clica em “Enviar ao Discord” no editor."
                 ),
             );
             divider(ui);
-            row(ui, tr!("Iniciar con Windows", "Start with Windows", "Iniciar com o Windows"), LABEL_W, |ui| {
+            row(ui, "Webhook", LABEL_W, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut a = self.autostart;
-                    if toggle(ui, &mut a).changed() {
-                        autostart::set(a);
-                        self.autostart = autostart::enabled();
+                    if self.cfg.has_discord_webhook()
+                        && button(ui, tr!("Quitar", "Remove", "Remover"), Kind::Ghost).clicked()
+                    {
+                        self.clear_discord_webhook();
+                    }
+                    let can_save = !self.discord_input.trim().is_empty();
+                    let save_clicked = ui
+                        .add_enabled_ui(can_save, |ui| {
+                            button(ui, tr!("Guardar", "Save", "Salvar"), Kind::Secondary)
+                        })
+                        .inner
+                        .clicked();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.discord_input)
+                            .password(true)
+                            .desired_width(ui.available_width())
+                            .margin(egui::vec2(10.0, 7.0))
+                            .hint_text(if self.cfg.has_discord_webhook() {
+                                tr!(
+                                    "Pegá otro webhook para reemplazarlo…",
+                                    "Paste another webhook to replace it…",
+                                    "Cole outro webhook para substituí-lo…"
+                                )
+                            } else {
+                                "https://discord.com/api/webhooks/..."
+                            }),
+                    );
+                    if save_clicked || (can_save && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        self.save_discord_input();
                     }
                 });
             });
+            if let Some(err) = &self.discord_error {
+                ui.horizontal(|ui| {
+                    ui.add_space(LABEL_W + 8.0);
+                    ui.add(egui::Label::new(RichText::new(err).size(12.5).color(danger())).wrap());
+                });
+            } else if let Some(masked) = &self.discord_masked {
+                hint(
+                    ui,
+                    LABEL_W + 8.0,
+                    trf!(
+                        "Guardado (cifrado con Windows DPAPI): {masked}",
+                        "Saved (encrypted with Windows DPAPI): {masked}",
+                        "Salvo (criptografado com Windows DPAPI): {masked}"
+                    ),
+                );
+            } else {
+                hint(
+                    ui,
+                    LABEL_W + 8.0,
+                    tr!(
+                        "Pegá un webhook HTTPS oficial de Discord. Se guarda cifrado para tu usuario de Windows.",
+                        "Paste an official Discord HTTPS webhook. It is stored encrypted for your Windows user.",
+                        "Cole um webhook HTTPS oficial do Discord. Fica salvo criptografado para o seu usuário do Windows."
+                    ),
+                );
+            }
+            divider(ui);
+            row(
+                ui,
+                tr!("Límite por archivo", "File size limit", "Limite por arquivo"),
+                LABEL_W,
+                |ui| {
+                    let opts = [(20u32, "20 MB"), (50u32, "50 MB"), (100u32, "100 MB")];
+                    dropdown(ui, &mut self.cfg.discord_limit_mb, &opts);
+                },
+            );
+            hint(
+                ui,
+                LABEL_W + 8.0,
+                tr!(
+                    "20 MB es el límite base de Discord (50 MB o 100 MB en servidores con Boost nivel 2 o 3).",
+                    "20 MB is Discord's base limit (50 MB or 100 MB on Boost level 2 or 3 servers).",
+                    "20 MB é o limite padrão do Discord (50 MB ou 100 MB em servidores com Boost nível 2 ou 3)."
+                ),
+            );
+            divider(ui);
+            row(
+                ui,
+                tr!("Prueba", "Test", "Teste"),
+                LABEL_W,
+                |ui| {
+                    let can_test = self.cfg.has_discord_webhook() && !self.discord_testing;
+                    let label = if self.discord_testing {
+                        tr!("Probando…", "Testing…", "Testando…")
+                    } else {
+                        tr!("Probar webhook", "Test webhook", "Testar webhook")
+                    };
+                    let clicked = ui
+                        .add_enabled_ui(can_test, |ui| button(ui, label, Kind::Secondary))
+                        .inner
+                        .clicked();
+                    if clicked {
+                        self.start_discord_test();
+                    }
+                    if let Some((ok, note)) = &self.discord_test_note {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(note)
+                                    .size(12.5)
+                                    .color(if *ok { text() } else { danger() }),
+                            )
+                            .wrap(),
+                        );
+                    }
+                },
+            );
         });
     }
 }

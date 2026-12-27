@@ -194,7 +194,7 @@ pub(super) struct ExportDialog {
     size_mb: u32,
 }
 
-struct ExportPlan {
+pub(super) struct ExportPlan {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) fps: f64,
@@ -215,6 +215,10 @@ pub(super) struct ExportJob {
     pub(super) out: PathBuf,
     /// Tope en bytes y en MB si la calidad es "Por tamaño".
     pub(super) size_cap: Option<(u64, u32)>,
+    /// Tope de Discord para copiar al portapapeles al terminar (nunca sube al webhook).
+    pub(super) copy_limit: Option<u64>,
+    /// Archivos fuente (exportación en curso los bloquea en la biblioteca aunque no estén en la línea de tiempo).
+    pub(super) sources: Vec<PathBuf>,
 }
 
 impl EditorApp {
@@ -226,7 +230,7 @@ impl EditorApp {
         self.pause();
         self.export_dlg = Some(ExportDialog {
             name: format!("Clippy_edit_{}", file_stamp()),
-            dir: self.export_dir(),
+            dir: self.export_output_dir(),
             height: self.prefs.export_height,
             fps: self.prefs.export_fps,
             quality: self.prefs.export_quality,
@@ -234,9 +238,54 @@ impl EditorApp {
         });
     }
 
+    /// Abre el diálogo de exportación precargado en "Por tamaño" para entrar en el límite de Discord,
+    /// sin reemplazar nunca el archivo original. Desde biblioteca: si la línea de tiempo está vacía carga el clip;
+    /// si ya tiene contenido, solo avisa.
+    pub(super) fn export_for_discord(&mut self, path: PathBuf, limit_mb: u32, from_library: bool) {
+        if self.job.is_some() {
+            return;
+        }
+        self.discord_oversize = None;
+        if from_library {
+            if !self.is_empty() {
+                self.set_message(Some((
+                    false,
+                    tr!(
+                        "La línea de tiempo ya tiene contenido. Vaciala o agregá el clip a mano para exportarlo «Por tamaño».",
+                        "The timeline already has content. Clear it or add the clip manually to export “By size”.",
+                        "A linha do tempo já tem conteúdo. Esvazie-a ou adicione o clipe manualmente para exportar “Por tamanho”."
+                    )
+                    .into(),
+                    None,
+                )));
+                return;
+            }
+            self.add_to_timeline(&path);
+            if self.is_empty() {
+                return;
+            }
+            self.pause();
+            let target_mb = clamp_size_mb(limit_mb.saturating_sub(1));
+            self.export_dlg = Some(ExportDialog {
+                name: format!("Clippy_discord_{}", file_stamp()),
+                dir: self.export_output_dir(),
+                height: self.prefs.export_height,
+                fps: self.prefs.export_fps,
+                quality: Quality::MaxSize,
+                size_mb: target_mb,
+            });
+            return;
+        }
+        let Some(edit) = self.edit_for_paths(std::slice::from_ref(&path)) else {
+            return;
+        };
+        self.pause();
+        self.start_discord_size_export(&edit, limit_mb, vec![path]);
+    }
+
     /// Dónde se exporta: la carpeta de la última vez o, la primera, "Exportados" dentro de la de clips, así lo
     /// exportado no se mezcla con los clips. El nombre sale del idioma de ese momento y queda guardado.
-    fn export_dir(&self) -> PathBuf {
+    pub(super) fn export_output_dir(&self) -> PathBuf {
         let rel = self.prefs.export_dir.clone().unwrap_or_else(|| tr!("Exportados", "Exports", "Exportados").into());
         if rel.as_os_str().is_empty() {
             return self.cfg.output_dir.clone();
@@ -244,9 +293,293 @@ impl EditorApp {
         self.cfg.output_dir.join(rel) // si `rel` es absoluta, queda ella sola
     }
 
-    /// Lo que va a salir con las opciones del diálogo.
-    fn export_plan(&self, d: &ExportDialog) -> Option<ExportPlan> {
+    /// Peso que usará «Copiar para Discord» (mismo camino que la acción) y si es el tamaño exacto del archivo.
+    pub(super) fn discord_copy_estimate(&self) -> Option<(ExportPlan, bool)> {
+        let limit_mb = if crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_copy_limit_mb) {
+            self.discord_copy_limit_mb
+        } else {
+            crate::discord::DEFAULT_LIMIT_MB
+        };
+        let cap = crate::discord::limit_bytes(limit_mb);
+        if let Some((ti, i)) = self.single() {
+            let (vt, vi) = self.export_piece_video(ti, i);
+            let p = &self.tracks[vt].clips[vi];
+            if self.piece_intact_for_file_copy(p) {
+                if let Ok(m) = std::fs::metadata(&p.path) {
+                    if m.len() <= cap {
+                        let plan = ExportPlan {
+                            width: 0,
+                            height: 0,
+                            fps: 0.0,
+                            bitrate: 0,
+                            constant: false,
+                            copy: Some(true),
+                            bytes: m.len() as f64,
+                            seconds: (p.len as f64 / 1e7).max(0.1),
+                            original: true,
+                            low_quality: false,
+                            size_wont_fit: false,
+                        };
+                        return Some((plan, true));
+                    }
+                }
+            }
+            let edit = self.edit_for_piece(vt, vi)?;
+            let d = Self::discord_maxsize_dialog(limit_mb);
+            return self.export_plan_for(&edit, &d).map(|plan| (plan, false));
+        }
         let edit = self.edit();
+        let d_rec = ExportDialog {
+            name: String::new(),
+            dir: PathBuf::new(),
+            height: self.prefs.export_height,
+            fps: self.prefs.export_fps,
+            quality: Quality::Recommended,
+            size_mb: clamp_size_mb(self.prefs.export_size_mb),
+        };
+        if let Some(plan) = self.export_plan_for(&edit, &d_rec) {
+            if plan.bytes as u64 <= cap {
+                return Some((plan, false));
+            }
+        }
+        let d = Self::discord_maxsize_dialog(limit_mb);
+        self.export_plan_for(&edit, &d).map(|plan| (plan, false))
+    }
+
+    /// Misma estimación que «Copiar para Discord» para un archivo de la biblioteca (sin tocar la línea de tiempo).
+    pub(super) fn discord_path_copy_estimate(&self, path: &std::path::Path) -> Option<(ExportPlan, bool)> {
+        let limit_mb = if crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_copy_limit_mb) {
+            self.discord_copy_limit_mb
+        } else {
+            crate::discord::DEFAULT_LIMIT_MB
+        };
+        let cap = crate::discord::limit_bytes(limit_mb);
+        let file_len = std::fs::metadata(path).ok()?.len();
+        if file_len <= cap {
+            let total_s = self
+                .loader
+                .probe(path)
+                .map(|p| (p.duration as f64 / 1e7).max(0.1))
+                .unwrap_or(0.1);
+            let plan = ExportPlan {
+                width: 0,
+                height: 0,
+                fps: 0.0,
+                bitrate: 0,
+                constant: false,
+                copy: Some(true),
+                bytes: file_len as f64,
+                seconds: total_s,
+                original: true,
+                low_quality: false,
+                size_wont_fit: false,
+            };
+            return Some((plan, true));
+        }
+        let edit = self.edit_for_paths(&[path.to_path_buf()])?;
+        let d = Self::discord_maxsize_dialog(limit_mb);
+        self.export_plan_for(&edit, &d).map(|plan| (plan, false))
+    }
+
+    fn discord_maxsize_dialog(limit_mb: u32) -> ExportDialog {
+        ExportDialog {
+            name: String::new(),
+            dir: PathBuf::new(),
+            height: 0,
+            fps: 0,
+            quality: Quality::MaxSize,
+            size_mb: clamp_size_mb(limit_mb.saturating_sub(1)),
+        }
+    }
+
+    /// Inspector Editar: una pieza (con sus ediciones) o toda la línea de tiempo.
+    pub(super) fn copy_for_discord_inspector(&mut self) {
+        if let Some((ti, i)) = self.single() {
+            self.copy_piece_for_discord(ti, i);
+        } else {
+            self.copy_timeline_for_discord();
+        }
+    }
+
+    fn copy_piece_for_discord(&mut self, ti: usize, i: usize) {
+        if self.job.is_some() {
+            return;
+        }
+        let (vt, vi) = self.export_piece_video(ti, i);
+        let p = self.tracks[vt].clips[vi].clone();
+        let limit_mb = if crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_copy_limit_mb) {
+            self.discord_copy_limit_mb
+        } else {
+            crate::discord::DEFAULT_LIMIT_MB
+        };
+        let cap = crate::discord::limit_bytes(limit_mb);
+        let intact = self.piece_intact_for_file_copy(&p);
+        if intact {
+            if let Ok(m) = std::fs::metadata(&p.path) {
+                if m.len() <= cap {
+                    self.set_message(Some(copy_feedback(crate::clipboard::copy_file(&p.path), p.path)));
+                    return;
+                }
+            }
+        }
+        let Some(edit) = self.edit_for_piece(vt, vi) else {
+            self.set_message(Some((
+                false,
+                tr!(
+                    "No se pudo preparar el video para exportar.",
+                    "Couldn't prepare the video for export.",
+                    "Não foi possível preparar o vídeo para exportação."
+                )
+                .into(),
+                None,
+            )));
+            return;
+        };
+        let mut sources = vec![p.path.clone()];
+        for c in &edit.cam_clips {
+            if !sources.contains(&c.path) {
+                sources.push(c.path.clone());
+            }
+        }
+        self.start_discord_size_export(&edit, limit_mb, sources);
+    }
+
+    pub(super) fn timeline_source_paths(&self) -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        for t in &self.tracks {
+            for c in &t.clips {
+                if !v.contains(&c.path) {
+                    v.push(c.path.clone());
+                }
+                if !library::is_cam(&c.path) {
+                    let cam = library::cam_pair(&c.path);
+                    if cam.exists() && !v.contains(&cam) {
+                        v.push(cam);
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// «Copiar para Discord» de la línea de tiempo entera (sin modificar piezas).
+    pub(super) fn copy_timeline_for_discord(&mut self) {
+        if self.job.is_some() || self.is_empty() {
+            return;
+        }
+        let edit = self.edit();
+        let limit_mb = if crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_copy_limit_mb) {
+            self.discord_copy_limit_mb
+        } else {
+            crate::discord::DEFAULT_LIMIT_MB
+        };
+        let cap = crate::discord::limit_bytes(limit_mb);
+        let d = ExportDialog {
+            name: format!("Clippy_discord_{}", file_stamp()),
+            dir: self.export_output_dir(),
+            height: self.prefs.export_height,
+            fps: self.prefs.export_fps,
+            quality: Quality::Recommended,
+            size_mb: clamp_size_mb(self.prefs.export_size_mb),
+        };
+        let Some(plan) = self.export_plan_for(&edit, &d) else {
+            self.set_message(Some((
+                false,
+                tr!("No hay video para exportar.", "There's no video to export.", "Não há vídeo para exportar.").into(),
+                None,
+            )));
+            return;
+        };
+        if plan.bytes as u64 <= cap {
+            if self.prefs.export_dir.is_none() {
+                self.prefs.export_dir = Some(tr!("Exportados", "Exports", "Exportados").into());
+                self.prefs.save();
+            }
+            self.pause();
+            self.set_message(None);
+            self.start_export(&edit, &d, &plan, Some(cap), self.timeline_source_paths());
+            return;
+        }
+        self.start_discord_size_export(&edit, limit_mb, self.timeline_source_paths());
+    }
+
+    fn start_discord_size_export(&mut self, edit: &media::Edit, limit_mb: u32, sources: Vec<PathBuf>) {
+        if self.prefs.export_dir.is_none() {
+            self.prefs.export_dir = Some(tr!("Exportados", "Exports", "Exportados").into());
+            self.prefs.save();
+        }
+        let cap = crate::discord::limit_bytes(limit_mb);
+        let target_mb = clamp_size_mb(limit_mb.saturating_sub(1));
+        let d = ExportDialog {
+            name: format!("Clippy_discord_{}", file_stamp()),
+            dir: self.export_output_dir(),
+            height: 0,
+            fps: 0,
+            quality: Quality::MaxSize,
+            size_mb: target_mb,
+        };
+        let Some(plan) = self.export_plan_for(edit, &d) else {
+            self.set_message(Some((
+                false,
+                tr!("No hay video para exportar.", "There's no video to export.", "Não há vídeo para exportar.").into(),
+                None,
+            )));
+            return;
+        };
+        self.pause();
+        self.set_message(None);
+        self.start_export(edit, &d, &plan, Some(cap), sources);
+    }
+
+    /// «Copiar para Discord»: al portapapeles si entra; si no, exporta «Por tamaño» sin tocar la línea de tiempo.
+    pub(super) fn copy_for_discord(&mut self, path: PathBuf) {
+        if self.job.is_some() {
+            return;
+        }
+        let limit_mb = if crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_copy_limit_mb) {
+            self.discord_copy_limit_mb
+        } else {
+            crate::discord::DEFAULT_LIMIT_MB
+        };
+        let cap = crate::discord::limit_bytes(limit_mb);
+        let file_len = match std::fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(_) => {
+                self.set_message(Some((
+                    false,
+                    tr!("No se pudo leer el archivo.", "Couldn't read the file.", "Não foi possível ler o arquivo.").into(),
+                    None,
+                )));
+                return;
+            }
+        };
+        if file_len <= cap {
+            self.set_message(Some(copy_feedback(crate::clipboard::copy_file(&path), path)));
+            return;
+        }
+        let Some(edit) = self.edit_for_paths(std::slice::from_ref(&path)) else {
+            self.set_message(Some((
+                false,
+                tr!(
+                    "No se pudo preparar el video para exportar.",
+                    "Couldn't prepare the video for export.",
+                    "Não foi possível preparar o vídeo para exportação."
+                )
+                .into(),
+                None,
+            )));
+            return;
+        };
+        self.start_discord_size_export(&edit, limit_mb, vec![path]);
+    }
+
+    /// Lo que va a salir con las opciones del diálogo (línea de tiempo actual).
+    fn export_plan(&self, d: &ExportDialog) -> Option<ExportPlan> {
+        self.export_plan_for(&self.edit(), d)
+    }
+
+    /// Plan de exportación para un `Edit` dado (línea de tiempo o armado aparte).
+    fn export_plan_for(&self, edit: &media::Edit, d: &ExportDialog) -> Option<ExportPlan> {
         let src = self.loader.probe(&edit.first_video()?.path)?;
         let total_s = (edit.len() as f64 / 1e7).max(0.1);
         let src_fps = src.fps().max(1.0);
@@ -361,7 +694,7 @@ impl EditorApp {
                                 .margin(egui::vec2(10.0, 7.0))
                                 .font(egui::FontId::proportional(14.0)),
                         );
-                        ui.label(RichText::new(".mp4").color(MUTED));
+                        ui.label(RichText::new(".mp4").color(muted()));
                     });
                     row(ui, tr!("Guardar en", "Save to", "Salvar em"), 170.0, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -372,7 +705,7 @@ impl EditorApp {
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(d.dir.display().to_string()).color(MUTED)).truncate());
+                                ui.add(egui::Label::new(RichText::new(d.dir.display().to_string()).color(muted())).truncate());
                             });
                         });
                     });
@@ -417,7 +750,7 @@ impl EditorApp {
                         row(ui, tr!("Tamaño máximo", "Maximum size", "Tamanho máximo"), 170.0, |ui| {
                             seg(ui, &mut d.size_mb, &SIZE_PRESETS.map(|mb| (mb, match mb { 10 => "10 MB", 20 => "20 MB", 25 => "25 MB", 50 => "50 MB", _ => "100 MB" })));
                             ui.add_space(8.0);
-                            ui.label(RichText::new(tr!("Otro", "Other", "Outro")).color(MUTED));
+                            ui.label(RichText::new(tr!("Otro", "Other", "Outro")).color(muted()));
                             let mut custom = d.size_mb as f64;
                             if ui.add(egui::DragValue::new(&mut custom).range(SIZE_MB_MIN as f64..=SIZE_MB_MAX as f64).speed(1.0).suffix(" MB")).changed() {
                                 d.size_mb = clamp_size_mb(custom.round() as u32);
@@ -433,9 +766,9 @@ impl EditorApp {
                                 format!("{}×{} · {:.0} fps · {:.1} Mbps · MP4 H.264", p.width, p.height, p.fps, p.bitrate as f64 / 1e6)
                             };
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format).family(bold()).color(TEXT));
+                                ui.label(RichText::new(format).family(bold()).color(text()));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("~{}", fmt_bytes(p.bytes))).family(bold()).size(16.0).color(TEXT));
+                                    ui.label(RichText::new(format!("~{}", fmt_bytes(p.bytes))).family(bold()).size(16.0).color(text()));
                                 });
                             });
                             let how = match p.copy {
@@ -468,7 +801,7 @@ impl EditorApp {
                                 }
                             };
                             let len = fmt_time((p.seconds * 1e7) as i64);
-                            ui.label(RichText::new(trf!("Duración {len} · {how}", "Duration {len} · {how}", "Duração {len} · {how}")).size(12.5).color(MUTED));
+                            ui.label(RichText::new(trf!("Duración {len} · {how}", "Duration {len} · {how}", "Duração {len} · {how}")).size(12.5).color(muted()));
                             if d.quality == Quality::MaxSize && p.size_wont_fit {
                                 ui.label(
                                     RichText::new(tr!(
@@ -477,7 +810,7 @@ impl EditorApp {
                                         "Nem em 480p e 30 fps este vídeo cabe nesse tamanho. Você ainda pode exportar, mas pode ficar maior que o limite."
                                     ))
                                         .size(12.5)
-                                        .color(DANGER),
+                                        .color(danger()),
                                 );
                             }
                             if d.quality == Quality::MaxSize && size_bitrate_low(clamp_size_mb(d.size_mb), p.seconds) {
@@ -488,7 +821,7 @@ impl EditorApp {
                                         "Com esse tamanho o bitrate fica abaixo de 300 kbps e a imagem vai ficar muito ruim. Você ainda pode exportar."
                                     ))
                                         .size(12.5)
-                                        .color(DANGER),
+                                        .color(danger()),
                                 );
                             }
                             if p.low_quality {
@@ -499,7 +832,7 @@ impl EditorApp {
                                         "Com esse tamanho a imagem vai ficar com pouca qualidade. Tente baixar a resolução ou os quadros por segundo."
                                     ))
                                         .size(12.5)
-                                        .color(DANGER),
+                                        .color(danger()),
                                 );
                             }
                         }
@@ -509,7 +842,7 @@ impl EditorApp {
                                 "There's no video to export: show a video track or add a clip.",
                                 "Não há vídeo para exportar: mostre uma faixa de vídeo ou adicione um clipe."
                             );
-                            ui.label(RichText::new(msg).color(DANGER));
+                            ui.label(RichText::new(msg).color(danger()));
                         }
                     });
                 });
@@ -525,7 +858,7 @@ impl EditorApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ok = plan.is_some() && !d.name.trim().is_empty();
-                    let r = ui.add_enabled_ui(ok, |ui| icon_button(ui, Glyph::Export, tr!("Exportar", "Export", "Exportar"), Kind::Primary, egui::vec2(130.0, 38.0))).inner;
+                    let r = ui.add_enabled_ui(ok, |ui| icon_button(ui, Glyph::Export, tr!("Exportar", "Export", "Exportar"), Kind::Secondary, egui::vec2(130.0, 38.0))).inner;
                     if r.clicked() {
                         action = 2;
                     }
@@ -545,7 +878,8 @@ impl EditorApp {
         if action == 2 || (enter && plan.is_some() && !d.name.trim().is_empty()) {
             if let Some(p) = plan {
                 self.remember_export(&d);
-                self.start_export(&d, &p);
+                let edit = self.edit();
+                self.start_export(&edit, &d, &p, None, Vec::new());
             }
             return;
         }
@@ -562,7 +896,7 @@ impl EditorApp {
         self.prefs.save();
     }
 
-    fn start_export(&mut self, d: &ExportDialog, plan: &ExportPlan) {
+    fn start_export(&mut self, edit: &media::Edit, d: &ExportDialog, plan: &ExportPlan, copy_limit: Option<u64>, sources: Vec<PathBuf>) {
         let clean = library::clean_name(&d.name);
         let _ = std::fs::create_dir_all(&d.dir); // la de Exportados no existe hasta la primera exportación
         let mut out = d.dir.join(format!("{clean}.mp4"));
@@ -571,7 +905,7 @@ impl EditorApp {
             out = d.dir.join(format!("{clean} ({n}).mp4"));
             n += 1;
         }
-        let edit = self.edit();
+        let edit = edit.clone();
         let target = (!plan.original).then_some(media::Target {
             height: if d.quality == Quality::MaxSize { plan.width.min(plan.height) } else { d.height },
             fps: if d.quality == Quality::MaxSize { plan.fps.round().max(1.0) as u32 } else { d.fps },
@@ -593,8 +927,10 @@ impl EditorApp {
                 ctx.request_repaint();
             });
         }
-        self.message = None;
-        self.job = Some(ExportJob { progress, out, size_cap });
+        if copy_limit.is_none() {
+            self.set_message(None);
+        }
+        self.job = Some(ExportJob { progress, out, size_cap, copy_limit, sources });
     }
 
     pub(super) fn poll_export(&mut self) {
@@ -602,6 +938,37 @@ impl EditorApp {
         let res = job.progress.result.lock().unwrap().take();
         match res {
             Some(Ok(mode)) => {
+                let job = self.job.take().unwrap();
+                if !job.sources.is_empty() {
+                    let source_bytes: u64 = job
+                        .sources
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                        .sum();
+                    if source_bytes > 0 {
+                        library::write_export_meta(&job.out, source_bytes);
+                    }
+                }
+                if let Some(cap) = job.copy_limit {
+                    let actual = std::fs::metadata(&job.out).map(|m| m.len()).unwrap_or(0);
+                    if actual <= cap {
+                        self.set_message(Some(copy_feedback(crate::clipboard::copy_file(&job.out), job.out)));
+                    } else {
+                        let mb = format!("{:.1}", actual as f64 / 1_000_000.0);
+                        let lim = format!("{:.0}", cap as f64 / 1_000_000.0);
+                        self.set_message(Some((
+                            false,
+                            trf!(
+                                "Exporté el video ({mb} MB) pero sigue siendo más grande que el límite de Discord ({lim} MB).",
+                                "Exported the video ({mb} MB) but it's still larger than Discord's limit ({lim} MB).",
+                                "Exportei o vídeo ({mb} MB), mas ainda é maior que o limite do Discord ({lim} MB)."
+                            ),
+                            Some(job.out),
+                        )));
+                    }
+                    self.request_scan();
+                    return;
+                }
                 let name = job.out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let over = job.size_cap.and_then(|(cap, mb)| {
                     let actual = std::fs::metadata(&job.out).ok()?.len();
@@ -614,12 +981,11 @@ impl EditorApp {
                         "Done: {name}, but it ended up at {size} MB and the limit was {mb} MB.",
                         "Pronto: {name}, mas ficou em {size} MB e o limite era {mb} MB."
                     );
-                    self.message = Some((false, msg, Some(job.out.clone())));
+                    self.set_message(Some((false, msg, Some(job.out))));
                 } else {
-                    self.message = Some((true, trf!("Listo: {name} ({mode})", "Done: {name} ({mode})", "Pronto: {name} ({mode})"), Some(job.out.clone())));
+                    self.set_message(Some((true, trf!("Listo: {name} ({mode})", "Done: {name} ({mode})", "Pronto: {name} ({mode})"), Some(job.out))));
                 }
-                self.job = None;
-                self.scan();
+                self.request_scan();
             }
             Some(Err(e)) => {
                 let canceled = job.progress.cancel.load(std::sync::atomic::Ordering::Relaxed);
@@ -628,7 +994,7 @@ impl EditorApp {
                 } else {
                     trf!("No se pudo exportar: {e}", "Couldn't export: {e}", "Não foi possível exportar: {e}")
                 };
-                self.message = Some((false, msg, None));
+                self.set_message(Some((false, msg, None)));
                 self.job = None;
             }
             None => self.ctx.request_repaint_after(Duration::from_millis(100)),
@@ -654,7 +1020,7 @@ fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)])
     match opts {
         [(only, label)] => {
             *v = *only;
-            ui.label(RichText::new(*label).color(TEXT));
+            ui.label(RichText::new(*label).color(text()));
         }
         _ => {
             seg(ui, v, opts);

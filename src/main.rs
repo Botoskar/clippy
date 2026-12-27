@@ -6,6 +6,7 @@ mod clipboard;
 mod config;
 #[cfg(feature = "devtools")]
 mod devtools;
+mod discord;
 mod editor;
 mod i18n;
 mod log;

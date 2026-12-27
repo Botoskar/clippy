@@ -1,25 +1,18 @@
 //! Barra de arriba y línea de tiempo: herramientas, pistas, marcadores y el clic derecho sobre un clip.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui::{self, Align, FontId, Layout, Pos2, Rangef, Rect, RichText, Sense, Vec2};
 
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
-use crate::ui_kit::window::open_folder;
 use super::shortcuts::Act;
 use super::shortcuts;
 use super::timeline::{Faded, TrackKind, Trimmed};
-use super::{EditorApp, HelpTab};
+use super::EditorApp;
 
 pub(super) const PAD: f32 = 16.0;
-
-/// Barra de arriba: ancho de la barra de progreso de la exportación y lo mínimo que tiene que quedar para leer el
-/// aviso al lado de sus botones.
-const PROGRESS_W: f32 = 240.0;
-const MESSAGE_MIN_W: f32 = 120.0;
 
 /// Columna de la izquierda, con el nombre y los botones de cada pista.
 pub(super) const GUTTER: f32 = 108.0;
@@ -139,97 +132,6 @@ pub(super) fn fmt_len(t: i64) -> String {
 }
 
 impl EditorApp {
-    pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
-        // El aviso ("Listo: …", un error) aparece con un fundido corto; al irse, se va de una.
-        let shown = self.job.is_none() && self.message.is_some();
-        let fade = ui.ctx().animate_bool_with_time_and_easing(egui::Id::new("message"), shown, if shown { T_FADE } else { 0.0 }, ease_out);
-        ui.horizontal_centered(|ui| {
-            app_mark(ui, 26.0);
-            ui.label(RichText::new("Clippy").family(bold()).size(18.0).color(TEXT));
-            ui.label(RichText::new("Editor").size(18.0).color(MUTED));
-            ui.add_space(24.0);
-            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                let tip = format!("{} ({})", tr!("Deshacer", "Undo", "Desfazer"), shortcuts::short(&self.prefs.keys, Act::Undo));
-                if icon_only_button(ui, Glyph::Undo, Kind::Ghost, &tip).clicked() {
-                    self.undo();
-                }
-            });
-            ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                let tip = format!("{} ({})", tr!("Rehacer", "Redo", "Refazer"), shortcuts::short(&self.prefs.keys, Act::Redo));
-                if icon_only_button(ui, Glyph::Redo, Kind::Ghost, &tip).clicked() {
-                    self.redo();
-                }
-            });
-            ui.add_space(8.0);
-            ui.add_enabled_ui(!self.is_blank(), |ui| {
-                let tip = format!(
-                    "{} ({})",
-                    tr!("Vaciar la línea de tiempo para empezar otra (se puede deshacer)", "Clear the timeline to start another one (can be undone)", "Esvaziar a linha do tempo para começar outra (dá para desfazer)"),
-                    shortcuts::short(&self.prefs.keys, Act::NewEdit)
-                );
-                if button(ui, tr!("Nueva edición", "New edit", "Nova edição"), Kind::Ghost).on_hover_text(tip).clicked() {
-                    self.new_edit();
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let tip = format!("{} ({})", tr!("Atajos y ayuda", "Shortcuts and help", "Atalhos e ajuda"), shortcuts::short(&self.prefs.keys, Act::Shortcuts));
-                if gear_button(ui).on_hover_text(tip).clicked() {
-                    self.open_help(HelpTab::Keys);
-                }
-                ui.add_space(6.0);
-                if let Some(job) = &self.job {
-                    let p = job.progress.get();
-                    if button(ui, tr!("Cancelar", "Cancel", "Cancelar"), Kind::Secondary).clicked() {
-                        job.progress.cancel.store(true, Ordering::Relaxed);
-                    }
-                    ui.add(
-                        egui::ProgressBar::new(p)
-                            .desired_width(PROGRESS_W.min(ui.available_width()))
-                            .desired_height(32.0)
-                            .rounding(6.0)
-                            .text(RichText::new(trf!("Exportando… {:.0}%", "Exporting… {:.0}%", "Exportando… {:.0}%", p * 100.0)).color(BLACK)),
-                    );
-                } else {
-                    let enabled = !self.is_empty();
-                    let r = ui.add_enabled_ui(enabled, |ui| icon_button(ui, Glyph::Export, tr!("Exportar video", "Export video", "Exportar vídeo"), Kind::Primary, egui::vec2(164.0, 36.0))).inner;
-                    if r.clicked() {
-                        self.export();
-                    }
-                    if !enabled {
-                        r.on_disabled_hover_text(tr!("Agregá al menos un clip a la línea de tiempo", "Add at least one clip to the timeline", "Adicione pelo menos um clipe à linha do tempo"));
-                    }
-                    if let Some((ok, msg, out)) = self.message.clone() {
-                        ui.add_space(8.0);
-                        ui.scope(|ui| {
-                            ui.multiply_opacity(fade);
-                            let (folder, watch, copy) = (tr!("Abrir carpeta", "Open folder", "Abrir pasta"), tr!("Ver video", "Watch video", "Ver vídeo"), tr!("Copiar archivo", "Copy file", "Copiar arquivo"));
-                            let gap = ui.spacing().item_spacing.x;
-                            let two = button_width(ui, Some(Glyph::Folder), folder) + button_width(ui, None, watch) + 2.0 * gap;
-                            let three = two + button_width(ui, None, copy) + gap;
-                            // En una ventana angosta se oculta primero "Copiar archivo"; si tampoco entran los otros dos, no se muestra ninguno.
-                            let show_two = out.is_some() && ui.available_width() - two >= MESSAGE_MIN_W;
-                            let show_copy = show_two && ui.available_width() - three >= MESSAGE_MIN_W;
-                            if let Some(out) = out.filter(|_| show_two) {
-                                if icon_button(ui, Glyph::Folder, folder, Kind::Secondary, Vec2::ZERO).clicked() {
-                                    if let Some(d) = out.parent() {
-                                        open_folder(d);
-                                    }
-                                }
-                                if button(ui, watch, Kind::Secondary).clicked() {
-                                    let _ = std::process::Command::new("explorer").arg(&out).spawn();
-                                }
-                                if show_copy && button(ui, copy, Kind::Secondary).clicked() {
-                                    self.message = Some(super::export::copy_feedback(crate::clipboard::copy_file(&out), out.clone()));
-                                }
-                            }
-                            ui.add(egui::Label::new(RichText::new(msg).color(if ok { TEXT } else { DANGER })).truncate());
-                        });
-                    }
-                }
-            });
-        });
-    }
-
     pub(super) fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         // Ocupar todo el panel: su fondo y su tamaño (el que se guarda al arrastrar el borde) son los de esto.
         ui.set_min_height(ui.available_height());
@@ -283,6 +185,15 @@ impl EditorApp {
                 if button(ui, tr!("Ajustar", "Fit", "Ajustar"), Kind::Ghost).on_hover_text(Act::ZoomFit.label()).clicked() {
                     self.run_action(Act::ZoomFit);
                 }
+                for (label, z) in [
+                    (tr!("1x", "1x", "1x"), 1.0_f32),
+                    (tr!("2x", "2x", "2x"), 2.0_f32),
+                    (tr!("4x", "4x", "4x"), 4.0_f32),
+                ] {
+                    if button(ui, label, Kind::Ghost).clicked() {
+                        self.zoom_to = Some((z, None));
+                    }
+                }
                 let tip = format!("{} ({})", tr!("Acercar", "Zoom in", "Aproximar"), shortcuts::short(&self.prefs.keys, Act::ZoomIn));
                 if icon_only_button(ui, Glyph::Plus, Kind::Ghost, &tip).clicked() {
                     self.run_action(Act::ZoomIn);
@@ -296,7 +207,7 @@ impl EditorApp {
                 if icon_only_button(ui, Glyph::Minus, Kind::Ghost, &tip).clicked() {
                     self.run_action(Act::ZoomOut);
                 }
-                ui.label(RichText::new("Zoom").size(13.0).color(MUTED));
+                ui.label(RichText::new("Zoom").size(13.0).color(muted()));
                 ui.add_space(8.0);
                 let magnet = self.prefs.magnet;
                 let key = shortcuts::short(&self.prefs.keys, Act::Magnet);
@@ -317,7 +228,7 @@ impl EditorApp {
             .rect;
             let time = format!("{}  /  {}", fmt_time(pos), fmt_time(total));
             let gap = ui.spacing().item_spacing.x;
-            let tw = ui.painter().layout_no_wrap(time.clone(), FontId::proportional(15.0), TEXT).size().x;
+            let tw = ui.painter().layout_no_wrap(time.clone(), FontId::proportional(15.0), text()).size().x;
             let (lo, hi) = (left.right() + gap, right.left() - gap);
             // Sin lugar para el tiempo (solo en una ventana más angosta que la mínima), queda reproducir solo.
             let show_time = hi - lo >= PLAY + PLAY_GAP + tw;
@@ -332,7 +243,7 @@ impl EditorApp {
                     }
                 });
                 if show_time {
-                    ui.label(RichText::new(time).size(15.0).color(TEXT));
+                    ui.label(RichText::new(time).size(15.0).color(text()));
                 }
             });
         });

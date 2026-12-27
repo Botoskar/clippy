@@ -52,9 +52,10 @@ pub enum Act {
     Import,
     Export,
     Shortcuts,
+    Find,
 }
 
-pub const ALL: [Act; 27] = [
+pub const ALL: [Act; 28] = [
     Act::PlayPause,
     Act::PrevFrame,
     Act::NextFrame,
@@ -82,6 +83,7 @@ pub const ALL: [Act; 27] = [
     Act::Import,
     Act::Export,
     Act::Shortcuts,
+    Act::Find,
 ];
 
 /// Grupos de la lista de atajos, en el idioma actual.
@@ -138,6 +140,7 @@ impl Act {
             Act::Import => "import",
             Act::Export => "export",
             Act::Shortcuts => "shortcuts",
+            Act::Find => "find",
         }
     }
 
@@ -170,6 +173,7 @@ impl Act {
             Act::Import => tr!("Importar videos", "Import videos", "Importar vídeos"),
             Act::Export => tr!("Exportar video", "Export video", "Exportar vídeo"),
             Act::Shortcuts => tr!("Ayuda y atajos", "Help and shortcuts", "Ajuda e atalhos"),
+            Act::Find => tr!("Buscar en la biblioteca", "Find in library", "Buscar na biblioteca"),
         }
     }
 
@@ -177,7 +181,7 @@ impl Act {
         groups()[match self {
             Act::PlayPause | Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ToStart | Act::ToEnd => 0,
             Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::CrossfadeNext | Act::Marker | Act::MuteClip | Act::Link | Act::SelectAll | Act::Magnet | Act::Undo | Act::Redo => 1,
-            Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen => 2,
+            Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen | Act::Find => 2,
             Act::NewEdit | Act::Import | Act::Export | Act::Shortcuts => 3,
         }]
     }
@@ -211,6 +215,7 @@ impl Act {
             Act::Import => k("I", true, false),
             Act::Export => k("E", true, false),
             Act::Shortcuts => k("F1", false, false),
+            Act::Find => k("F", true, false),
         }
     }
 
@@ -368,7 +373,7 @@ impl Editor {
     /// tecla nueva, que aplica `poll`.
     pub fn ui(&mut self, ui: &mut egui::Ui, keys: &Keys) {
         let draw_group = |ui: &mut egui::Ui, g: &str, this: &mut Self| {
-            ui.label(RichText::new(g).family(bold()).size(13.5).color(TEXT));
+            ui.label(RichText::new(g).family(bold()).size(13.5).color(text()));
             for a in ALL.iter().copied().filter(|a| a.group() == g) {
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
@@ -385,7 +390,7 @@ impl Editor {
                             this.note = None;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(a.label()).color(MUTED)).truncate());
+                            ui.add(egui::Label::new(RichText::new(a.label()).color(muted())).truncate());
                         });
                     });
                 });
@@ -400,7 +405,7 @@ impl Editor {
             draw_group(&mut cols[1], g[3], self);
         });
         if let Some(n) = &self.note {
-            ui.label(RichText::new(n).size(12.5).color(MUTED));
+            ui.label(RichText::new(n).size(12.5).color(muted()));
         }
     }
 }

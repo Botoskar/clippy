@@ -116,6 +116,21 @@ pub const MAX_MBPS: u32 = 150;
 /// Resoluciones del clip que se pueden elegir (lado corto en px; 0 = como el monitor).
 pub const RESOLUTIONS: [u32; 4] = [0, 1440, 1080, 720];
 
+/// Cadena sensible cifrada (DPAPI en base64). Su Debug nunca expone ni siquiera el blob.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretBlob(pub String);
+
+impl std::fmt::Debug for SecretBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            f.write_str("SecretBlob(empty)")
+        } else {
+            f.write_str("SecretBlob([redacted])")
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -172,6 +187,12 @@ pub struct Config {
     pub folder_mods: u32,
     /// Idioma de la interfaz ("auto" = el de Windows).
     pub language: Language,
+    /// Envío manual a Discord por webhook (apagado por defecto; nunca sube nada solo).
+    pub discord_enabled: bool,
+    /// URL del webhook cifrada con DPAPI (CurrentUser) en base64.
+    pub discord_webhook_dpapi: SecretBlob,
+    /// Límite de archivo para Discord en MB (20, 50 o 100).
+    pub discord_limit_mb: u32,
 }
 
 /// Atajos globales: funcionan en cualquier momento, incluso dentro del juego.
@@ -241,6 +262,9 @@ impl Default for Config {
             secondary_enabled: false,
             secondary_monitor: String::new(),
             secondary_fps: 30,
+            discord_enabled: false,
+            discord_webhook_dpapi: SecretBlob::default(),
+            discord_limit_mb: crate::discord::DEFAULT_LIMIT_MB,
         }
     }
 }
@@ -329,6 +353,23 @@ impl Config {
                 *vk = 0;
             }
         }
+        if !crate::discord::DISCORD_LIMITS_MB.contains(&self.discord_limit_mb) {
+            self.discord_limit_mb = crate::discord::DEFAULT_LIMIT_MB;
+        }
+    }
+
+    pub fn has_discord_webhook(&self) -> bool {
+        !self.discord_webhook_dpapi.0.is_empty()
+    }
+
+    /// Descifra y valida el webhook guardado (None si no hay ninguno configurado).
+    pub fn discord_webhook(&self) -> Result<Option<crate::discord::WebhookUrl>, String> {
+        if self.discord_webhook_dpapi.0.is_empty() {
+            return Ok(None);
+        }
+        let plain = crate::discord::unprotect(&self.discord_webhook_dpapi.0)?;
+        let url = crate::discord::WebhookUrl::parse(&plain).map_err(|e| e.user_message().to_string())?;
+        Ok(Some(url))
     }
 
     /// Tecla (vk, mods) de un atajo global; vk 0 = sin asignar.
@@ -428,6 +469,39 @@ pub fn config_mtime() -> Option<std::time::SystemTime> {
     std::fs::metadata(config_path()).and_then(|m| m.modified()).ok()
 }
 
+/// Firma (fecha de modificación + tamaño) de config.json para recarga en caliente en el editor.
+pub fn config_sig() -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(config_path()).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Firma (fecha de modificación + tamaño) del config.json ubicado en `path`.
+#[cfg(test)]
+pub fn config_sig_at(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Lee el config.json ubicado en `path` (sin aplicar el idioma al proceso).
+#[cfg(test)]
+pub fn load_at(path: &std::path::Path) -> Config {
+    let mut cfg: Config = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    cfg.sanitize();
+    cfg
+}
+
+/// Guarda `cfg` en el config.json ubicado en `path` (crea la carpeta si falta).
+#[cfg(test)]
+pub fn save_at(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(cfg).unwrap_or_default())
+}
+
 fn default_output_dir() -> PathBuf {
     unsafe {
         if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, HANDLE::default()) {
@@ -443,4 +517,87 @@ fn default_output_dir() -> PathBuf {
         .unwrap_or_default()
         .join("Videos")
         .join("Clippy")
+}
+
+#[cfg(test)]
+mod discord_config_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_legacy_json_compatibility() {
+        let def = Config::default();
+        assert!(!def.discord_enabled);
+        assert_eq!(def.discord_limit_mb, 20);
+        assert!(!def.has_discord_webhook());
+
+        // config.json viejo sin los campos de Discord debe cargar sin error y con Discord apagado.
+        let mut legacy: Config = serde_json::from_str(r#"{"enabled": true, "seconds": 30}"#).unwrap();
+        legacy.sanitize();
+        assert!(!legacy.discord_enabled);
+        assert_eq!(legacy.discord_limit_mb, 20);
+        assert!(!legacy.has_discord_webhook());
+
+        // Límite inválido se corrige al default (20).
+        let mut bad: Config = serde_json::from_str(r#"{"discord_limit_mb": 500}"#).unwrap();
+        bad.sanitize();
+        assert_eq!(bad.discord_limit_mb, 20);
+    }
+
+    #[test]
+    fn config_debug_and_json_never_contain_plaintext_token() {
+        let token = "SuperSecretToken_9876543210_ABCDEF";
+        let raw = format!("https://ptb.discord.com/api/webhooks/123456789012345678/{token}");
+        let mut c = Config::default();
+        c.discord_enabled = true;
+        c.discord_webhook_dpapi = SecretBlob(crate::discord::protect(&raw).unwrap());
+
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains(token), "Debug of Config must not contain token");
+        assert!(dbg.contains("[redacted]"));
+
+        let json = serde_json::to_string_pretty(&c).unwrap();
+        assert!(!json.contains(token), "Serialized config.json must not contain plaintext token");
+
+        let parsed = c.discord_webhook().unwrap().unwrap();
+        assert_eq!(parsed.host(), "discord.com");
+    }
+
+    #[test]
+    fn hot_reload_detects_discord_changes_in_config_json() {
+        // Ruta temporal propia y única: nunca toca el %APPDATA% real ni depende de variables de entorno.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "clippy-hot-reload-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut c1 = Config::default();
+        c1.discord_enabled = false;
+        save_at(&path, &c1).unwrap();
+        let sig1 = config_sig_at(&path);
+        assert!(sig1.is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut c2 = c1.clone();
+        c2.discord_enabled = true;
+        c2.discord_limit_mb = 50;
+        let raw = "https://discord.com/api/webhooks/123456789012345678/HotReloadToken_0123456789_XYZ";
+        c2.discord_webhook_dpapi = SecretBlob(crate::discord::protect(raw).unwrap());
+        save_at(&path, &c2).unwrap();
+        let sig2 = config_sig_at(&path);
+
+        assert_ne!(sig1, sig2, "config_sig must change after saving new Discord settings");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("HotReloadToken_0123456789_XYZ"), "temp config must not contain plaintext token");
+        let reloaded = load_at(&path);
+        assert!(reloaded.discord_enabled);
+        assert_eq!(reloaded.discord_limit_mb, 50);
+        assert!(reloaded.discord_webhook().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

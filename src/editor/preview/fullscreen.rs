@@ -92,10 +92,10 @@ impl EditorApp {
         // El ancho del tiempo más largo, así la barra no se mueve mientras cambian los números.
         let total = self.total();
         let font = FontId::proportional(15.0);
-        let widest = ui.painter().layout_no_wrap(format!("{0}  /  {0}", fmt_time(total)), font, TEXT).size().x;
+        let widest = ui.painter().layout_no_wrap(format!("{0}  /  {0}", fmt_time(total)), font, on_video()).size().x;
         let time = format!("{}  /  {}", fmt_time(self.pos()), fmt_time(total));
         ui.allocate_ui_with_layout(egui::vec2(widest, 40.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new(time).size(15.0).color(TEXT));
+            ui.label(RichText::new(time).size(15.0).color(on_video()));
         });
         let mut exit = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -148,18 +148,18 @@ impl EditorApp {
         p.rect_filled(track, h / 2.0, WHITE.gamma_multiply(0.3));
         p.rect_filled(Rect::from_min_max(track.min, Pos2::new(x, track.bottom())), h / 2.0, WHITE);
         for &m in &self.markers {
-            p.rect_filled(Rect::from_center_size(Pos2::new(x_at(m), track.center().y), egui::vec2(2.0, h + 6.0)), 1.0, MUTED);
+            p.rect_filled(Rect::from_center_size(Pos2::new(x_at(m), track.center().y), egui::vec2(2.0, h + 6.0)), 1.0, muted());
         }
         if hot {
             p.circle_filled(Pos2::new(x, track.center().y), 7.0, WHITE);
         }
         // El tiempo bajo el mouse, arriba de la barra.
         if let Some(hp) = resp.hover_pos().filter(|_| !down) {
-            let g = p.layout_no_wrap(fmt_time(t_at(hp.x)), FontId::proportional(13.0), TEXT);
+            let g = p.layout_no_wrap(fmt_time(t_at(hp.x)), FontId::proportional(13.0), on_video());
             let r = Rect::from_center_size(Pos2::new(hp.x, rect.top() - 6.0 - g.size().y / 2.0), g.size() + egui::vec2(12.0, 6.0));
             let r = r.translate(egui::vec2((rect.left() - r.left()).max(0.0) + (rect.right() - r.right()).min(0.0), 0.0));
             p.rect_filled(r, 4.0, BADGE);
-            p.galley(r.center() - g.size() / 2.0, g, TEXT);
+            p.galley(r.center() - g.size() / 2.0, g, on_video());
         }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

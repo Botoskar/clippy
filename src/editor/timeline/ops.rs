@@ -3,6 +3,144 @@ use std::path::{Path, PathBuf};
 
 use super::{Faded, Piece, Track, TrackKind, TrackRole, Trimmed, FREEZE_LEN, MAX_TRACKS, MIN_LEN, XFADE_LEN};
 use crate::editor::media::{self, Clip, Curve, Edit, Frame, Overlay, Ratio};
+
+/// Recorta una pieza de cámara a la intersección temporal con la pieza de video que se exporta.
+/// El video exportado empieza en 0; la cámara conserva `start` relativo a ese origen y el `src_in` del tramo visible.
+pub(in crate::editor) fn cam_clip_for_video_export(cp: &Piece, video: &Piece) -> Option<Clip> {
+    let (vs, ve) = (video.start, video.end());
+    let isect_start = cp.start.max(vs);
+    let isect_end = cp.end().min(ve);
+    let len = isect_end - isect_start;
+    if len < MIN_LEN {
+        return None;
+    }
+    let mut c = piece_to_clip(cp);
+    c.start = isect_start - vs;
+    c.len = len;
+    c.src_in = media::src_at(cp.start, cp.src_in, cp.speed, isect_start);
+    // El fundido original solo vale si ese borde de la cámara sigue entero.
+    if isect_start > cp.start {
+        c.fade.0 = 0;
+    }
+    if isect_end < cp.end() {
+        c.fade.1 = 0;
+    }
+    Some(c)
+}
+
+fn piece_to_clip(p: &Piece) -> Clip {
+    Clip {
+        id: p.id,
+        path: p.path.clone(),
+        start: p.start,
+        len: p.len,
+        src_in: p.src_in,
+        speed: p.speed,
+        fade: (p.fade_in, p.fade_out),
+        xfade: (0, 0),
+        gain: p.eff_gain(),
+        curves: p.curves,
+        frame: p.frame,
+    }
+}
+
+fn piece_to_clip_audio(p: &Piece, track_sounds: bool) -> Clip {
+    let mut c = piece_to_clip(p);
+    c.gain = if track_sounds { p.eff_gain() } else { 0.0 };
+    c
+}
+
+/// El export recorre la línea desde 0: la pieza exportada sola siempre empieza ahí.
+fn normalize_clip_start(mut c: Clip) -> Clip {
+    c.start = 0;
+    c
+}
+
+fn linked_audio_at<'a>(tracks: &'a [Track], p: &Piece) -> Option<(&'a Piece, usize)> {
+    if p.link == 0 {
+        return None;
+    }
+    for (ti, t) in tracks.iter().enumerate() {
+        if t.kind == TrackKind::Audio {
+            if let Some(j) = t.clips.iter().position(|c| c.link == p.link && c.start == p.start) {
+                return Some((&t.clips[j], ti));
+            }
+        }
+    }
+    None
+}
+
+/// Pieza de video que define la imagen al exportar (si se eligió el audio unido, va a su par).
+pub(in crate::editor) fn video_piece_ref(tracks: &[Track], ti: usize, i: usize) -> (usize, usize) {
+    if tracks[ti].kind == TrackKind::Video {
+        return (ti, i);
+    }
+    let p = &tracks[ti].clips[i];
+    if p.link == 0 {
+        return (ti, i);
+    }
+    for (tj, t) in tracks.iter().enumerate() {
+        if t.kind == TrackKind::Video {
+            if let Some(j) = t.clips.iter().position(|c| c.link == p.link && c.start == p.start) {
+                return (tj, j);
+            }
+        }
+    }
+    (ti, i)
+}
+
+fn cam_overlaps_video(tracks: &[Track], cam_ti: usize, p: &Piece) -> bool {
+    let t = &tracks[cam_ti];
+    if t.hidden || t.role != TrackRole::Camera {
+        return false;
+    }
+    let (vs, ve) = (p.start, p.end());
+    t.clips.iter().any(|c| c.start < ve && c.end() > vs)
+}
+
+fn cam_pieces_overlapping<'a>(tracks: &'a [Track], cam_ti: usize, p: &Piece) -> impl Iterator<Item = &'a Piece> {
+    let t = &tracks[cam_ti];
+    let (vs, ve) = (p.start, p.end());
+    t.clips
+        .iter()
+        .filter(move |c| !t.hidden && t.role == TrackRole::Camera && c.start < ve && c.end() > vs)
+}
+
+pub(in crate::editor) fn piece_copy_intact(
+    p: &Piece,
+    audio: Option<(&Piece, bool)>,
+    video_duration: i64,
+    audio_duration: Option<i64>,
+    source_has_audio: bool,
+    cam_visible: bool,
+    ratio_ok: bool,
+) -> bool {
+    if !p.frame.is_plain() || p.speed != 1.0 || p.fade_in != 0 || p.fade_out != 0 {
+        return false;
+    }
+    if p.src_in != 0 || p.len + MIN_LEN < video_duration || p.len > video_duration + MIN_LEN {
+        return false;
+    }
+    if cam_visible || !ratio_ok {
+        return false;
+    }
+    if source_has_audio {
+        let Some((ap, track_muted)) = audio else {
+            return false;
+        };
+        if track_muted || ap.muted || ap.gain != 1.0 || ap.fade_in != 0 || ap.fade_out != 0 || ap.speed != 1.0 {
+            return false;
+        }
+        let adur = audio_duration.unwrap_or(video_duration);
+        return ap.src_in == 0 && ap.len + MIN_LEN >= adur && ap.len <= adur + MIN_LEN;
+    }
+    true
+}
+
+#[allow(dead_code)]
+pub(in crate::editor) fn include_cam_in_piece_edit(tracks: &[Track], cam_ti: Option<usize>, p: &Piece) -> bool {
+    cam_ti.is_some_and(|ct| cam_overlaps_video(tracks, ct, p))
+}
 use crate::i18n::tr;
 use crate::editor::EditorApp;
 impl EditorApp {
@@ -27,6 +165,88 @@ impl EditorApp {
         };
         let a = pr.audio.is_some().then(|| Piece { curves: (Curve::Even, Curve::Even), ..p.clone() });
         Some((p, a))
+    }
+
+    /// Arma un `Edit` solo con los archivos `paths` (sin tocar la línea de tiempo). Sirve para exportar en
+    /// segundo plano (por ejemplo «Copiar para Discord»).
+    pub(in crate::editor) fn edit_for_paths(&self, paths: &[PathBuf]) -> Option<Edit> {
+        let mut e = Edit { ratio: None, cam: self.cam.clone(), ..Edit::default() };
+        let mut v = Vec::new();
+        let mut a = Vec::new();
+        let mut at = 0i64;
+        for path in paths {
+            let Some((p, au)) = self.clip_pieces(path, at) else { continue };
+            at = p.end();
+            v.push(piece_to_clip(&p));
+            if let Some(au) = au {
+                a.push(piece_to_clip(&au));
+            }
+        }
+        if v.is_empty() {
+            return None;
+        }
+        e.video.push(v);
+        if !a.is_empty() {
+            e.audio.push(a);
+        }
+        Some(e)
+    }
+
+    /// `Edit` que refleja una pieza de la línea de tiempo (recorte, velocidad, encuadre, audio unido).
+    pub(in crate::editor) fn edit_for_piece(&self, ti: usize, i: usize) -> Option<Edit> {
+        let (vt, vi) = video_piece_ref(&self.tracks, ti, i);
+        let p = &self.tracks[vt].clips[vi];
+        let mut e = Edit {
+            ratio: self.ratio,
+            cam: self.cam.clone(),
+            ..Edit::default()
+        };
+        let v = vec![normalize_clip_start(piece_to_clip(p))];
+        let mut a = Vec::new();
+        if p.link != 0 {
+            for t in &self.tracks {
+                if t.kind == TrackKind::Audio {
+                    if let Some(j) = t.clips.iter().position(|c| c.link == p.link && c.start == p.start) {
+                        a.push(normalize_clip_start(piece_to_clip_audio(&t.clips[j], t.sounds())));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(ct) = self.cam_track() {
+            let mut added = false;
+            for cp in cam_pieces_overlapping(&self.tracks, ct, p) {
+                if let Some(c) = cam_clip_for_video_export(cp, p) {
+                    e.cam_clips.push(c);
+                    added = true;
+                }
+            }
+            if added && e.cam.is_none() {
+                e.cam = Some(Overlay::new());
+            }
+        }
+        e.video.push(v);
+        if !a.is_empty() {
+            e.audio.push(a);
+        }
+        Some(e)
+    }
+
+    pub(in crate::editor) fn export_piece_video(&self, ti: usize, i: usize) -> (usize, usize) {
+        video_piece_ref(&self.tracks, ti, i)
+    }
+
+    /// Se puede copiar el `.mp4` tal cual (sin reexportar) si la pieza no lo alteró.
+    pub(in crate::editor) fn piece_intact_for_file_copy(&self, p: &Piece) -> bool {
+        let Some(pr) = self.loader.probe(&p.path) else {
+            return false;
+        };
+        let audio = linked_audio_at(&self.tracks, p).map(|(ap, ti)| (ap, self.tracks[ti].muted));
+        let audio_dur = audio.as_ref().and_then(|(ap, _)| self.loader.probe(&ap.path).map(|probe| probe.duration));
+        let source_has_audio = pr.audio.is_some();
+        let cam_visible = self.cam_track().is_some_and(|ct| cam_overlaps_video(&self.tracks, ct, p));
+        let ratio_ok = !self.ratio.is_some_and(|r| !media::same_shape((pr.width, pr.height), r));
+        piece_copy_intact(p, audio, pr.duration, audio_dur, source_has_audio, cam_visible, ratio_ok)
     }
 
     /// Agrega el clip al final de la primera pista de video, con su sonido unido en la primera de audio.
@@ -903,5 +1123,220 @@ impl EditorApp {
             e.cam = Some(Overlay::new());
         }
         e
+    }
+}
+
+#[cfg(test)]
+mod piece_edit_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample_video(start: i64, len: i64) -> Piece {
+        Piece {
+            id: 1,
+            path: PathBuf::from("clip.mp4"),
+            start,
+            len,
+            src_in: 0,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 10,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Linear, Curve::Linear),
+            frame: Frame::default(),
+        }
+    }
+
+    #[test]
+    fn piece_edit_normalizes_start_to_zero() {
+        let p = sample_video(100_000_000, 80_000_000);
+        let c = normalize_clip_start(piece_to_clip(&p));
+        assert_eq!(c.start, 0);
+        assert_eq!(c.len, 80_000_000);
+        assert_eq!(c.src_in, 0);
+    }
+
+    #[test]
+    fn hidden_cam_track_excludes_camera_from_piece_edit() {
+        let v = sample_video(0, 50_000_000);
+        let cam = Piece {
+            id: 2,
+            path: PathBuf::from("clip.cam.mp4"),
+            start: 0,
+            len: 50_000_000,
+            src_in: 0,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Even, Curve::Even),
+            frame: Frame::default(),
+        };
+        let mut cam_track = Track::new(3, TrackKind::Video);
+        cam_track.role = TrackRole::Camera;
+        cam_track.hidden = true;
+        cam_track.clips.push(cam);
+        let mut tracks = vec![Track::new(1, TrackKind::Video), cam_track];
+        assert!(!include_cam_in_piece_edit(&tracks, Some(1), &v));
+        tracks[1].hidden = false;
+        assert!(include_cam_in_piece_edit(&tracks, Some(1), &v));
+    }
+
+    #[test]
+    fn muted_or_gain_audio_blocks_intact_copy() {
+        let dur = 100_000_000;
+        let v = sample_video(0, dur);
+        let mut a = sample_video(0, dur);
+        a.path = PathBuf::from("clip.mp4");
+        let ok = |audio: Option<(&Piece, bool)>, src_audio: bool, cam: bool, ratio: bool| {
+            piece_copy_intact(&v, audio, dur, Some(dur), src_audio, cam, ratio)
+        };
+        assert!(ok(Some((&a, false)), true, false, true));
+        a.muted = true;
+        assert!(!ok(Some((&a, false)), true, false, true));
+        a.muted = false;
+        a.gain = 0.5;
+        assert!(!ok(Some((&a, false)), true, false, true));
+        a.gain = 1.0;
+        assert!(!ok(Some((&a, true)), true, false, true));
+    }
+
+    #[test]
+    fn piece_copy_intact_requires_linked_audio_when_source_has_audio() {
+        let dur = 100_000_000;
+        let v = sample_video(0, dur);
+        assert!(!piece_copy_intact(&v, None, dur, None, true, false, true));
+        let a = sample_video(0, dur);
+        assert!(piece_copy_intact(&v, Some((&a, false)), dur, Some(dur), true, false, true));
+    }
+
+    #[test]
+    fn piece_copy_intact_allows_no_audio_piece_when_source_is_silent() {
+        let dur = 100_000_000;
+        let v = sample_video(0, dur);
+        assert!(piece_copy_intact(&v, None, dur, None, false, false, true));
+    }
+
+    #[test]
+    fn piece_copy_intact_blocks_visible_camera() {
+        let dur = 100_000_000;
+        let v = sample_video(0, dur);
+        let a = sample_video(0, dur);
+        assert!(!piece_copy_intact(&v, Some((&a, false)), dur, Some(dur), true, true, true));
+    }
+
+    #[test]
+    fn piece_copy_intact_blocks_partial_camera_overlap() {
+        let dur = 100_000_000;
+        let v = sample_video(0, dur);
+        let a = sample_video(0, dur);
+        let mut tracks = vec![Track::new(1, TrackKind::Video)];
+        let mut cam_track = Track::new(2, TrackKind::Video);
+        cam_track.role = TrackRole::Camera;
+        cam_track.hidden = false;
+        cam_track.clips.push(Piece {
+            id: 3,
+            path: PathBuf::from("clip.cam.mp4"),
+            start: dur / 4,
+            len: dur / 2,
+            src_in: 0,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Even, Curve::Even),
+            frame: Frame::default(),
+        });
+        tracks.push(cam_track);
+        assert!(cam_overlaps_video(&tracks, 1, &v));
+        assert!(!piece_copy_intact(&v, Some((&a, false)), dur, Some(dur), true, true, true));
+    }
+
+    #[test]
+    fn piece_copy_intact_blocks_non_original_ratio() {
+        let dur = 100_000_000;
+        let v = sample_video(0, dur);
+        let a = sample_video(0, dur);
+        assert!(!piece_copy_intact(&v, Some((&a, false)), dur, Some(dur), true, false, false));
+    }
+
+    #[test]
+    fn piece_audio_clip_gain_respects_muted_track() {
+        let mut p = sample_video(0, 50_000_000);
+        assert_eq!(piece_to_clip_audio(&p, true).gain, 1.0);
+        assert_eq!(piece_to_clip_audio(&p, false).gain, 0.0);
+        p.gain = 0.75;
+        assert_eq!(piece_to_clip_audio(&p, true).gain, 0.75);
+        assert_eq!(piece_to_clip_audio(&p, false).gain, 0.0);
+        p.gain = 1.0;
+        p.muted = true;
+        assert_eq!(piece_to_clip_audio(&p, true).gain, 0.0);
+    }
+
+    fn cam_piece(start: i64, len: i64, src_in: i64) -> Piece {
+        Piece {
+            id: 2,
+            path: PathBuf::from("clip.cam.mp4"),
+            start,
+            len,
+            src_in,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Even, Curve::Even),
+            frame: Frame::default(),
+        }
+    }
+
+    #[test]
+    fn cam_export_trimmed_for_second_half_of_split_video() {
+        let dur = 100_000_000;
+        let video = sample_video(dur / 2, dur / 2);
+        let cam = cam_piece(0, dur, 0);
+        let mut cam = cam;
+        cam.fade_in = 5_000_000;
+        cam.fade_out = 5_000_000;
+        let c = cam_clip_for_video_export(&cam, &video).unwrap();
+        assert_eq!(c.start, 0);
+        assert_eq!(c.len, dur / 2);
+        assert_eq!(c.src_in, dur / 2);
+        assert_eq!(c.fade, (0, 5_000_000));
+    }
+
+    #[test]
+    fn cam_export_partial_overlap_offsets_start_and_src_in() {
+        let video = sample_video(20_000_000, 50_000_000);
+        let mut cam = cam_piece(0, 100_000_000, 1_000_000);
+        cam.speed = 2.0;
+        let c = cam_clip_for_video_export(&cam, &video).unwrap();
+        assert_eq!(c.start, 0);
+        assert_eq!(c.len, 50_000_000);
+        assert_eq!(c.src_in, media::src_at(cam.start, cam.src_in, cam.speed, 20_000_000));
+    }
+
+    #[test]
+    fn cam_export_late_camera_start_on_video_timeline() {
+        let video = sample_video(0, 60_000_000);
+        let cam = cam_piece(30_000_000, 40_000_000, 0);
+        let c = cam_clip_for_video_export(&cam, &video).unwrap();
+        assert_eq!(c.start, 30_000_000);
+        assert_eq!(c.len, 30_000_000);
+        assert_eq!(c.src_in, 0);
+    }
+
+    #[test]
+    fn cam_export_skips_intersection_shorter_than_min_len() {
+        let video = sample_video(0, 50_000_000);
+        let cam = cam_piece(0, MIN_LEN - 1, 0);
+        assert!(cam_clip_for_video_export(&cam, &video).is_none());
     }
 }

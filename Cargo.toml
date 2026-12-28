@@ -4,6 +4,11 @@ version = "0.8.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Clips instantáneos ultralivianos para Windows (captura y codificación 100% en GPU)"
+autobins = false
+
+[[bin]]
+name = "ClipEz"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

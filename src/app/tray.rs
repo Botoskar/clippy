@@ -89,7 +89,7 @@ pub fn run(background: bool) {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             &class,
-            w!("ClippyHost"),
+            w!("ClipEz"),
             WS_OVERLAPPED,
             0,
             0,
@@ -120,17 +120,17 @@ pub fn run(background: bool) {
         status::save(&app.status);
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| a.apply(cfg.clone(), true));
-        log("Clippy iniciado");
+        log("ClipEz iniciado");
         if first_run {
             let key = hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods);
             with_app(|a| {
                 let secs = fmt_secs(cfg.seconds);
                 a.balloon(
-                    tr!("Clippy está grabando", "Clippy is recording", "O Clippy está gravando"),
+                    tr!("ClipEz está grabando", "ClipEz is recording", "O ClipEz está gravando"),
                     &trf!(
-                        "Apretá {key} para guardar los últimos {secs}. Clippy queda acá, en la bandeja.",
-                        "Press {key} to save the last {secs}. Clippy stays here, in the tray.",
-                        "Aperte {key} para salvar os últimos {secs}. O Clippy fica aqui, na bandeja."
+                        "Apretá {key} para guardar los últimos {secs}. ClipEz queda acá, en la bandeja.",
+                        "Press {key} to save the last {secs}. ClipEz stays here, in the tray.",
+                        "Aperte {key} para salvar os últimos {secs}. O ClipEz fica aqui, na bandeja."
                     ),
                     false,
                 )
@@ -222,11 +222,11 @@ impl App {
 
     fn tip(&self) -> String {
         if let Some(e) = &self.status.error {
-            return trf!("Clippy · error: {e}", "Clippy · error: {e}", "Clippy · erro: {e}");
+            return trf!("ClipEz · error: {e}", "ClipEz · error: {e}", "ClipEz · erro: {e}");
         }
         if self.cfg.enabled {
             let (key, secs) = (hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods), fmt_secs(self.cfg.seconds));
-            let mut t = trf!("Clippy · grabando · {key} guarda {secs}", "Clippy · recording · {key} saves {secs}", "Clippy · gravando · {key} salva {secs}");
+            let mut t = trf!("ClipEz · grabando · {key} guarda {secs}", "ClipEz · recording · {key} saves {secs}", "ClipEz · gravando · {key} salva {secs}");
             if let Some(g) = &self.status.game {
                 t.push_str(&trf!(" · juego: {g}", " · game: {g}", " · jogo: {g}"));
             }
@@ -235,7 +235,7 @@ impl App {
             }
             t
         } else {
-            tr!("Clippy · pausado", "Clippy · paused", "Clippy · pausado").into()
+            tr!("ClipEz · pausado", "ClipEz · paused", "ClipEz · pausado").into()
         }
     }
 
@@ -365,7 +365,7 @@ impl App {
                 self.set_status(Status { hidden: hidden.clone(), ..self.status.clone() });
                 self.tray(NIM_MODIFY);
                 if let Some(why) = hidden.filter(|_| new) {
-                    self.balloon(tr!("Clippy no ve el juego", "Clippy can't see the game", "O Clippy não vê o jogo"), &why, true);
+                    self.balloon(tr!("ClipEz no ve el juego", "ClipEz can't see the game", "O ClipEz não vê o jogo"), &why, true);
                 }
             }
             Event::SaveFailed(e) => self.balloon(tr!("No se pudo guardar el clip", "Couldn't save the clip", "Não foi possível salvar o clipe"), &e, true),
@@ -376,7 +376,7 @@ impl App {
                 self.tray(NIM_MODIFY);
                 if new {
                     self.balloon(
-                        tr!("Clippy no puede grabar", "Clippy can't record", "O Clippy não consegue gravar"),
+                        tr!("ClipEz no puede grabar", "ClipEz can't record", "O ClipEz não consegue gravar"),
                         &trf!("{e}\nSe reintenta solo.", "{e}\nIt retries by itself.", "{e}\nEle tenta de novo sozinho."),
                         true,
                     );
@@ -431,7 +431,7 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING | check, ID_TOGGLE, &item(tr!("Grabando", "Recording", "Gravando")));
         let mic = with_app(|a| a.cfg.mic_audio).unwrap_or(false);
         let _ = AppendMenuW(menu, MF_STRING | if mic { MF_CHECKED } else { MF_UNCHECKED }, ID_MIC, &item(tr!("Micrófono", "Microphone", "Microfone")));
-        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &item(tr!("Abrir Clippy", "Open Clippy", "Abrir Clippy")));
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &item(tr!("Abrir ClipEz", "Open ClipEz", "Abrir ClipEz")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &item(tr!("Salir", "Quit", "Sair")));
 
@@ -529,7 +529,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some((v, _)) = update::available() {
                 with_app(|a| {
                     a.balloon(
-                        tr!("Hay una versión nueva de Clippy", "A new version of Clippy is out", "Há uma nova versão do Clippy"),
+                        tr!("Hay una versión nueva de ClipEz", "A new version of ClipEz is out", "Há uma nova versão do ClipEz"),
                         &trf!(
                             "La versión {v} está lista. Tocá acá para actualizar.",
                             "Version {v} is ready. Click here to update.",

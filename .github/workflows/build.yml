@@ -83,28 +83,28 @@ jobs:
       - name: Compilar
         run: cargo build --release --locked
 
-      - name: Preparar Clippy.exe
+      - name: Preparar ClipEz.exe
         shell: bash
         run: |
-          cp target/release/clippy.exe Clippy.exe
-          echo "Tamaño: $(stat -c %s Clippy.exe) bytes"
+          cp target/release/ClipEz.exe ClipEz.exe
+          echo "Tamaño: $(stat -c %s ClipEz.exe) bytes"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Clippy.exe
-          path: Clippy.exe
+          name: ClipEz.exe
+          path: ClipEz.exe
 
       # El exe con los modos de prueba (--test-soak para medir el rendimiento): solo como artefacto, nunca en el release.
       - name: Compilar con devtools
         shell: bash
         run: |
           cargo build --profile fast --locked --features devtools
-          cp target/fast/clippy.exe Clippy-devtools.exe
+          cp target/fast/ClipEz.exe ClipEz-devtools.exe
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Clippy-devtools.exe
-          path: Clippy-devtools.exe
+          name: ClipEz-devtools.exe
+          path: ClipEz-devtools.exe
 
       - name: Publicar el release
         if: inputs.publish && inputs.tag != ''
@@ -114,9 +114,9 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" Clippy.exe --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" ClipEz.exe --repo "$GITHUB_REPOSITORY" --clobber
           else
             # Como borrador: la app muestra el texto del release como novedades, así que nadie tiene que
             # verlo hasta que tenga texto (se publica a mano después de escribirlo).
-            gh release create "$TAG" Clippy.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Clippy ${TAG#v}" --notes "" --draft
+            gh release create "$TAG" ClipEz.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ClipEz ${TAG#v}" --notes "" --draft
           fi

@@ -6,16 +6,15 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
-/// Clip guardado: dos notas ascendentes agudas (Do6 -> Sol6), con su duración en segundos.
-const SAVED_NOTES: [(f32, f32); 2] = [(1046.5, 0.075), (1568.0, 0.130)];
+/// Sonido de clip guardado: el WAV aprobado, 0,18 s.
+static SAVED_WAV: &[u8] = include_bytes!("../../assets/clip-guardado.wav");
 /// Duración del sonido de guardado (100 ns), para silenciarlo en el audio grabado.
-pub const SAVED_LEN: i64 = ((SAVED_NOTES[0].1 + SAVED_NOTES[1].1) * 1e7) as i64;
+pub const SAVED_LEN: i64 = 1_800_000;
 /// Clip extendido (reach-back): tres notas ascendentes (Do6 -> Mi6 -> Sol6).
 const EXTENDED_NOTES: [(f32, f32); 3] = [(1046.5, 0.065), (1318.5, 0.065), (1568.0, 0.130)];
 /// Duración del sonido de clip extendido (100 ns), para silenciarlo en el audio grabado.
 pub const EXTENDED_LEN: i64 = ((EXTENDED_NOTES[0].1 + EXTENDED_NOTES[1].1 + EXTENDED_NOTES[2].1) * 1e7) as i64;
 
-static SAVED: OnceLock<Vec<u8>> = OnceLock::new();
 static EXTENDED: OnceLock<Vec<u8>> = OnceLock::new();
 static PAUSED: OnceLock<Vec<u8>> = OnceLock::new();
 static RESUMED: OnceLock<Vec<u8>> = OnceLock::new();
@@ -27,7 +26,7 @@ fn play(w: &'static [u8]) {
 }
 
 pub fn play_saved() {
-    play(SAVED.get_or_init(|| make(&SAVED_NOTES)));
+    play(SAVED_WAV);
 }
 
 pub fn play_extended() {
@@ -58,6 +57,11 @@ fn make(notes: &[(f32, f32)]) -> Vec<u8> {
             pcm.push((s * attack * decay * 0.30 * i16::MAX as f32) as i16);
         }
     }
+    wav(&pcm)
+}
+
+fn wav(pcm: &[i16]) -> Vec<u8> {
+    const RATE: u32 = 44_100;
     let data_len = (pcm.len() * 2) as u32;
     let mut v = Vec::with_capacity(44 + data_len as usize);
     v.extend_from_slice(b"RIFF");

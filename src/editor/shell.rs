@@ -200,7 +200,7 @@ impl EditorApp {
         }
         egui::popup::popup_below_widget(ui, resp.id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             ui.set_min_width(220.0);
-            if ui.button(tr!("Ajustes de Clippy", "Clippy settings", "Ajustes do Clippy")).clicked() {
+            if ui.button(tr!("Ajustes de ClipEz", "ClipEz settings", "Ajustes do ClipEz")).clicked() {
                 Mode::Settings.launch();
                 ui.close_menu();
             }

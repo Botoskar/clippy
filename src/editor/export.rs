@@ -229,7 +229,7 @@ impl EditorApp {
         }
         self.pause();
         self.export_dlg = Some(ExportDialog {
-            name: format!("Clippy_edit_{}", file_stamp()),
+            name: format!("ClipEz_edit_{}", file_stamp()),
             dir: self.export_output_dir(),
             height: self.prefs.export_height,
             fps: self.prefs.export_fps,
@@ -267,7 +267,7 @@ impl EditorApp {
             self.pause();
             let target_mb = clamp_size_mb(limit_mb.saturating_sub(1));
             self.export_dlg = Some(ExportDialog {
-                name: format!("Clippy_discord_{}", file_stamp()),
+                name: format!("ClipEz_discord_{}", file_stamp()),
                 dir: self.export_output_dir(),
                 height: self.prefs.export_height,
                 fps: self.prefs.export_fps,
@@ -475,7 +475,7 @@ impl EditorApp {
         };
         let cap = crate::discord::limit_bytes(limit_mb);
         let d = ExportDialog {
-            name: format!("Clippy_discord_{}", file_stamp()),
+            name: format!("ClipEz_discord_{}", file_stamp()),
             dir: self.export_output_dir(),
             height: self.prefs.export_height,
             fps: self.prefs.export_fps,
@@ -511,7 +511,7 @@ impl EditorApp {
         let cap = crate::discord::limit_bytes(limit_mb);
         let target_mb = clamp_size_mb(limit_mb.saturating_sub(1));
         let d = ExportDialog {
-            name: format!("Clippy_discord_{}", file_stamp()),
+            name: format!("ClipEz_discord_{}", file_stamp()),
             dir: self.export_output_dir(),
             height: 0,
             fps: 0,

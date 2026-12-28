@@ -232,10 +232,11 @@ fn fetch_latest() -> Result<(String, String, Option<String>)> {
     let r: Release = serde_json::from_slice(&body)?;
     let a = r
         .assets
-        .into_iter()
-        .find(|a| a.name.eq_ignore_ascii_case("Clippy.exe"))
-        .ok_or_else(|| anyhow!(tr!("la versión no tiene Clippy.exe", "the release has no Clippy.exe", "a versão não tem Clippy.exe")))?;
-    Ok((r.tag_name, a.browser_download_url, r.body))
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("ClipEz.exe"))
+        .or_else(|| r.assets.iter().find(|a| a.name.eq_ignore_ascii_case("Clippy.exe")))
+        .ok_or_else(|| anyhow!(tr!("la versión no tiene ClipEz.exe", "the release has no ClipEz.exe", "a versão não tem ClipEz.exe")))?;
+    Ok((r.tag_name, a.browser_download_url.clone(), r.body))
 }
 
 /// Donde queda la versión descargada hasta instalarla.

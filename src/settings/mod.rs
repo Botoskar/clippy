@@ -575,7 +575,7 @@ impl eframe::App for SettingsApp {
         self.news_modals(ctx);
         if self.confirm_quit {
             let mut quit = false;
-            let title = tr!("¿Salir de Clippy?", "Quit Clippy?", "Sair do Clippy?");
+            let title = tr!("¿Salir de ClipEz?", "Quit ClipEz?", "Sair do ClipEz?");
             let sub = tr!("Deja de grabar y se cierra todo.", "Recording stops and everything closes.", "A gravação para e tudo é fechado.");
             let x = modal(ctx, "quit", title, sub, 480.0, |ui| {
                 modal_body(ui, |ui| {
@@ -583,11 +583,11 @@ impl eframe::App for SettingsApp {
                         egui::Label::new(
                             RichText::new(tr!(
                                 "Se cierran el editor y esta ventana. Lo que todavía no guardaste como clip se pierde.\n\n\
-                                 Si solo querés cerrar la ventana, usá la X: Clippy sigue grabando en segundo plano.",
+                                 Si solo querés cerrar la ventana, usá la X: ClipEz sigue grabando en segundo plano.",
                                 "The editor and this window close. Anything you haven't saved as a clip is lost.\n\n\
-                                 If you only want to close the window, use the X: Clippy keeps recording in the background.",
+                                 If you only want to close the window, use the X: ClipEz keeps recording in the background.",
                                 "O editor e esta janela são fechados. O que você ainda não salvou como clipe se perde.\n\n\
-                                 Se quiser só fechar a janela, use o X: o Clippy continua gravando em segundo plano.",
+                                 Se quiser só fechar a janela, use o X: o ClipEz continua gravando em segundo plano.",
                             ))
                             .color(muted()),
                         )

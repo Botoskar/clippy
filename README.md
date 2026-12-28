@@ -1,4 +1,4 @@
-# Clippy
+# ClipEz
 
 Grabador de repeticiones instantáneas para Windows, ultraliviano: graba siempre en segundo plano
 (en RAM) y con una tecla (F9) guarda los últimos segundos como MP4. Todo el video pasa por la GPU
@@ -15,11 +15,11 @@ el actualizador automático.
 cargo build --release
 ```
 
-El exe queda en `target/release/clippy.exe`. Para publicar se renombra a `Clippy.exe`
-(el actualizador busca ese nombre exacto en el último release de `Botoskar/clippy`).
+El exe queda en `target/release/ClipEz.exe`. Para publicar se sube como `ClipEz.exe`
+(el actualizador busca ese nombre en el último release de `Botoskar/clippy`; si no está, acepta `Clippy.exe`).
 
 Para probar mientras desarrollás, con los modos de prueba sin ventana (no van en el exe publicado).
-Compila en segundos porque no usa LTO; queda en `target/fast/clippy.exe`:
+Compila en segundos porque no usa LTO; queda en `target/fast/ClipEz.exe`:
 
 ```bash
 cargo build --profile fast --features devtools
@@ -100,14 +100,14 @@ Todo en `%APPDATA%\Clippy`: `config.json`, `editor.json`, `session.json`, `libra
 
 1. Subir la versión en `Cargo.toml`.
 2. En GitHub → Actions → **Build** → *Run workflow*, con el tag (por ejemplo `v0.3.0`) y
-   "Publicar el release" tildado. El workflow compila y sube `Clippy.exe` al release de este repo
+   "Publicar el release" tildado. El workflow compila y sube `ClipEz.exe` al release de este repo
    (si no existe, lo crea como borrador). Sin tildarlo, igual compila y deja el exe como artefacto descargable.
-3. Escribir el texto del release para quien usa la app (Clippy lo muestra como novedades: títulos `#`,
+3. Escribir el texto del release para quien usa la app (ClipEz lo muestra como novedades: títulos `#`,
    viñetas `-` y párrafos, sin `**` ni comillas invertidas) y recién ahí publicarlo. Un release publicado
    sin texto no muestra novedades.
 
 ## Licencia
 
-[GPL-3.0-or-later](LICENSE). Podés usar, estudiar, cambiar y redistribuir Clippy; si distribuís una
-versión modificada, tiene que ser con su código y bajo la misma licencia. El nombre "Clippy" y su
+[GPL-3.0-or-later](LICENSE). Podés usar, estudiar, cambiar y redistribuir ClipEz; si distribuís una
+versión modificada, tiene que ser con su código y bajo la misma licencia. El nombre "ClipEz" y su
 ícono no se pueden usar para identificar versiones modificadas.

@@ -1,72 +1,63 @@
-// Dibujo de íconos sin dependencias (lo usa también build.rs para el ícono del .exe).
+// Dibujo de íconos (lo usa también build.rs para el ícono del .exe).
 #![allow(dead_code)]
 
-/// Ícono de estado (bandeja). RGBA sin premultiplicar.
-/// Grabando: disco blanco con punto negro. Pausado: anillo gris.
+/// Logo de la app, 256×256 RGBA sin premultiplicar. El recorte ya trae el fondo transparente.
+const LOGO: &[u8] = include_bytes!("../../assets/logo-256.rgba");
+const LOGO_SIZE: u32 = 256;
+
+/// Ícono de estado (bandeja). Grabando: el logo. Pausado: el mismo logo, más apagado.
 pub fn status_rgba(size: u32, on: bool) -> Vec<u8> {
-    let s = size as f32;
-    let c = s / 2.0;
-    let r_out = s * 0.46;
-    let border = (s / 16.0).max(1.0);
-    let r_dot = s * 0.17;
-    let mut v = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let d = dist(x, y, c);
-            let cov = |r: f32| (r - d + 0.5).clamp(0.0, 1.0);
-            let (lum, a) = if on {
-                let inner = cov(r_out - border);
-                let dot = cov(r_dot);
-                (20.0 + 225.0 * inner * (1.0 - dot), cov(r_out))
-            } else {
-                (150.0, cov(r_out) * (1.0 - cov(r_out - border * 2.0)))
-            };
-            put(&mut v, size, x, y, [lum as u8; 3], a);
+    let mut v = app_rgba(size);
+    if !on {
+        for px in v.as_chunks_mut::<4>().0 {
+            px[0] = (px[0] as u16 * 110 / 255) as u8;
+            px[1] = (px[1] as u16 * 110 / 255) as u8;
+            px[2] = (px[2] as u16 * 110 / 255) as u8;
         }
     }
     v
 }
 
-/// Ícono de la app: azulejo negro redondeado con el símbolo de grabación en blanco.
+/// Ícono de la app, escalado desde el logo.
 pub fn app_rgba(size: u32) -> Vec<u8> {
-    let s = size as f32;
-    let c = s / 2.0;
-    let radius = s * 0.22;
-    let half = s * 0.47;
-    let ring_out = s * 0.30;
-    let ring_in = s * 0.30 - (s * 0.065).max(1.2);
-    let dot = s * 0.15;
     let mut v = vec![0u8; (size * size * 4) as usize];
+    if size == 0 {
+        return v;
+    }
+    let scale = LOGO_SIZE as f32 / size as f32;
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5 - c;
-            let py = y as f32 + 0.5 - c;
-            // Distancia a un rectángulo redondeado.
-            let qx = (px.abs() - (half - radius)).max(0.0);
-            let qy = (py.abs() - (half - radius)).max(0.0);
-            let rd = (qx * qx + qy * qy).sqrt() - radius;
-            let tile = (0.5 - rd).clamp(0.0, 1.0);
-            let edge = (0.5 - (rd + (s / 64.0).max(1.0))).clamp(0.0, 1.0);
-            let d = (px * px + py * py).sqrt();
-            let cov = |r: f32| (r - d + 0.5).clamp(0.0, 1.0);
-            let white = (cov(ring_out) * (1.0 - cov(ring_in)) + cov(dot)).min(1.0);
-            // Borde sutil gris oscuro, fondo casi negro, símbolo blanco.
-            let base = 14.0 + (52.0 - 14.0) * (tile - edge).max(0.0);
-            let lum = base + (245.0 - base) * white;
-            put(&mut v, size, x, y, [lum as u8; 3], tile);
+            let sx = (x as f32 + 0.5) * scale - 0.5;
+            let sy = (y as f32 + 0.5) * scale - 0.5;
+            let px = sample(sx, sy);
+            let i = ((y * size + x) * 4) as usize;
+            v[i..i + 4].copy_from_slice(&px);
         }
     }
     v
 }
 
-fn dist(x: u32, y: u32, c: f32) -> f32 {
-    let dx = x as f32 + 0.5 - c;
-    let dy = y as f32 + 0.5 - c;
-    (dx * dx + dy * dy).sqrt()
+fn sample(x: f32, y: f32) -> [u8; 4] {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let p00 = texel(x0, y0);
+    let p10 = texel(x0 + 1, y0);
+    let p01 = texel(x0, y0 + 1);
+    let p11 = texel(x0 + 1, y0 + 1);
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
+        let bot = p01[c] as f32 * (1.0 - tx) + p11[c] as f32 * tx;
+        out[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
 }
 
-fn put(v: &mut [u8], size: u32, x: u32, y: u32, rgb: [u8; 3], a: f32) {
-    let i = ((y * size + x) * 4) as usize;
-    v[i..i + 3].copy_from_slice(&rgb);
-    v[i + 3] = (a * 255.0).round() as u8;
+fn texel(x: i32, y: i32) -> [u8; 4] {
+    let x = x.clamp(0, LOGO_SIZE as i32 - 1) as u32;
+    let y = y.clamp(0, LOGO_SIZE as i32 - 1) as u32;
+    let i = ((y * LOGO_SIZE + x) * 4) as usize;
+    [LOGO[i], LOGO[i + 1], LOGO[i + 2], LOGO[i + 3]]
 }

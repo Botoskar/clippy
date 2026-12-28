@@ -615,9 +615,9 @@ pub fn build_multipart_framing(boundary: &str, filename: &str) -> (Vec<u8>, Vec<
 /// Arma el JSON para el botón "Probar webhook": mensaje corto, sin archivo ni menciones.
 pub fn build_test_payload() -> Vec<u8> {
     let msg = tr!(
-        "Clippy: webhook conectado correctamente.",
-        "Clippy: webhook connected successfully.",
-        "Clippy: webhook conectado com sucesso."
+        "ClipEz: webhook conectado correctamente.",
+        "ClipEz: webhook connected successfully.",
+        "ClipEz: webhook conectado com sucesso."
     );
     serde_json::json!({
         "content": msg,

@@ -183,9 +183,9 @@ impl Why {
                 "{first} is keeping its window out of screen capture, so clips only have what's behind it. Restarting {g} usually fixes it."
             ),
             Why::Exclusive => format!(
-                "{first} is in exclusive full screen, so Windows doesn't show it to Clippy and clips only have the desktop. Set {g}'s display mode to borderless or windowed fullscreen."
+                "{first} is in exclusive full screen, so Windows doesn't show it to ClipEz and clips only have the desktop. Set {g}'s display mode to borderless or windowed fullscreen."
             ),
-            Why::Unknown => format!("Windows isn't showing {g} to Clippy, so clips only have the desktop. Clippy keeps trying by itself."),
+            Why::Unknown => format!("Windows isn't showing {g} to ClipEz, so clips only have the desktop. ClipEz keeps trying by itself."),
         }
     }
 }
@@ -238,7 +238,7 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(Cmd::Update(c)) => cfg = c,
                     Ok(Cmd::Save(_)) => {
-                        let m = tr!("Clippy no está grabando en este momento", "Clippy isn't recording right now", "O Clippy não está gravando agora");
+                        let m = tr!("ClipEz no está grabando en este momento", "ClipEz isn't recording right now", "O ClipEz não está gravando agora");
                         log(&format!("guardar: se descarta, {m}"));
                         notify(Event::SaveFailed(m.into()));
                     }
@@ -1408,8 +1408,8 @@ mod tests {
 
         assert_eq!(first.path().file_name().unwrap(), "VALORANT 1.mp4");
         assert_eq!(second.path().file_name().unwrap(), "VALORANT 2.mp4");
-        assert_eq!(no_game_1.path().file_name().unwrap(), "Clippy 1.mp4");
-        assert_eq!(no_game_2.path().file_name().unwrap(), "Clippy 2.mp4");
+        assert_eq!(no_game_1.path().file_name().unwrap(), "ClipEz 1.mp4");
+        assert_eq!(no_game_2.path().file_name().unwrap(), "ClipEz 2.mp4");
 
         drop((first, second, no_game_1, no_game_2));
         let _ = std::fs::remove_dir_all(&dir);

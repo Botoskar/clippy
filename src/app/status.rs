@@ -102,12 +102,12 @@ pub fn live_detail(state: LiveState, cfg: &Config, st: &Status, hotkey_label: im
         LiveState::Error => st
             .error
             .as_ref()
-            .map(|e| trf!("{e} Clippy vuelve a intentar solo.", "{e} Clippy keeps trying by itself.", "{e} O Clippy tenta de novo sozinho."))
+            .map(|e| trf!("{e} ClipEz vuelve a intentar solo.", "{e} ClipEz keeps trying by itself.", "{e} O ClipEz tenta de novo sozinho."))
             .unwrap_or_else(|| {
                 tr!(
-                    "Clippy vuelve a intentar solo.",
-                    "Clippy keeps trying by itself.",
-                    "O Clippy tenta de novo sozinho."
+                    "ClipEz vuelve a intentar solo.",
+                    "ClipEz keeps trying by itself.",
+                    "O ClipEz tenta de novo sozinho."
                 )
                 .to_string()
             }),

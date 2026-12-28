@@ -862,7 +862,10 @@ pub fn scan_all(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
 
 /// Export con prefijo Clippy cuando la carpeta de salida es la raíz de clips o está fuera de ella.
 pub fn is_clippy_export_stem(stem: &str) -> bool {
-    stem.starts_with("Clippy_edit_") || stem.starts_with("Clippy_discord_")
+    stem.starts_with("ClipEz_edit_")
+        || stem.starts_with("ClipEz_discord_")
+        || stem.starts_with("Clippy_edit_")
+        || stem.starts_with("Clippy_discord_")
 }
 
 /// Hay que listar solo `Clippy_edit_*` y `Clippy_discord_*` (carpeta de export = raíz de clips o ruta externa).
@@ -1443,7 +1446,7 @@ const NAME_MAX: usize = 80;
 const BAD_NAME: &str = "<>:\"/\\|?*";
 
 /// Nombre (sin extensión) del próximo clip de `game` en `dir`: el juego y un número que sigue al más alto que ya
-/// hay ahí, "VALORANT 4" después de "VALORANT 3". Sin juego, "Clippy 4".
+/// hay ahí, "VALORANT 4" después de "VALORANT 3". Sin juego, "ClipEz 4".
 pub fn next_stem(dir: &Path, game: Option<&str>) -> String {
     let who = game.map(clean_name).filter(|g| !g.is_empty()).unwrap_or_else(|| NO_GAME.into());
     let prefix = format!("{} ", who.to_lowercase());
@@ -1457,8 +1460,12 @@ pub fn next_stem(dir: &Path, game: Option<&str>) -> String {
     format!("{who} {}", last + 1)
 }
 
-/// Los clips sin juego se llaman "Clippy N".
-const NO_GAME: &str = "Clippy";
+/// Los clips sin juego se llaman "ClipEz N". Los de antes del cambio de nombre siguen como "Clippy N".
+const NO_GAME: &str = "ClipEz";
+
+fn nameless(who: &str) -> bool {
+    who == NO_GAME || who == "Clippy"
+}
 
 /// Título de un clip a partir de su nombre: "VALORANT_2026-11-15_23-38-30" -> "VALORANT · 15/11 · 23:38:30"
 /// (en inglés, "VALORANT · 11/15 · 23:38:30"). El juego no se repite si el clip está en la carpeta con su
@@ -1480,7 +1487,7 @@ pub fn pretty_name(p: &Path) -> String {
     let mut title = format!("{a}/{b} · {}:{}:{}", time[0], time[1], time[2]);
     let who = parts[..at].join(" ");
     let folder = p.parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().replace('_', " "));
-    if who != NO_GAME && folder.as_deref() != Some(who.as_str()) {
+    if !nameless(&who) && folder.as_deref() != Some(who.as_str()) {
         title = format!("{who} · {title}");
     }
     let extra = &parts[at + 2..];
@@ -1569,12 +1576,16 @@ mod tests {
         std::fs::write(root.join("random.mp4"), b"x").unwrap();
         std::fs::write(root.join("Clippy_edit_1.mp4"), b"x").unwrap();
         std::fs::write(root.join("Clippy_discord_2.mp4"), b"x").unwrap();
+        std::fs::write(root.join("ClipEz_edit_3.mp4"), b"x").unwrap();
+        std::fs::write(root.join("ClipEz_discord_4.mp4"), b"x").unwrap();
         assert!(export_scan_strict_filter(&root, &root));
         let listed = scan_exports(&root, &root);
         let names: Vec<_> = listed.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
-        assert_eq!(names.len(), 2);
+        assert_eq!(names.len(), 4);
         assert!(names.contains(&"Clippy_edit_1.mp4"));
         assert!(names.contains(&"Clippy_discord_2.mp4"));
+        assert!(names.contains(&"ClipEz_edit_3.mp4"));
+        assert!(names.contains(&"ClipEz_discord_4.mp4"));
 
         let sub = root.join("Exportados");
         std::fs::create_dir_all(&sub).unwrap();

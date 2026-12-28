@@ -1,4 +1,4 @@
-//! Íconos dibujados por código (sin archivos de recursos), monocromáticos.
+//! Ícono de la app (el logo) e ícono de la bandeja.
 
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};

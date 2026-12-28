@@ -103,10 +103,10 @@ impl Window {
 
     fn title_in(self, lang: Lang) -> &'static str {
         match (self, lang) {
-            (Window::Settings, _) => "Clippy",
-            (Window::Editor, Lang::Es) => "Editor de Clippy",
-            (Window::Editor, Lang::En) => "Clippy Editor",
-            (Window::Editor, Lang::Pt) => "Editor do Clippy",
+            (Window::Settings, _) => "ClipEz",
+            (Window::Editor, Lang::Es) => "Editor de ClipEz",
+            (Window::Editor, Lang::En) => "ClipEz Editor",
+            (Window::Editor, Lang::Pt) => "Editor do ClipEz",
         }
     }
 

@@ -109,6 +109,9 @@ struct SettingsApp {
     discord_test_note: Option<(bool, String)>,
     /// Códecs por hardware (se actualiza con «Volver a detectar»; si sale vacío, se conserva la lista anterior).
     detected_codecs: Vec<Codec>,
+    /// Lluvia de logos de Xaste (easter egg): overlay de 30 FPS con su propio reloj.
+    snow: crate::easter::logo_snow::LogoSnowSystem,
+    snow_time: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -176,6 +179,8 @@ impl SettingsApp {
                 }
                 v
             },
+            snow: crate::easter::logo_snow::LogoSnowSystem::new(),
+            snow_time: 0.0,
         };
         s.refresh_discord_masked();
         // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse.
@@ -484,6 +489,18 @@ impl SettingsApp {
         }
     }
 
+    fn draw_logo_snow(&mut self, ctx: &egui::Context) {
+        if !self.snow.show_logo_snow || !crate::easter::enabled() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let dt = if self.snow_time > 0.0 && now >= self.snow_time { (now - self.snow_time) as f32 } else { 0.0 };
+        self.snow_time = now;
+        let rect = ctx.screen_rect();
+        self.snow.update(dt, rect);
+        self.snow.paint(ctx, rect);
+    }
+
     fn capture_key(&mut self, ctx: &egui::Context) {
         let Some(slot) = self.capturing else { return };
         if let Some((vk, mods)) = keys::pressed_key() {
@@ -534,19 +551,16 @@ impl eframe::App for SettingsApp {
         self.capture_key(ctx);
         self.finish_update(ctx);
         self.finish_discord_test(ctx);
+        self.draw_logo_snow(ctx);
 
         egui::SidePanel::left("nav")
             .exact_width(260.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 18.0)))
-            .show(ctx, |ui| {
-                crate::easter::snow::paint(ui);
-                self.nav(ui);
-            });
+            .show(ctx, |ui| self.nav(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::symmetric(PAGE_MARGIN.x, 0.0)))
             .show(ctx, |ui| {
-                crate::easter::snow::paint(ui);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add_space(PAGE_MARGIN.y);
                     centered(ui, 860.0, |ui| {

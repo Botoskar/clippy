@@ -3,7 +3,7 @@
 //! La activación se guarda en un archivo aparte (`xaste.flag`) y no en `config.json`: así la ventana de
 //! Ajustes abierta no la pisa al cerrarse durante el reinicio.
 
-pub mod snow;
+pub mod logo_snow;
 pub mod splash;
 
 use std::path::PathBuf;

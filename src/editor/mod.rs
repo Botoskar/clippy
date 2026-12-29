@@ -203,6 +203,9 @@ struct EditorApp {
     main_running: bool,
     recorder: Status,
     banner_hidden: bool,
+    /// Lluvia de logos de Xaste (easter egg): overlay de 30 FPS con su propio reloj.
+    snow: crate::easter::logo_snow::LogoSnowSystem,
+    snow_time: f64,
 }
 
 impl eframe::App for EditorApp {
@@ -259,18 +262,12 @@ impl eframe::App for EditorApp {
             shell::View::Library => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 14.0)))
-                    .show(ctx, |ui| {
-                        crate::easter::snow::paint(ui);
-                        self.library_view(ui);
-                    });
+                    .show(ctx, |ui| self.library_view(ui));
             }
             shell::View::Outbox => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
-                    .show(ctx, |ui| {
-                        crate::easter::snow::paint(ui);
-                        self.outbox_view(ui);
-                    });
+                    .show(ctx, |ui| self.outbox_view(ui));
             }
             shell::View::Edit => {
                 let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
@@ -311,13 +308,11 @@ impl eframe::App for EditorApp {
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
-                    .show(ctx, |ui| {
-                        crate::easter::snow::paint(ui);
-                        self.preview(ui);
-                    });
+                    .show(ctx, |ui| self.preview(ui));
             }
         }
 
+        self.draw_logo_snow(ctx);
         self.library_drag(ctx);
         self.help_window(ctx);
         self.export_dialog(ctx);
@@ -332,6 +327,18 @@ impl eframe::App for EditorApp {
 }
 
 impl EditorApp {
+    fn draw_logo_snow(&mut self, ctx: &egui::Context) {
+        if !self.snow.show_logo_snow || !crate::easter::enabled() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let dt = if self.snow_time > 0.0 && now >= self.snow_time { (now - self.snow_time) as f32 } else { 0.0 };
+        self.snow_time = now;
+        let rect = ctx.screen_rect();
+        self.snow.update(dt, rect);
+        self.snow.paint(ctx, rect);
+    }
+
     pub(super) fn library_view(&mut self, ui: &mut egui::Ui) {
         library_view::draw(self, ui);
     }
@@ -446,6 +453,8 @@ impl EditorApp {
             main_running: find_tray().is_some(),
             recorder: status::load(),
             banner_hidden: false,
+            snow: crate::easter::logo_snow::LogoSnowSystem::new(),
+            snow_time: 0.0,
         };
         app.scan();
         let notice = app.restore_session();

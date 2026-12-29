@@ -4,6 +4,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::i18n::{tr, trf};
+use crate::ui::theme::CONTROL_HEIGHT;
 use crate::ui_kit::theme::*;
 use super::library;
 use super::media::{self, Frame, Overlay, Sizing, SPEED_MAX, SPEED_MIN, SCALE_MAX, SCALE_MIN};
@@ -18,6 +19,24 @@ pub(super) const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 pub(super) fn fmt_speed(s: f64) -> String {
     let t = format!("{s:.2}");
     format!("{}×", t.trim_end_matches('0').trim_end_matches('.'))
+}
+
+fn drag_field(ui: &mut egui::Ui, label: &str, value: &mut f64, speed: f64, range: Option<(f64, f64)>, suffix: &str, cell_w: f32) -> Option<egui::Response> {
+    let mut out = None;
+    ui.allocate_ui_with_layout(egui::vec2(cell_w, CONTROL_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.allocate_ui_with_layout(egui::vec2(40.0, CONTROL_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_width(40.0);
+            ui.add(egui::Label::new(RichText::new(label).size(12.0).color(muted())).truncate());
+        });
+        let mut dv = egui::DragValue::new(value).speed(speed).suffix(suffix);
+        if let Some((lo, hi)) = range {
+            dv = dv.range(lo..=hi);
+        }
+        let w = (cell_w - 44.0).max(50.0);
+        out = Some(ui.add_sized([w, CONTROL_HEIGHT - 4.0], dv));
+    });
+    out
 }
 
 /// El cambio de `r` empieza una edición, así que hay que guardar cómo estaba para deshacer: un arrastre entero (o
@@ -269,21 +288,24 @@ impl EditorApp {
 
     fn image_section(&mut self, ui: &mut egui::Ui, frame: Frame, path: &std::path::Path) {
         caption(ui, tr!("Imagen", "Picture", "Imagem"));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            if icon_button(ui, Glyph::Rotate, tr!("Girar", "Rotate", "Girar"), Kind::Secondary, egui::Vec2::ZERO)
+        let gap = 8.0_f32;
+        let cell = ((ui.available_width() - 2.0 * gap) / 3.0).floor().max(34.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let size = egui::vec2(cell, CONTROL_HEIGHT);
+            if crate::ui::widgets::glass_button(ui, Some(Glyph::Rotate), "", Kind::Secondary, size)
                 .on_hover_text(tr!("Girar un cuarto de vuelta a la derecha", "Rotate a quarter turn to the right", "Girar um quarto de volta para a direita"))
                 .clicked()
             {
                 self.edit_frame(|f| f.turns = (f.turns + 1) % 4);
             }
-            if icon_button(ui, Glyph::Flip, tr!("Espejo", "Mirror", "Espelhar"), Kind::Secondary, egui::Vec2::ZERO)
+            if crate::ui::widgets::glass_button(ui, Some(Glyph::Flip), "", Kind::Secondary, size)
                 .on_hover_text(tr!("Dar vuelta de izquierda a derecha", "Flip left to right", "Inverter da esquerda para a direita"))
                 .clicked()
             {
                 self.edit_frame(|f| f.flip = !f.flip);
             }
-            if icon_button(ui, Glyph::Crop, tr!("Recortar", "Crop", "Recortar"), Kind::Secondary, egui::Vec2::ZERO)
+            if crate::ui::widgets::glass_button(ui, Some(Glyph::Crop), "", Kind::Secondary, size)
                 .on_hover_text(tr!("Elegir qué parte de la imagen se ve", "Choose which part of the picture shows", "Escolher que parte da imagem aparece"))
                 .clicked()
             {
@@ -314,55 +336,58 @@ impl EditorApp {
         ui.push_id(("frame_size", id.unwrap_or(0)), |ui| {
             let mut ox = (f.safe_offset()[0] * cw) as f64;
             let mut oy = (f.safe_offset()[1] * ch) as f64;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                ui.label(tr!("X", "X", "X"));
-                let r = ui.add(egui::DragValue::new(&mut ox).speed(1.0).suffix(" px"));
-                if starts_edit(ui, &r) {
-                    self.push_undo();
-                }
-                if r.changed() && ox.is_finite() {
-                    // En f32 los píxeles de más no representan nada: no se aplica.
-                    let x = (ox as f32) / cw;
-                    if x.is_finite() {
-                        f.offset[0] = x;
-                        touched = true;
+            let inner_w = ui.available_width();
+            let cell_w = ((inner_w - 8.0) * 0.5).floor().max(80.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(r) = drag_field(ui, "X", &mut ox, 1.0, None, " px", cell_w) {
+                    if starts_edit(ui, &r) {
+                        self.push_undo();
+                    }
+                    if r.changed() && ox.is_finite() {
+                        // En f32 los píxeles de más no representan nada: no se aplica.
+                        let x = (ox as f32) / cw;
+                        if x.is_finite() {
+                            f.offset[0] = x;
+                            touched = true;
+                        }
                     }
                 }
-                ui.label(tr!("Y", "Y", "Y"));
-                let r = ui.add(egui::DragValue::new(&mut oy).speed(1.0).suffix(" px"));
-                if starts_edit(ui, &r) {
-                    self.push_undo();
-                }
-                if r.changed() && oy.is_finite() {
-                    let y = (oy as f32) / ch;
-                    if y.is_finite() {
-                        f.offset[1] = y;
-                        touched = true;
+                if let Some(r) = drag_field(ui, "Y", &mut oy, 1.0, None, " px", cell_w) {
+                    if starts_edit(ui, &r) {
+                        self.push_undo();
+                    }
+                    if r.changed() && oy.is_finite() {
+                        let y = (oy as f32) / ch;
+                        if y.is_finite() {
+                            f.offset[1] = y;
+                            touched = true;
+                        }
                     }
                 }
             });
+            ui.add_space(6.0);
             let mut pw = (f.safe_scale()[0] * 100.0) as f64;
             let mut ph = (f.safe_scale()[1] * 100.0) as f64;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                ui.label(tr!("Ancho", "Width", "Largura"));
-                let r = ui.add(egui::DragValue::new(&mut pw).speed(1.0).range((SCALE_MIN as f64 * 100.0)..=(SCALE_MAX as f64 * 100.0)).suffix(" %"));
-                if starts_edit(ui, &r) {
-                    self.push_undo();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(r) = drag_field(ui, tr!("Ancho", "Width", "Largura"), &mut pw, 1.0, Some((SCALE_MIN as f64 * 100.0, SCALE_MAX as f64 * 100.0)), " %", cell_w) {
+                    if starts_edit(ui, &r) {
+                        self.push_undo();
+                    }
+                    if r.changed() && pw.is_finite() {
+                        f.scale[0] = ((pw as f32) / 100.0).clamp(SCALE_MIN, SCALE_MAX);
+                        touched = true;
+                    }
                 }
-                if r.changed() && pw.is_finite() {
-                    f.scale[0] = ((pw as f32) / 100.0).clamp(SCALE_MIN, SCALE_MAX);
-                    touched = true;
-                }
-                ui.label(tr!("Alto", "Height", "Altura"));
-                let r = ui.add(egui::DragValue::new(&mut ph).speed(1.0).range((SCALE_MIN as f64 * 100.0)..=(SCALE_MAX as f64 * 100.0)).suffix(" %"));
-                if starts_edit(ui, &r) {
-                    self.push_undo();
-                }
-                if r.changed() && ph.is_finite() {
-                    f.scale[1] = ((ph as f32) / 100.0).clamp(SCALE_MIN, SCALE_MAX);
-                    touched = true;
+                if let Some(r) = drag_field(ui, tr!("Alto", "Height", "Altura"), &mut ph, 1.0, Some((SCALE_MIN as f64 * 100.0, SCALE_MAX as f64 * 100.0)), " %", cell_w) {
+                    if starts_edit(ui, &r) {
+                        self.push_undo();
+                    }
+                    if r.changed() && ph.is_finite() {
+                        f.scale[1] = ((ph as f32) / 100.0).clamp(SCALE_MIN, SCALE_MAX);
+                        touched = true;
+                    }
                 }
             });
         });
@@ -441,7 +466,7 @@ impl EditorApp {
                 );
             }
             let fits = plan.bytes as u64 <= cap;
-            let badge = if fits {
+            let badge_text = if fits {
                 trf!(
                     "Entra en Discord ({} MB)",
                     "Fits Discord ({} MB)",
@@ -455,7 +480,7 @@ impl EditorApp {
                     "Não cabe: exportação “Por tamanho” ao copiar"
                 )
             };
-            ui.label(RichText::new(badge).size(12.0).color(if fits { accent() } else { danger() }));
+            badge(ui, &badge_text, if fits { crate::ui::theme::tokens().success } else { danger() });
             if plan.low_quality {
                 ui.label(
                     RichText::new(trf!(
@@ -520,20 +545,27 @@ impl EditorApp {
     fn speed_section(&mut self, ui: &mut egui::Ui, speed: f64) {
         caption(ui, tr!("Velocidad", "Speed", "Velocidade"));
         let pick = (speed * 100.0).round() as u32;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            for &s in &SPEEDS {
-                let v = (s * 100.0).round() as u32;
-                let kind = if pick == v { Kind::Selected } else { Kind::Secondary };
-                if button(ui, &fmt_speed(s), kind).clicked() {
-                    self.push_undo();
-                    self.set_speed(s);
-                }
+        let gap = 6.0;
+        let cols = 4.0;
+        let cell = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor().max(44.0);
+        for (row_i, chunk) in SPEEDS.chunks(4).enumerate() {
+            if row_i > 0 {
+                ui.add_space(gap);
             }
-        });
-        ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &s in chunk {
+                    let v = (s * 100.0).round() as u32;
+                    let kind = if pick == v { Kind::Selected } else { Kind::Secondary };
+                    if button_sized(ui, &fmt_speed(s), kind, egui::vec2(cell, CONTROL_HEIGHT)).clicked() {
+                        self.push_undo();
+                        self.set_speed(s);
+                    }
+                }
+            });
+        }
+        ui.add_space(8.0);
         let mut s = speed;
-        ui.spacing_mut().slider_width = ui.available_width() - 70.0;
         let r = ui.add(egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX).logarithmic(true).custom_formatter(|v, _| fmt_speed(v)).custom_parser(|t| t.trim_end_matches('×').trim().replace(',', ".").parse().ok()));
         if starts_edit(ui, &r) {
             self.push_undo();
@@ -557,7 +589,8 @@ impl EditorApp {
         let p = &self.tracks[ta].clips[ia];
         let (mut on, mut vol) = (!p.muted, (p.gain * 100.0).round() as u32);
         let mut changed = false;
-        ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             let key = shortcuts::short(&self.prefs.keys, Act::MuteClip);
             let tip = if on { tr!("Silenciar", "Mute", "Silenciar") } else { tr!("Activar el sonido", "Unmute", "Ativar o som") };
             changed |= toggle(ui, &mut on).on_hover_text(format!("{tip} ({key})")).changed();
@@ -566,8 +599,7 @@ impl EditorApp {
         });
         let mut start = changed;
         ui.add_enabled_ui(on, |ui| {
-            ui.spacing_mut().slider_width = ui.available_width() - 70.0;
-            let r = ui.add(egui::Slider::new(&mut vol, 0..=200).suffix(" %"));
+            let r = crate::ui::widgets::glass_slider(ui, &mut vol, 0..=200, " %");
             changed |= r.changed();
             start |= starts_edit(ui, &r);
         });

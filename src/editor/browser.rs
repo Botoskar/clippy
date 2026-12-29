@@ -27,6 +27,10 @@ use super::EditorApp;
 const CARD_TEXT_H: f32 = 42.0;
 const GAP: f32 = 16.0;
 const ROW_GAP: f32 = 10.0;
+/// Aire vertical extra entre filas de tarjetas en el panel angosto de Editar.
+const PANEL_ROW_GAP: f32 = 26.0;
+/// Margen derecho limpio de la grilla central de Biblioteca.
+const GRID_RIGHT_INSET: f32 = 8.0;
 /// Radio del "+" de una tarjeta.
 const ADD_R: f32 = 13.0;
 /// Con el recuadro de selección a menos de esto del borde de arriba o de abajo, la lista se desplaza sola.
@@ -113,6 +117,7 @@ pub(super) struct Browser {
     pub(super) lib_sort: library::LibSort,
 }
 
+#[derive(Clone, Copy)]
 enum LibGridSource {
     Panel,
     Catalog,
@@ -169,8 +174,18 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     if dragged {
         ui.multiply_opacity(0.4);
     }
+    let tok = crate::ui::theme::tokens();
+    // Mientras se arrastra algo, el mouse no está "encima" de las tarjetas: no se marcan.
+    let hovered = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
+    let dt = crate::ui::motion::frame_dt(ui.ctx());
+    let hover = crate::ui::motion::animate_spring(ui.ctx(), resp.id.with("card_hover"), if hovered { 1.0 } else { 0.0 }, dt, crate::ui::motion::SpringPreset::Card);
+    let card_rad = tok.corner_radius_md.min(14.0);
     let p = ui.painter();
-    let mut shapes = vec![Shape::rect_filled(thumb, 6.0, control())];
+    let lift = 2.0 + 5.0 * hover;
+    let mut shapes = vec![
+        Shape::rect_filled(thumb.translate(egui::vec2(0.0, lift)), card_rad, Color32::from_rgba_unmultiplied(0, 0, 0, (28.0 + 44.0 * hover) as u8)),
+        Shape::rect_filled(thumb, card_rad, if hover > 0.2 { control_hover() } else { control() }),
+    ];
     match info.and_then(|i| i.cover.as_ref()) {
         Some(t) => shapes.push(Shape::image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
         // Copiándose, encima va cuánto falta.
@@ -197,12 +212,11 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         shapes.push(Shape::line(vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5), c + egui::vec2(4.5, -3.5)], Stroke::new(2.0_f32, BLACK)));
     }
     // Mientras se arrastra algo, el mouse no está "encima" de las tarjetas: no se marcan.
-    let hovered = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
     if selected {
-        shapes.push(Shape::rect_filled(thumb, 6.0, HOVER_DIM));
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, accent())));
+        shapes.push(Shape::rect_filled(thumb, card_rad, HOVER_DIM));
+        shapes.push(Shape::rect_stroke(thumb, card_rad, Stroke::new(2.0_f32, accent())));
     } else if hovered {
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, border())));
+        shapes.push(Shape::rect_stroke(thumb, card_rad, Stroke::new(tok.border_width.max(1.0), Color32::from_rgba_unmultiplied(tok.accent.r(), tok.accent.g(), tok.accent.b(), (120.0 * hover) as u8))));
     }
     // Copiándose a una carpeta: cuánto va, encima de la miniatura.
     if let Some(f) = copying {
@@ -225,13 +239,21 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     }
     let sub = one_line(p, sub, FontId::proportional(11.5), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, muted()));
+    // Hover con elevación/escala sutil por spring.
+    let scale = 1.0 + 0.022 * hover;
+    if (scale - 1.0).abs() > 0.0005 {
+        let tr = scale_about(rect.center(), scale);
+        for sh in &mut shapes {
+            sh.transform(tr);
+        }
+    }
     paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
     if let Some((pr, wave)) = wave_draw {
         draw_card_wave(p, wave, thumb, pr.duration);
     }
     if let (Some(r), Some(pr)) = (dur_badge, info.and_then(|i| i.probe.as_ref())) {
         let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
-        p.rect_filled(r, 4.0, BADGE);
+        p.rect_filled(r, tok.pill_radius.min(10.0), Color32::from_rgba_unmultiplied(0, 0, 0, 165));
         p.galley(r.min + egui::vec2(4.0, 2.0), g, WHITE);
     }
     let star_c = thumb.min + egui::vec2(10.0, 10.0);
@@ -450,7 +472,8 @@ impl EditorApp {
             }
         } else {
             let cells = library::build_catalog_cells(&self.catalog, &idx, self.browser.lib_sort);
-            let columns = library::grid_columns(ui.available_width(), 160.0, GAP);
+            let grid_w = (ui.available_width() - GRID_RIGHT_INSET).max(120.0);
+            let columns = library::grid_columns(grid_w, 160.0, GAP);
             let mut h = DefaultHasher::new();
             self.browser.query.hash(&mut h);
             self.browser.lib_sort.hash(&mut h);
@@ -679,9 +702,17 @@ impl EditorApp {
         let folders_owned = self.browser.folders.clone();
         let folders = &folders_owned;
         let columns = columns.max(1);
-        let w = ((ui.available_width() - GAP * (columns - 1) as f32) / columns as f32).floor();
+        let row_gap = match source {
+            LibGridSource::Panel => PANEL_ROW_GAP,
+            LibGridSource::Catalog => ROW_GAP,
+        };
+        let grid_w = match source {
+            LibGridSource::Panel => ui.available_width(),
+            LibGridSource::Catalog => (ui.available_width() - GRID_RIGHT_INSET).max(120.0),
+        };
+        let w = ((grid_w - GAP * (columns - 1) as f32) / columns as f32).floor();
         let card = egui::vec2(w, (w * 9.0 / 16.0).round() + CARD_TEXT_H);
-        let (layout, content_h) = library::layout_grid(cells, columns, card.x, card.y, GAP, ROW_GAP);
+        let (layout, content_h) = library::layout_grid(cells, columns, card.x, card.y, GAP, row_gap);
         let asset_slots = library::visible_asset_slots(cells);
         let used: HashSet<&Path> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.path.as_path())).collect();
         let mut sa = egui::ScrollArea::vertical().id_salt(scroll_salt).auto_shrink([false, false]).drag_to_scroll(false);

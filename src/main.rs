@@ -16,6 +16,7 @@ mod mf;
 mod perf;
 mod record;
 mod settings;
+mod ui;
 mod ui_kit;
 
 use app::mode::Mode;

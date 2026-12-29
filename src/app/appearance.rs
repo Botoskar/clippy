@@ -24,6 +24,8 @@ pub enum ThemeMode {
 pub struct UiPrefs {
   pub theme: ThemeMode,
   pub reduce_animations: bool,
+  pub surface_finish: crate::ui::theme::SurfaceFinish,
+  pub color_skin: crate::ui::theme::ColorSkin,
 }
 
 impl Default for UiPrefs {
@@ -31,6 +33,8 @@ impl Default for UiPrefs {
     Self {
       theme: ThemeMode::Dark,
       reduce_animations: false,
+      surface_finish: crate::ui::theme::SurfaceFinish::Liquid,
+      color_skin: crate::ui::theme::ColorSkin::Default,
     }
   }
 }
@@ -41,19 +45,6 @@ impl ThemeMode {
       ThemeMode::Dark => crate::i18n::tr!("Oscuro", "Dark", "Escuro"),
       ThemeMode::Light => crate::i18n::tr!("Claro", "Light", "Claro"),
       ThemeMode::System => crate::i18n::tr!("Sistema", "System", "Sistema"),
-    }
-  }
-}
-
-impl UiPrefs {
-  pub fn cycle(&self) -> Self {
-    Self {
-      theme: match self.theme {
-        ThemeMode::Dark => ThemeMode::Light,
-        ThemeMode::Light => ThemeMode::System,
-        ThemeMode::System => ThemeMode::Dark,
-      },
-      reduce_animations: self.reduce_animations,
     }
   }
 }
@@ -133,6 +124,8 @@ pub fn sync_system_theme(ctx: &egui::Context, prefs: &UiPrefs, last: &mut Option
 
 pub fn apply_appearance(ctx: &egui::Context, prefs: &UiPrefs) {
   let dark = resolve_dark(prefs.theme);
+  crate::ui::theme::set_active(dark, prefs.color_skin, prefs.surface_finish);
+  crate::ui::theme::apply_reduced_motion(prefs.reduce_animations);
   crate::ui_kit::theme::set_user_reduce_animations(prefs.reduce_animations);
   let egui_theme = match prefs.theme {
     ThemeMode::Dark => egui::ThemePreference::Dark,
@@ -188,10 +181,20 @@ mod tests {
     let prefs = UiPrefs {
       theme: ThemeMode::Light,
       reduce_animations: true,
+      surface_finish: crate::ui::theme::SurfaceFinish::Obsidian,
+      color_skin: crate::ui::theme::ColorSkin::Oxid,
     };
     save(&prefs);
     assert!(p.starts_with(std::env::temp_dir()));
     assert_eq!(load(), prefs);
     let _ = fs::remove_file(&p);
+  }
+
+  #[test]
+  fn legacy_ui_json_defaults_new_skin_and_finish() {
+    let prefs: UiPrefs = serde_json::from_str(r#"{"theme":"dark","reduce_animations":true}"#).unwrap();
+    assert!(prefs.reduce_animations);
+    assert_eq!(prefs.surface_finish, crate::ui::theme::SurfaceFinish::Liquid);
+    assert_eq!(prefs.color_skin, crate::ui::theme::ColorSkin::Default);
   }
 }

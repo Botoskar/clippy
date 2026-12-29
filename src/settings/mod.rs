@@ -21,12 +21,11 @@ use crate::ui_kit::window::{maximize_once, single_instance, window_options};
 mod news;
 mod pages;
 
-const LABEL_W: f32 = 168.0;
+use crate::ui::theme::{CONTENT_WIDTH, OUTER_MARGIN, ROW_GAP, SECTION_GAP, SIDEBAR_WIDTH};
+
+const LABEL_W: f32 = crate::ui::theme::LABEL_WIDTH;
 /// Tamaño mínimo de la ventana: entra en lo que deja maximizada una pantalla de 1366×768 al 125 % (1093×543).
 const MIN_SIZE: [f32; 2] = [760.0, 520.0];
-/// Aire alrededor del contenido de cada página. El de arriba y abajo va dentro de lo que se desplaza, así el
-/// contenido llega hasta el borde de la ventana en vez de cortarse antes.
-const PAGE_MARGIN: egui::Vec2 = egui::vec2(36.0, 28.0);
 /// Ayuda mientras se espera una tecla nueva (Inicio y Atajos).
 fn capture_hint() -> &'static str {
     tr!(
@@ -112,6 +111,9 @@ struct SettingsApp {
     /// Lluvia de logos de Xaste (easter egg): overlay de 30 FPS con su propio reloj.
     snow: crate::easter::logo_snow::LogoSnowSystem,
     snow_time: f64,
+    /// Transición suave entre páginas (fade + slide vertical).
+    page_anim: crate::ui::motion::SpringState,
+    prev_page: Page,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -181,6 +183,8 @@ impl SettingsApp {
             },
             snow: crate::easter::logo_snow::LogoSnowSystem::new(),
             snow_time: 0.0,
+            page_anim: crate::ui::motion::SpringState::with_preset(1.0, crate::ui::motion::SpringPreset::View),
+            prev_page: Page::Capture,
         };
         s.refresh_discord_masked();
         // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse.
@@ -552,19 +556,32 @@ impl eframe::App for SettingsApp {
         self.finish_update(ctx);
         self.finish_discord_test(ctx);
         self.draw_logo_snow(ctx);
+        crate::ui::theme::paint_ambient_backdrop(ctx, ctx.screen_rect());
+
+        // Transición entre páginas: fade + slide vertical de 8 px con spring suave.
+        if self.page != self.prev_page {
+            self.prev_page = self.page;
+            self.page_anim.snap(0.0);
+        }
+        self.page_anim.set_target(1.0);
+        let page_p = crate::ui::motion::smoothstep(self.page_anim.update(crate::ui::motion::frame_dt(ctx)).clamp(0.0, 1.0));
 
         egui::SidePanel::left("nav")
-            .exact_width(260.0)
+            .exact_width(SIDEBAR_WIDTH)
             .resizable(false)
-            .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 18.0)))
-            .show(ctx, |ui| self.nav(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::symmetric(PAGE_MARGIN.x, 0.0)))
+            .show_separator_line(false)
+            .frame(egui::Frame::none().inner_margin(Margin::same(OUTER_MARGIN)))
             .show(ctx, |ui| {
+                crate::ui::widgets::glass_card(ui, |ui| self.nav(ui));
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().inner_margin(Margin::same(OUTER_MARGIN)))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(0.35 + 0.65 * page_p);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(PAGE_MARGIN.y);
-                    centered(ui, 860.0, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    ui.add_space(ROW_GAP);
+                    centered(ui, CONTENT_WIDTH, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, ROW_GAP);
                         match self.page {
                             Page::Capture => self.capture_page(ui),
                             Page::Audio => self.audio_page(ui),
@@ -574,7 +591,7 @@ impl eframe::App for SettingsApp {
                             Page::Appearance => self.appearance_page(ui),
                         }
                     });
-                    ui.add_space(PAGE_MARGIN.y);
+                    ui.add_space(SECTION_GAP + OUTER_MARGIN);
                 });
             });
 

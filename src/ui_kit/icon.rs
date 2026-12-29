@@ -50,6 +50,11 @@ pub fn window_icon() -> eframe::egui::IconData {
     eframe::egui::IconData { rgba, width: 64, height: 64 }
 }
 
+/// Píxeles RGBA (64×64, pre-filtrados con Lanczos3) del logo de Botox para la UI.
+pub fn botox_rgba_source() -> &'static [u8] {
+    draw::BOTOX_64
+}
+
 /// Píxeles RGBA (256×256) del logo de Xaste, para dibujarlo en la interfaz.
 pub fn xaste_rgba_source() -> &'static [u8] {
     draw::XASTE

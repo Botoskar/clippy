@@ -10,6 +10,7 @@ use crate::editor::media::{Frame, Overlay, Ratio};
 use crate::editor::shortcuts::{self, Act};
 use crate::editor::EditorApp;
 use crate::i18n::{tr, trf};
+use crate::ui::theme::CONTROL_HEIGHT;
 use crate::ui_kit::theme::*;
 
 /// Proporciones de la barra de abajo que van como botón de 1 clic (las demás quedan en el menú).
@@ -441,28 +442,47 @@ impl EditorApp {
         self.frame_click_used = false;
     }
 
-    /// Barra de abajo: la proporción del lienzo y la pantalla completa. Si entra, 16:9, 9:16, 1:1 y 4:3 van como
-    /// botones de 1 clic y el menú guarda Original, 4:5 y 21:9; si no entra, queda el menú solo con todas.
+    /// Barra de abajo: controles de proporción centrados debajo del lienzo y pantalla completa a la derecha.
     fn ratio_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
-        let tip = format!("{} ({})", Act::Fullscreen.label(), shortcuts::short(&self.prefs.keys, Act::Fullscreen));
-        ui.add_enabled_ui(!self.is_empty(), |ui| {
-            if icon_only_button(ui, Glyph::Fullscreen, Kind::Secondary, &tip).clicked() {
+        let gap = 8.0_f32;
+        let tip_fs = format!("{} ({})", Act::Fullscreen.label(), shortcuts::short(&self.prefs.keys, Act::Fullscreen));
+        let fs_rect = Rect::from_center_size(
+            Pos2::new(bar.right() - ICON_BUTTON * 0.5, bar.center().y),
+            egui::vec2(ICON_BUTTON, CONTROL_HEIGHT),
+        );
+        let mut fs_ui = ui.new_child(egui::UiBuilder::new().max_rect(fs_rect).layout(Layout::left_to_right(Align::Center)));
+        fs_ui.add_enabled_ui(!self.is_empty(), |ui| {
+            if icon_only_button(ui, Glyph::Fullscreen, Kind::Secondary, &tip_fs).clicked() {
                 self.toggle_fullscreen();
             }
         });
+
         let current = RATIOS.iter().find(|r| r.0 == self.ratio).map_or("Original", |r| r.1);
         let quick_active = is_quick_ratio(self.ratio);
         let more = tr!("Más", "More", "Mais");
         let label = tr!("Proporción", "Aspect ratio", "Proporção");
-        // Lo que ocupan, de derecha a izquierda: pantalla completa, el menú (con su texto más largo posible), los 4
-        // botones, «Proporción» y los espacios entre ellos. Si no entra, se vuelve al menú solo.
-        let gap = ui.spacing().item_spacing.x;
         let label_w = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::PLACEHOLDER).size().x;
-        let quick_w: f32 = QUICK_RATIOS.iter().map(|(_, l)| button_width(&ui, None, l)).sum();
-        let menu_w = RATIOS.iter().filter(|(r, _)| !is_quick_ratio(*r)).map(|(_, l)| *l).chain([more]).map(|l| button_width(&ui, None, l)).fold(0.0, f32::max);
-        let needed = ICON_BUTTON + menu_w + quick_w + label_w + 6.0 * gap;
-        let compact = !ratio_buttons_fit(ui.available_width(), needed);
+        let quick_ws: Vec<f32> = QUICK_RATIOS.iter().map(|(_, l)| button_width(ui, None, l)).collect();
+        let quick_sum: f32 = quick_ws.iter().sum::<f32>() + gap * (QUICK_RATIOS.len().saturating_sub(1)) as f32;
+        let menu_w = RATIOS.iter().filter(|(r, _)| !is_quick_ratio(*r)).map(|(_, l)| *l).chain([more]).map(|l| button_width(ui, None, l)).fold(0.0, f32::max);
+        let avail = (bar.width() - 2.0 * (ICON_BUTTON + 12.0)).max(80.0);
+        let expanded = label_w + gap + quick_sum + gap + menu_w;
+        let compact = !ratio_buttons_fit(avail, expanded);
+        let group_w = (if compact { label_w + gap + menu_w } else { expanded }).min(bar.width());
+        let group_rect = Rect::from_center_size(bar.center(), egui::vec2(group_w, CONTROL_HEIGHT));
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(group_rect).layout(Layout::left_to_right(Align::Center)));
+        cui.spacing_mut().item_spacing.x = gap;
+        cui.label(RichText::new(label).size(13.0).color(muted()));
+        let mut pick = None;
+        if !compact {
+            for ((ratio, l), w) in QUICK_RATIOS.iter().zip(&quick_ws) {
+                let kind = if self.ratio == Some(*ratio) { Kind::Selected } else { Kind::Secondary };
+                let tip = trf!("{} de ancho por {} de alto", "{} wide by {} tall", "{} de largura por {} de altura", ratio.0, ratio.1);
+                if button_sized(&mut cui, l, kind, egui::vec2(*w, CONTROL_HEIGHT)).on_hover_text(tip).clicked() {
+                    pick = Some(Some(*ratio));
+                }
+            }
+        }
         let (text, kind) = if compact {
             (current, Kind::Secondary)
         } else if quick_active {
@@ -470,14 +490,14 @@ impl EditorApp {
         } else {
             (current, Kind::Selected)
         };
-        let r = button(&mut ui, text, kind).on_hover_text(tr!("Forma del video: horizontal, vertical, cuadrado…", "Video shape: landscape, portrait, square…", "Formato do vídeo: horizontal, vertical, quadrado…"));
-        let menu = ui.id().with("ratio_menu");
+        let r = button_sized(&mut cui, text, kind, egui::vec2(menu_w, CONTROL_HEIGHT))
+            .on_hover_text(tr!("Forma del video: horizontal, vertical, cuadrado…", "Video shape: landscape, portrait, square…", "Formato do vídeo: horizontal, vertical, quadrado…"));
+        let menu = cui.id().with("ratio_menu");
         if r.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(menu));
+            cui.memory_mut(|m| m.toggle_popup(menu));
         }
-        let mut pick = None;
         let first = self.edit().first_video().and_then(|c| self.loader.probe(&c.path)).map(|p| (p.width, p.height));
-        egui::popup_above_or_below_widget(&ui, menu, &r, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        egui::popup_above_or_below_widget(&cui, menu, &r, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(170.0);
             for (ratio, label) in RATIOS {
                 if !compact && is_quick_ratio(ratio) {
@@ -493,20 +513,9 @@ impl EditorApp {
                 }
             }
         });
-        if !compact {
-            // De derecha a izquierda: 4:3, 1:1, 9:16 y 16:9, así quedan en el orden de la lista.
-            for (ratio, label) in QUICK_RATIOS.iter().rev() {
-                let kind = if self.ratio == Some(*ratio) { Kind::Selected } else { Kind::Secondary };
-                let tip = trf!("{} de ancho por {} de alto", "{} wide by {} tall", "{} de largura por {} de altura", ratio.0, ratio.1);
-                if button(&mut ui, label, kind).on_hover_text(tip).clicked() {
-                    pick = Some(Some(*ratio));
-                }
-            }
-        }
         if let Some(r) = pick {
             self.set_ratio(r);
         }
-        ui.label(RichText::new(label).size(13.0).color(muted()));
     }
 }
 

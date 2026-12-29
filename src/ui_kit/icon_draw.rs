@@ -1,8 +1,12 @@
 // Dibujo de íconos (lo usa también build.rs para el ícono del .exe).
 #![allow(dead_code)]
 
-/// Logo de la app, 256×256 RGBA sin premultiplicar. El recorte ya trae el fondo transparente.
+/// Logo de ClipEz (el perro), 256×256 RGBA sin premultiplicar. El recorte ya trae el fondo transparente.
 pub const LOGO: &[u8] = include_bytes!("../../assets/logo-256.rgba");
+/// Logo de Botox, 256×256 RGBA sin premultiplicar (fondo transparente).
+pub const BOTOX: &[u8] = include_bytes!("../../assets/botox-256.rgba");
+/// Logo de Botox para UI chica: 64×64 RGBA pre-filtrado con Lanczos3 desde el original 2048×2048.
+pub const BOTOX_64: &[u8] = include_bytes!("../../assets/botox-64.rgba");
 /// Logo de Xaste (easter egg), 256×256 RGBA sin premultiplicar.
 pub const XASTE: &[u8] = include_bytes!("../../assets/xaste-256.rgba");
 pub const LOGO_SIZE: u32 = 256;

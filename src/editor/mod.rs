@@ -39,6 +39,8 @@ use crate::mf::Mf;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::watch::Watcher;
 use crate::ui_kit::window::{maximize_once, single_instance, window_options, DiskSpace};
+use crate::ui::theme::{OUTER_MARGIN, PANEL_GAP, SECTION_GAP, SHADOW_ALLOWANCE};
+
 use shortcuts::Act;
 use library::{Asset, Loader};
 use prefs::Prefs;
@@ -51,9 +53,9 @@ use browser::Browser;
 use media::Overlay;
 use preview::{CropEdit, FrameDrag, Fullscreen};
 
-/// Tamaño mínimo de la ventana: entran los paneles en su tamaño mínimo y la vista previa, y entra en lo que deja
-/// maximizada una pantalla de 1366×768 al 125 % (1093×543).
-const MIN_SIZE: [f32; 2] = [960.0, 540.0];
+/// Tamaño mínimo de la ventana: el editor entra en modo Biblioteca angosto (~780 px) y la vista
+/// de edición conserva los paneles mínimos. También entra maximizada en 1366×768 al 125 %.
+const MIN_SIZE: [f32; 2] = [780.0, 540.0];
 /// Los paneles se agrandan o achican arrastrando su borde, sin pasar de estos límites (y de un 45 % del
 /// ancho o un 60 % del alto de la ventana), así la vista previa nunca desaparece.
 const SIDE_MIN: f32 = 220.0;
@@ -206,6 +208,11 @@ struct EditorApp {
     /// Lluvia de logos de Xaste (easter egg): overlay de 30 FPS con su propio reloj.
     snow: crate::easter::logo_snow::LogoSnowSystem,
     snow_time: f64,
+    /// Popup del selector rápido de tema/skin/acabado.
+    style_popup: bool,
+    /// Transición entre vistas del editor.
+    view_anim: crate::ui::motion::SpringState,
+    prev_view: shell::View,
 }
 
 impl eframe::App for EditorApp {
@@ -215,7 +222,7 @@ impl eframe::App for EditorApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        crate::ui_kit::theme::bg().to_normalized_gamma_f32()
+        crate::ui::theme::tokens().bg_canvas.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -242,13 +249,23 @@ impl eframe::App for EditorApp {
         }
         let screen = ctx.screen_rect();
         let mut resized = false;
+        crate::ui::theme::paint_ambient_backdrop(ctx, screen);
+        if self.view != self.prev_view {
+            self.prev_view = self.view;
+            self.view_anim.snap(0.0);
+        }
+        self.view_anim.set_target(1.0);
+        let vp = self.view_anim.update(crate::ui::motion::frame_dt(ctx)).clamp(0.0, 1.0);
+        let v_op = 0.35 + 0.65 * vp;
 
         egui::TopBottomPanel::top("shell")
             .exact_height(shell::BAR_H)
-            .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::symmetric(18.0, 6.0)))
+            .show_separator_line(false)
+            .frame(egui::Frame::none().inner_margin(Margin { left: PANEL_GAP, right: PANEL_GAP, top: 8.0, bottom: 6.0 }))
             .show(ctx, |ui| self.shell_bar(ui));
         if self.banner_visible() {
             egui::TopBottomPanel::top("banner")
+                .show_separator_line(false)
                 .frame(egui::Frame::none().fill(Color32::TRANSPARENT).inner_margin(Margin::symmetric(14.0, 0.0)))
                 .show(ctx, |ui| self.shell_banner(ui));
         }
@@ -261,13 +278,24 @@ impl eframe::App for EditorApp {
         match self.view {
             shell::View::Library => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 14.0)))
-                    .show(ctx, |ui| self.library_view(ui));
+                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                    .show(ctx, |ui| {
+                        crate::ui::widgets::glass_card(ui, |ui| {
+                            ui.multiply_opacity(v_op);
+                            self.library_view(ui);
+                        });
+                    });
             }
             shell::View::Outbox => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
-                    .show(ctx, |ui| self.outbox_view(ui));
+                    .frame(egui::Frame::none().inner_margin(Margin::symmetric(OUTER_MARGIN, PANEL_GAP)))
+                    .show(ctx, |ui| {
+                        ui.multiply_opacity(v_op);
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            centered(ui, 1040.0, |ui| self.outbox_view(ui));
+                            ui.add_space(SECTION_GAP + SHADOW_ALLOWANCE);
+                        });
+                    });
             }
             shell::View::Edit => {
                 let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
@@ -275,8 +303,14 @@ impl eframe::App for EditorApp {
                     .resizable(true)
                     .default_height(self.prefs.timeline_h)
                     .height_range(timeline_min..=timeline_max)
-                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y)))
-                    .show(ctx, |ui| self.timeline_panel(ui))
+                    .show_separator_line(false)
+                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                    .show(ctx, |ui| {
+                        crate::ui::widgets::glass_card_padded(ui, Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y), |ui| {
+                            ui.multiply_opacity(v_op);
+                            self.timeline_panel(ui);
+                        });
+                    })
                     .response
                     .rect;
                 resized |= follow_panel_size(ctx, "timeline", &mut self.prefs.timeline_h, shown.height());
@@ -287,8 +321,14 @@ impl eframe::App for EditorApp {
                     .resizable(true)
                     .default_width(self.prefs.library_w)
                     .width_range(SIDE_MIN..=side_max(SIDE_MIN))
-                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 14.0)))
-                    .show(ctx, |ui| self.library_panel(ui))
+                    .show_separator_line(false)
+                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                    .show(ctx, |ui| {
+                        crate::ui::widgets::glass_card(ui, |ui| {
+                            ui.multiply_opacity(v_op);
+                            self.library_panel(ui);
+                        });
+                    })
                     .response
                     .rect;
                 resized |= follow_panel_size(ctx, "library", &mut self.prefs.library_w, shown.width());
@@ -297,9 +337,15 @@ impl eframe::App for EditorApp {
                     .resizable(true)
                     .default_width(self.prefs.props_w)
                     .width_range(SIDE_MIN..=side_max(shown.width()))
-                    .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(18.0, 14.0)))
+                    .show_separator_line(false)
+                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
                     // Con la ventana baja no entra todo: se desplaza.
-                    .show(ctx, |ui| egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| self.props_panel(ui)))
+                    .show(ctx, |ui| {
+                        crate::ui::widgets::glass_card(ui, |ui| {
+                            ui.multiply_opacity(v_op);
+                            egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| self.props_panel(ui));
+                        });
+                    })
                     .response
                     .rect;
                 resized |= follow_panel_size(ctx, "props", &mut self.prefs.props_w, shown.width());
@@ -307,12 +353,23 @@ impl eframe::App for EditorApp {
                     self.prefs.save();
                 }
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
-                    .show(ctx, |ui| self.preview(ui));
+                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                    .show(ctx, |ui| {
+                        crate::ui::widgets::glass_card(ui, |ui| {
+                            ui.multiply_opacity(v_op);
+                            // `preview()` dibuja sobre el área disponible sin reservar layout:
+                            // reservamos ese alto para que la tarjeta glass lo envuelva de verdad
+                            // y no colapse en una píldora vacía arriba del video.
+                            let full = ui.available_rect_before_wrap();
+                            self.preview(ui);
+                            ui.allocate_space(full.size());
+                        });
+                    });
             }
         }
 
         self.draw_logo_snow(ctx);
+        self.style_popup_panel(ctx);
         self.library_drag(ctx);
         self.help_window(ctx);
         self.export_dialog(ctx);
@@ -455,6 +512,9 @@ impl EditorApp {
             banner_hidden: false,
             snow: crate::easter::logo_snow::LogoSnowSystem::new(),
             snow_time: 0.0,
+            style_popup: false,
+            view_anim: crate::ui::motion::SpringState::with_preset(1.0, crate::ui::motion::SpringPreset::View),
+            prev_view: shell::View::Library,
         };
         app.scan();
         let notice = app.restore_session();

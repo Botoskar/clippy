@@ -18,8 +18,8 @@ pub(super) const RATIOS: [(Option<Ratio>, &str); 7] = [
 ];
 
 /// Alto de la barra de abajo de la vista previa y aire entre ella y la imagen.
-pub(super) const BAR_H: f32 = 34.0;
-pub(super) const BAR_GAP: f32 = 8.0;
+pub(super) const BAR_H: f32 = crate::ui::theme::CONTROL_HEIGHT;
+pub(super) const BAR_GAP: f32 = crate::ui::theme::ROW_GAP;
 /// Recortando: ancho de las formas del recorte, y lo mínimo que tienen que tener al lado de los botones para ir en el
 /// mismo renglón (si no, van en uno propio, arriba).
 pub(super) const CROP_SHAPES_W: f32 = 340.0;

@@ -1,10 +1,9 @@
 //! Vista Salida: exportaciones recientes, peso y acciones (copiar, ver, carpeta, Discord manual).
 
-use std::path::PathBuf;
-
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 
 use crate::i18n::{tr, trf};
+use crate::ui::theme::{CONTROL_HEIGHT, ROW_GAP, SECTION_GAP};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::open_folder;
 
@@ -21,13 +20,12 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.add_space(12.0);
             let dir = app.export_output_dir();
             let dir_txt = dir.display().to_string();
-            ui.label(
-                RichText::new(trf!("Carpeta: {}", "Folder: {}", "Pasta: {}", dir_txt))
-                    .size(12.0)
-                    .color(muted()),
+            ui.add(
+                egui::Label::new(RichText::new(trf!("Carpeta: {}", "Folder: {}", "Pasta: {}", dir_txt)).size(12.5).color(muted()))
+                    .truncate(),
             );
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         let cap = app.discord_copy_cap_bytes();
         let limit_mb = app.discord_copy_limit_mb;
         ui.label(
@@ -37,10 +35,10 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 "Limite do Discord nesta sessão: {} MB",
                 limit_mb
             ))
-            .size(12.0)
+            .size(12.5)
             .color(muted()),
         );
-        ui.add_space(10.0);
+        ui.add_space(SECTION_GAP);
 
         if app.outbox_assets.is_empty() {
             ui.vertical_centered(|ui| {
@@ -54,57 +52,87 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         "Quando exportar um clipe, ele vai aparecer aqui."
                     ))
                     .color(muted())
-                    .size(12.0),
+                    .size(12.5),
                 );
             });
             return;
         }
 
         let rows: Vec<Asset> = app.outbox_assets.clone();
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            for asset in &rows {
-                export_row(ui, app, asset, cap, limit_mb);
-                ui.add_space(6.0);
+        for (i, asset) in rows.iter().enumerate() {
+            crate::ui::widgets::glass_card(ui, |ui| export_row(ui, app, asset, cap, limit_mb));
+            if i + 1 < rows.len() {
+                ui.add_space(ROW_GAP);
             }
-        });
+        }
+        ui.add_space(ROW_GAP);
     });
 }
 
-fn export_row(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, cap: u64, limit_mb: u32) {
-    let fits = asset.size <= cap;
-    let thumb_h = (THUMB_W * 9.0 / 16.0).round();
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(THUMB_W, thumb_h), Sense::hover());
-        ui.painter().rect_filled(rect, 6.0, control());
-        app.loader.want_cover(&asset.path, (asset.size, asset.modified));
-        if let Some(t) = app.loader.info.lock().unwrap().get(&asset.path).and_then(|i| i.cover.as_ref()) {
-            ui.painter().image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-        }
-        ui.add_space(12.0);
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width().max(200.0));
-            ui.label(RichText::new(&asset.title).size(15.0).color(text()));
-            ui.add_space(4.0);
-            let size_txt = fmt_bytes(asset.size as f64);
-            ui.label(RichText::new(size_txt).size(13.0).color(muted()));
-            if let Some(src) = library::read_export_source_bytes(&asset.path) {
-                if src > asset.size {
-                    let pct = (1.0 - asset.size as f64 / src as f64) * 100.0;
-                    if pct >= 0.5 {
-                        let pct = format!("{pct:.0}");
-                        ui.label(
-                            RichText::new(trf!(
-                                "{pct}% más liviano que el original",
-                                "{pct}% lighter than the original",
-                                "{pct}% mais leve que o original"
-                            ))
-                            .size(12.0)
-                            .color(accent()),
-                        );
-                    }
-                }
-            }
-            let badge = if fits {
+#[derive(Clone, Copy)]
+enum OutboxAction {
+    Copy,
+    Watch,
+    Folder,
+    Discord,
+}
+
+fn action_items(app: &EditorApp, file_size: u64) -> Vec<(String, Option<Glyph>, OutboxAction)> {
+    let mb = (file_size as f64) / 1_000_000.0;
+    let size_mb = if mb >= 10.0 { format!("{mb:.0}") } else { format!("{mb:.1}") };
+    let copy_lbl = trf!(
+        "Copiar archivo de {} MB",
+        "Copy {} MB file",
+        "Copiar arquivo de {} MB",
+        size_mb
+    );
+    let mut items = vec![
+        (copy_lbl, None, OutboxAction::Copy),
+        (tr!("Ver video", "Watch video", "Ver vídeo").to_string(), None, OutboxAction::Watch),
+        (
+            tr!("Abrir carpeta", "Open folder", "Abrir pasta").to_string(),
+            Some(Glyph::Folder),
+            OutboxAction::Folder,
+        ),
+    ];
+    if app.cfg.discord_enabled {
+        items.push((
+            tr!("Enviar a Discord", "Send to Discord", "Enviar ao Discord").to_string(),
+            None,
+            OutboxAction::Discord,
+        ));
+    }
+    items
+}
+
+fn action_row_width(ui: &egui::Ui, items: &[(String, Option<Glyph>, OutboxAction)], gap: f32) -> f32 {
+    items.iter().map(|(label, glyph, _)| button_width(ui, *glyph, label)).sum::<f32>()
+        + gap * items.len().saturating_sub(1) as f32
+}
+
+fn export_thumb(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, thumb_h: f32, rad: f32, tok: &crate::ui::theme::ThemeTokens) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(THUMB_W, thumb_h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, rad, control());
+    app.loader.want_cover(&asset.path, (asset.size, asset.modified));
+    if let Some(t) = app.loader.info.lock().unwrap().get(&asset.path).and_then(|i| i.cover.as_ref()) {
+        p.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    }
+    p.rect_stroke(rect.shrink(0.5), rad, egui::Stroke::new(tok.border_width.max(1.0), tok.panel_stroke_bottom));
+}
+
+fn export_meta(ui: &mut egui::Ui, asset: &Asset, fits: bool, limit_mb: u32, tok: &crate::ui::theme::ThemeTokens) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add(
+            egui::Label::new(RichText::new(&asset.title).family(bold()).size(15.0).color(text()))
+                .truncate(),
+        )
+        .on_hover_text(&asset.title);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new(fmt_bytes(asset.size as f64)).size(13.0).color(muted()));
+            let badge_text = if fits {
                 trf!(
                     "Entra en Discord ({} MB)",
                     "Fits Discord ({} MB)",
@@ -119,37 +147,80 @@ fn export_row(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, cap: u64, l
                     limit_mb
                 )
             };
-            ui.label(RichText::new(badge).size(12.0).color(if fits { accent() } else { danger() }));
-            ui.add_space(8.0);
-            action_buttons(ui, app, asset.path.clone(), asset.size);
+            badge(ui, &badge_text, if fits { tok.success } else { danger() });
+            if let Some(src) = library::read_export_source_bytes(&asset.path) {
+                if src > asset.size {
+                    let pct = (1.0 - asset.size as f64 / src as f64) * 100.0;
+                    if pct >= 0.5 {
+                        badge(ui, &format!("{pct:.0}% {}", tr!("más liviano", "lighter", "mais leve")), accent());
+                    }
+                }
+            }
         });
     });
-    ui.separator();
 }
 
-fn action_buttons(ui: &mut egui::Ui, app: &mut EditorApp, path: PathBuf, file_size: u64) {
-    let mb = (file_size as f64) / 1_000_000.0;
-    let size_mb = if mb >= 10.0 { format!("{mb:.0}") } else { format!("{mb:.1}") };
-    let copy_lbl = trf!(
-        "Copiar archivo de {} MB",
-        "Copy {} MB file",
-        "Copiar arquivo de {} MB",
-        size_mb
-    );
-    ui.horizontal_wrapped(|ui| {
-        if button(ui, &copy_lbl, Kind::Secondary).clicked() {
-            app.set_message(Some(copy_feedback(crate::clipboard::copy_file(&path), path.clone())));
-        }
-        if button(ui, tr!("Ver video", "Watch video", "Ver vídeo"), Kind::Secondary).clicked() {
-            let _ = std::process::Command::new("explorer").arg(&path).spawn();
-        }
-        if icon_button(ui, Glyph::Folder, tr!("Abrir carpeta", "Open folder", "Abrir pasta"), Kind::Secondary, Vec2::ZERO).clicked() {
-            if let Some(d) = path.parent() {
-                open_folder(d);
+fn run_actions(
+    ui: &mut egui::Ui,
+    app: &mut EditorApp,
+    path: &std::path::Path,
+    items: &[(String, Option<Glyph>, OutboxAction)],
+) {
+    for (label, glyph, action) in items {
+        if crate::ui::widgets::glass_button(ui, *glyph, label, Kind::Secondary, Vec2::new(0.0, CONTROL_HEIGHT)).clicked() {
+            match action {
+                OutboxAction::Copy => app.set_message(Some(copy_feedback(crate::clipboard::copy_file(path), path.to_path_buf()))),
+                OutboxAction::Watch => {
+                    let _ = std::process::Command::new("explorer").arg(path).spawn();
+                }
+                OutboxAction::Folder => {
+                    if let Some(d) = path.parent() {
+                        open_folder(d);
+                    }
+                }
+                OutboxAction::Discord => app.start_discord_upload(path.to_path_buf(), false),
             }
         }
-        if app.cfg.discord_enabled && button(ui, tr!("Enviar a Discord", "Send to Discord", "Enviar ao Discord"), Kind::Secondary).clicked() {
-            app.start_discord_upload(path, false);
-        }
-    });
+    }
+}
+
+fn export_row(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, cap: u64, limit_mb: u32) {
+    let fits = asset.size <= cap;
+    let tok = crate::ui::theme::tokens();
+    let thumb_h = (THUMB_W * 9.0 / 16.0).round();
+    let rad = tok.corner_radius_md.min(12.0);
+    let inner_w = ui.available_width();
+    let gap = 16.0_f32;
+    let btn_gap = 8.0_f32;
+    let items = action_items(app, asset.size);
+    let actions_w = action_row_width(ui, &items, btn_gap);
+    // Si entra, miniatura a la izquierda, texto centrado y acciones en una sola fila a la derecha:
+    // la tarjeta queda equilibrada y ocupa todo el ancho. Si no, las acciones bajan a su propia fila.
+    let meta_min = 220.0;
+    let inline = inner_w >= THUMB_W + gap * 2.0 + meta_min + actions_w;
+    if inline {
+        ui.allocate_ui_with_layout(egui::vec2(inner_w, thumb_h), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            export_thumb(ui, app, asset, thumb_h, rad, &tok);
+            let meta_w = (inner_w - THUMB_W - gap * 2.0 - actions_w).max(120.0);
+            ui.allocate_ui_with_layout(egui::vec2(meta_w, thumb_h), Layout::left_to_right(Align::Center), |ui| {
+                export_meta(ui, asset, fits, limit_mb, &tok);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(actions_w, thumb_h), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = btn_gap;
+                run_actions(ui, app, &asset.path, &items);
+            });
+        });
+    } else {
+        ui.allocate_ui_with_layout(egui::vec2(inner_w, thumb_h), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            export_thumb(ui, app, asset, thumb_h, rad, &tok);
+            export_meta(ui, asset, fits, limit_mb, &tok);
+        });
+        ui.add_space(ROW_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = btn_gap;
+            run_actions(ui, app, &asset.path, &items);
+        });
+    }
 }

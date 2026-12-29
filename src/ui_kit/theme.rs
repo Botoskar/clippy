@@ -2,9 +2,6 @@
 //! Los botones se dibujan a mano para que el texto quede siempre centrado.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
-
 use std::sync::Arc;
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
@@ -12,6 +9,7 @@ use eframe::egui::{self, Align, Color32, CursorIcon, FontFamily, FontId, Galley,
 use eframe::egui::emath::TSTransform;
 
 use crate::i18n::tr;
+use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP, SECTION_GAP};
 
 /// Colores semánticos del tema oscuro (Clippy solo usa este tema hasta la fase de tema claro).
 pub mod colors {
@@ -20,226 +18,129 @@ pub mod colors {
 
     use eframe::egui::Color32;
 
-    pub(crate) mod dark {
-    pub const BG: (u8, u8, u8) = (10, 10, 10);
-    pub const CARD: (u8, u8, u8) = (18, 18, 18);
-    pub const HERO: (u8, u8, u8) = (22, 22, 22);
-    pub const MODAL_FOOTER: (u8, u8, u8) = (14, 14, 14);
-    pub const KEYCAP_BODY: (u8, u8, u8) = (20, 20, 20);
-    pub const KEYCAP_FACE_LO: (u8, u8, u8) = (34, 34, 34);
-    pub const KEYCAP_FACE_HI: (u8, u8, u8) = (42, 42, 42);
-    pub const KEYCAP_EDGE_LO: (u8, u8, u8) = (58, 58, 58);
-    pub const KEYCAP_EDGE_HI: (u8, u8, u8) = (90, 90, 90);
-    pub const APP_MARK: (u8, u8, u8) = (28, 28, 28);
-    pub const LINE: (u8, u8, u8) = (38, 38, 38);
-    pub const CONTROL: (u8, u8, u8) = (32, 32, 32);
-    pub const CONTROL_HOVER: (u8, u8, u8) = (48, 48, 48);
-    pub const TEXT: (u8, u8, u8) = (245, 245, 245);
-    pub const MUTED: (u8, u8, u8) = (140, 140, 140);
-    pub const STRONG: (u8, u8, u8) = (250, 250, 250);
-    pub const ON_STRONG: (u8, u8, u8) = (10, 10, 10);
-    pub const ACCENT: (u8, u8, u8) = (96, 165, 255);
-    #[allow(dead_code)] // S2+: indicador grabando / avisos.
-    pub const LIVE: (u8, u8, u8) = (235, 85, 85);
-    #[allow(dead_code)]
-    pub const WARN: (u8, u8, u8) = (230, 180, 70);
-    pub const DANGER: (u8, u8, u8) = (235, 110, 110);
-    pub const DANGER_BORDER: (u8, u8, u8) = (110, 40, 40);
-    pub const DANGER_HOVER_BG: (u8, u8, u8) = (70, 24, 24);
-    pub const DANGER_PRESSED_BG: (u8, u8, u8) = (120, 30, 30);
-    pub const DANGER_FG: (u8, u8, u8) = (255, 120, 120);
-    pub const SELECTION: (u8, u8, u8) = (70, 70, 70);
-    pub const BORDER: (u8, u8, u8) = (60, 60, 60);
-    pub const MODAL_STROKE: (u8, u8, u8) = (50, 50, 50);
-    pub const ICON: (u8, u8, u8) = (210, 210, 210);
-    pub const PRIMARY_HOVER: (u8, u8, u8) = (225, 225, 225);
-    pub const PRIMARY_PRESSED: (u8, u8, u8) = (200, 200, 200);
-    pub const BTN_DISABLED_STRONG_BG: (u8, u8, u8) = (58, 58, 58);
-    pub const BTN_DISABLED_STRONG_FG: (u8, u8, u8) = (120, 120, 120);
-    pub const BTN_DISABLED_BG: (u8, u8, u8) = (24, 24, 24);
-    pub const BTN_DISABLED_FG: (u8, u8, u8) = (90, 90, 90);
-    pub const SECONDARY_PRESSED: (u8, u8, u8) = (40, 40, 40);
-    pub const SEG_PRESSED: (u8, u8, u8) = (44, 44, 44);
-    pub const SEG_DIVIDER: (u8, u8, u8) = (56, 56, 56);
-    pub const TRACK_VIDEO: (u8, u8, u8) = (28, 28, 28);
-    pub const TRACK_AUDIO: (u8, u8, u8) = (22, 22, 22);
-    pub const TRACK_LANE: (u8, u8, u8) = (13, 13, 13);
+    use crate::ui::theme as design;
+
+    pub mod dark {
+        pub const MUTED: (u8, u8, u8) = (172, 177, 198);
+        pub const LINE: (u8, u8, u8) = (44, 46, 56);
+        pub const BORDER: (u8, u8, u8) = (72, 76, 92);
     }
 
-    pub mod light {
-        pub const BG: (u8, u8, u8) = (244, 244, 247);
-        pub const CARD: (u8, u8, u8) = (255, 255, 255);
-        pub const HERO: (u8, u8, u8) = (250, 250, 252);
-        pub const MODAL_FOOTER: (u8, u8, u8) = (248, 248, 251);
-        pub const KEYCAP_BODY: (u8, u8, u8) = (238, 238, 242);
-        pub const KEYCAP_FACE_LO: (u8, u8, u8) = (252, 252, 254);
-        pub const KEYCAP_FACE_HI: (u8, u8, u8) = (255, 255, 255);
-        pub const KEYCAP_EDGE_LO: (u8, u8, u8) = (200, 200, 208);
-        pub const KEYCAP_EDGE_HI: (u8, u8, u8) = (170, 170, 180);
-        pub const APP_MARK: (u8, u8, u8) = (232, 232, 238);
-        pub const LINE: (u8, u8, u8) = (218, 218, 224);
-        pub const CONTROL: (u8, u8, u8) = (235, 235, 240);
-        pub const CONTROL_HOVER: (u8, u8, u8) = (222, 222, 230);
-        pub const TEXT: (u8, u8, u8) = (26, 26, 30);
-        pub const MUTED: (u8, u8, u8) = (98, 98, 108);
-        pub const STRONG: (u8, u8, u8) = (16, 16, 20);
-        pub const ON_STRONG: (u8, u8, u8) = (255, 255, 255);
-        pub const ACCENT: (u8, u8, u8) = (37, 99, 235);
-        pub const LIVE: (u8, u8, u8) = (220, 70, 70);
-        pub const WARN: (u8, u8, u8) = (180, 120, 20);
-        pub const DANGER: (u8, u8, u8) = (200, 60, 60);
-        pub const DANGER_BORDER: (u8, u8, u8) = (230, 160, 160);
-        pub const DANGER_HOVER_BG: (u8, u8, u8) = (255, 235, 235);
-        pub const DANGER_PRESSED_BG: (u8, u8, u8) = (255, 210, 210);
-        pub const DANGER_FG: (u8, u8, u8) = (160, 35, 35);
-        pub const SELECTION: (u8, u8, u8) = (190, 215, 255);
-        pub const BORDER: (u8, u8, u8) = (198, 198, 206);
-        pub const MODAL_STROKE: (u8, u8, u8) = (205, 205, 212);
-        pub const ICON: (u8, u8, u8) = (52, 52, 58);
-        pub const PRIMARY_HOVER: (u8, u8, u8) = (42, 42, 48);
-        pub const PRIMARY_PRESSED: (u8, u8, u8) = (68, 68, 74);
-        pub const BTN_DISABLED_STRONG_BG: (u8, u8, u8) = (210, 210, 216);
-        pub const BTN_DISABLED_STRONG_FG: (u8, u8, u8) = (150, 150, 158);
-        pub const BTN_DISABLED_BG: (u8, u8, u8) = (228, 228, 234);
-        pub const BTN_DISABLED_FG: (u8, u8, u8) = (160, 160, 168);
-        pub const SECONDARY_PRESSED: (u8, u8, u8) = (210, 210, 218);
-        pub const SEG_PRESSED: (u8, u8, u8) = (210, 210, 218);
-        pub const SEG_DIVIDER: (u8, u8, u8) = (192, 192, 200);
+    fn solid(c: Color32) -> Color32 {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        Color32::from_rgb(r, g, b)
+    }
+
+    fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+        let (a, b) = (solid(a), solid(b));
+        let t = t.clamp(0.0, 1.0);
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    }
+
+    fn alpha(c: Color32, a: f32) -> Color32 {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+
+    /// Multiplica el alfa que ya trae `c`, sin cambiarle el color ni volverlo opaco.
+    fn scale_alpha(c: Color32, factor: f32) -> Color32 {
+        let [r, g, b, a] = c.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * factor.clamp(0.0, 1.0)).round() as u8)
     }
 
     #[derive(Clone, Copy)]
     struct UiPalette {
-        bg: (u8, u8, u8),
-        card: (u8, u8, u8),
-        hero: (u8, u8, u8),
-        modal_footer: (u8, u8, u8),
-        keycap_body: (u8, u8, u8),
-        keycap_face_lo: (u8, u8, u8),
-        keycap_face_hi: (u8, u8, u8),
-        keycap_edge_lo: (u8, u8, u8),
-        keycap_edge_hi: (u8, u8, u8),
-        app_mark: (u8, u8, u8),
-        line: (u8, u8, u8),
-        control: (u8, u8, u8),
-        control_hover: (u8, u8, u8),
-        text: (u8, u8, u8),
-        muted: (u8, u8, u8),
-        strong: (u8, u8, u8),
-        on_strong: (u8, u8, u8),
-        accent: (u8, u8, u8),
-        live: (u8, u8, u8),
-        warn: (u8, u8, u8),
-        danger: (u8, u8, u8),
-        danger_border: (u8, u8, u8),
-        danger_hover_bg: (u8, u8, u8),
-        danger_pressed_bg: (u8, u8, u8),
-        danger_fg: (u8, u8, u8),
-        selection: (u8, u8, u8),
-        border: (u8, u8, u8),
-        modal_stroke: (u8, u8, u8),
-        icon: (u8, u8, u8),
-        primary_hover: (u8, u8, u8),
-        primary_pressed: (u8, u8, u8),
-        btn_disabled_strong_bg: (u8, u8, u8),
-        btn_disabled_strong_fg: (u8, u8, u8),
-        btn_disabled_bg: (u8, u8, u8),
-        btn_disabled_fg: (u8, u8, u8),
-        secondary_pressed: (u8, u8, u8),
-        seg_pressed: (u8, u8, u8),
-        seg_divider: (u8, u8, u8),
+        card: Color32,
+        keycap_body: Color32,
+        keycap_face_lo: Color32,
+        keycap_face_hi: Color32,
+        keycap_edge_lo: Color32,
+        keycap_edge_hi: Color32,
+        line: Color32,
+        control: Color32,
+        control_hover: Color32,
+        text: Color32,
+        muted: Color32,
+        strong: Color32,
+        on_strong: Color32,
+        accent: Color32,
+        live: Color32,
+        warn: Color32,
+        danger: Color32,
+        danger_border: Color32,
+        danger_hover_bg: Color32,
+        danger_pressed_bg: Color32,
+        danger_fg: Color32,
+        selection: Color32,
+        border: Color32,
+        icon: Color32,
+        primary_hover: Color32,
+        btn_disabled_strong_bg: Color32,
+        btn_disabled_strong_fg: Color32,
+        btn_disabled_bg: Color32,
+        btn_disabled_fg: Color32,
+        secondary_pressed: Color32,
     }
 
     impl UiPalette {
-        const DARK: Self = Self {
-            bg: dark::BG,
-            card: dark::CARD,
-            hero: dark::HERO,
-            modal_footer: dark::MODAL_FOOTER,
-            keycap_body: dark::KEYCAP_BODY,
-            keycap_face_lo: dark::KEYCAP_FACE_LO,
-            keycap_face_hi: dark::KEYCAP_FACE_HI,
-            keycap_edge_lo: dark::KEYCAP_EDGE_LO,
-            keycap_edge_hi: dark::KEYCAP_EDGE_HI,
-            app_mark: dark::APP_MARK,
-            line: dark::LINE,
-            control: dark::CONTROL,
-            control_hover: dark::CONTROL_HOVER,
-            text: dark::TEXT,
-            muted: dark::MUTED,
-            strong: dark::STRONG,
-            on_strong: dark::ON_STRONG,
-            accent: dark::ACCENT,
-            live: dark::LIVE,
-            warn: dark::WARN,
-            danger: dark::DANGER,
-            danger_border: dark::DANGER_BORDER,
-            danger_hover_bg: dark::DANGER_HOVER_BG,
-            danger_pressed_bg: dark::DANGER_PRESSED_BG,
-            danger_fg: dark::DANGER_FG,
-            selection: dark::SELECTION,
-            border: dark::BORDER,
-            modal_stroke: dark::MODAL_STROKE,
-            icon: dark::ICON,
-            primary_hover: dark::PRIMARY_HOVER,
-            primary_pressed: dark::PRIMARY_PRESSED,
-            btn_disabled_strong_bg: dark::BTN_DISABLED_STRONG_BG,
-            btn_disabled_strong_fg: dark::BTN_DISABLED_STRONG_FG,
-            btn_disabled_bg: dark::BTN_DISABLED_BG,
-            btn_disabled_fg: dark::BTN_DISABLED_FG,
-            secondary_pressed: dark::SECONDARY_PRESSED,
-            seg_pressed: dark::SEG_PRESSED,
-            seg_divider: dark::SEG_DIVIDER,
-        };
-
-        const LIGHT: Self = Self {
-            bg: light::BG,
-            card: light::CARD,
-            hero: light::HERO,
-            modal_footer: light::MODAL_FOOTER,
-            keycap_body: light::KEYCAP_BODY,
-            keycap_face_lo: light::KEYCAP_FACE_LO,
-            keycap_face_hi: light::KEYCAP_FACE_HI,
-            keycap_edge_lo: light::KEYCAP_EDGE_LO,
-            keycap_edge_hi: light::KEYCAP_EDGE_HI,
-            app_mark: light::APP_MARK,
-            line: light::LINE,
-            control: light::CONTROL,
-            control_hover: light::CONTROL_HOVER,
-            text: light::TEXT,
-            muted: light::MUTED,
-            strong: light::STRONG,
-            on_strong: light::ON_STRONG,
-            accent: light::ACCENT,
-            live: light::LIVE,
-            warn: light::WARN,
-            danger: light::DANGER,
-            danger_border: light::DANGER_BORDER,
-            danger_hover_bg: light::DANGER_HOVER_BG,
-            danger_pressed_bg: light::DANGER_PRESSED_BG,
-            danger_fg: light::DANGER_FG,
-            selection: light::SELECTION,
-            border: light::BORDER,
-            modal_stroke: light::MODAL_STROKE,
-            icon: light::ICON,
-            primary_hover: light::PRIMARY_HOVER,
-            primary_pressed: light::PRIMARY_PRESSED,
-            btn_disabled_strong_bg: light::BTN_DISABLED_STRONG_BG,
-            btn_disabled_strong_fg: light::BTN_DISABLED_STRONG_FG,
-            btn_disabled_bg: light::BTN_DISABLED_BG,
-            btn_disabled_fg: light::BTN_DISABLED_FG,
-            secondary_pressed: light::SECONDARY_PRESSED,
-            seg_pressed: light::SEG_PRESSED,
-            seg_divider: light::SEG_DIVIDER,
-        };
+        fn from_tokens(t: design::ThemeTokens) -> Self {
+            let dark = t.dark;
+            let canvas = t.bg_canvas;
+            let on_strong = if dark { Color32::from_rgb(12, 12, 16) } else { Color32::from_rgb(250, 250, 252) };
+            Self {
+                card: t.panel_fill,
+                keycap_body: t.keycap_body,
+                keycap_face_lo: t.keycap_face_lo,
+                keycap_face_hi: t.keycap_face_hi,
+                keycap_edge_lo: t.keycap_edge_lo,
+                keycap_edge_hi: t.keycap_edge_hi,
+                line: t.panel_stroke_bottom,
+                control: t.control_fill,
+                control_hover: t.control_hover,
+                text: t.text_primary,
+                muted: t.text_muted,
+                strong: t.text_primary,
+                on_strong,
+                accent: t.accent,
+                live: t.live,
+                warn: t.warning,
+                danger: t.danger,
+                danger_border: alpha(t.danger, if dark { 0.55 } else { 0.40 }),
+                danger_hover_bg: mix(t.danger, canvas, if dark { 0.72 } else { 0.86 }),
+                danger_pressed_bg: mix(t.danger, canvas, if dark { 0.58 } else { 0.78 }),
+                danger_fg: if dark { mix(t.danger, Color32::WHITE, 0.18) } else { t.danger },
+                selection: t.selection,
+                border: t.panel_stroke_top,
+                icon: t.icon,
+                primary_hover: t.accent_hover,
+                btn_disabled_strong_bg: mix(t.accent, canvas, if dark { 0.72 } else { 0.82 }),
+                btn_disabled_strong_fg: mix(t.text_muted, t.text_primary, 0.12),
+                btn_disabled_bg: scale_alpha(t.control_fill, 0.70),
+                btn_disabled_fg: mix(t.text_muted, t.text_primary, 0.12),
+                secondary_pressed: match t.finish {
+                    design::SurfaceFinish::Classic | design::SurfaceFinish::Brutalist => mix(t.control_hover, t.accent, 0.12),
+                    _ => {
+                        // En glass, control_hover es blanco/negro translúcido: mezclar sin cuidado
+                        // lo volvía opaco y blanco sólido. Mantenemos un tinte translúcido sutil.
+                        let rgb = mix(t.control_hover, t.accent, 0.18);
+                        let [r, g, b, _] = rgb.to_srgba_unmultiplied();
+                        let base_a = t.control_hover.to_srgba_unmultiplied()[3] as f32 / 255.0;
+                        let a = (base_a * 1.45).clamp(0.10, 0.24);
+                        Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8)
+                    }
+                },
+            }
+        }
     }
 
-    static PALETTE: RwLock<UiPalette> = RwLock::new(UiPalette::DARK);
+    static PALETTE: RwLock<Option<UiPalette>> = RwLock::new(None);
     static UI_LIGHT: AtomicBool = AtomicBool::new(false);
 
     pub(crate) fn set_ui_palette(light: bool) {
         UI_LIGHT.store(light, Ordering::Relaxed);
         if let Ok(mut p) = PALETTE.write() {
-            *p = if light { UiPalette::LIGHT } else { UiPalette::DARK };
+            *p = Some(UiPalette::from_tokens(design::tokens()));
         }
     }
 
@@ -247,190 +148,126 @@ pub mod colors {
         UI_LIGHT.load(Ordering::Relaxed)
     }
 
-    fn pal() -> std::sync::RwLockReadGuard<'static, UiPalette> {
-        PALETTE.read().unwrap_or_else(|e| e.into_inner())
+    fn with<R>(f: impl FnOnce(&UiPalette) -> R) -> R {
+        if let Ok(p) = PALETTE.read() {
+            if let Some(p) = *p {
+                return f(&p);
+            }
+        }
+        let fallback = UiPalette::from_tokens(design::tokens());
+        f(&fallback)
     }
 
-    #[inline]
-    pub(crate) const fn rgb(tuple: (u8, u8, u8)) -> Color32 {
-        Color32::from_rgb(tuple.0, tuple.1, tuple.2)
-    }
-
-    #[inline]
+    #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
     pub fn bg() -> Color32 {
-        rgb(pal().bg)
+        design::tokens().bg_surface
     }
-    #[inline]
     pub fn card() -> Color32 {
-        rgb(pal().card)
+        with(|p| p.card)
     }
-    #[inline]
     pub fn line() -> Color32 {
-        rgb(pal().line)
+        with(|p| p.line)
     }
-    #[inline]
     pub fn control() -> Color32 {
-        rgb(pal().control)
+        with(|p| p.control)
     }
-    #[inline]
     pub fn control_hover() -> Color32 {
-        rgb(pal().control_hover)
+        with(|p| p.control_hover)
     }
-    #[inline]
     pub fn text() -> Color32 {
-        rgb(pal().text)
+        with(|p| p.text)
     }
-    #[inline]
     pub fn muted() -> Color32 {
-        rgb(pal().muted)
+        with(|p| p.muted)
     }
-    #[inline]
     pub fn strong() -> Color32 {
-        rgb(pal().strong)
+        with(|p| p.strong)
     }
-    #[inline]
     pub fn on_strong() -> Color32 {
-        rgb(pal().on_strong)
+        with(|p| p.on_strong)
     }
-    #[inline]
     pub fn accent() -> Color32 {
-        rgb(pal().accent)
+        with(|p| p.accent)
     }
-    #[inline]
-    #[allow(dead_code)] // API S1; pantallas en S2+.
     pub fn live() -> Color32 {
-        rgb(pal().live)
+        with(|p| p.live)
     }
-    #[inline]
-    #[allow(dead_code)]
     pub fn warn() -> Color32 {
-        rgb(pal().warn)
+        with(|p| p.warn)
     }
-    #[inline]
     pub fn danger() -> Color32 {
-        rgb(pal().danger)
+        with(|p| p.danger)
     }
-    #[inline]
     pub fn selection() -> Color32 {
-        rgb(pal().selection)
+        with(|p| p.selection)
     }
-    #[inline]
     pub fn border() -> Color32 {
-        rgb(pal().border)
+        with(|p| p.border)
     }
-    #[inline]
     pub fn icon() -> Color32 {
-        rgb(pal().icon)
+        with(|p| p.icon)
     }
-    #[inline]
     pub fn primary_hover() -> Color32 {
-        rgb(pal().primary_hover)
+        with(|p| p.primary_hover)
     }
-    #[inline]
-    pub fn primary_pressed() -> Color32 {
-        rgb(pal().primary_pressed)
+
+    pub fn on_video() -> Color32 {
+        Color32::WHITE
     }
+
     /// Siempre oscuro: miniaturas y ondas de la línea de tiempo.
-    #[inline]
     pub fn track_video() -> Color32 {
-        rgb(dark::TRACK_VIDEO)
+        Color32::from_rgb(22, 22, 28)
     }
-    #[inline]
     pub fn track_audio() -> Color32 {
-        rgb(dark::TRACK_AUDIO)
+        Color32::from_rgb(18, 18, 22)
     }
-    #[inline]
     pub fn track_lane() -> Color32 {
-        rgb(dark::TRACK_LANE)
+        Color32::from_rgb(10, 10, 14)
     }
-    #[inline]
     pub fn wave() -> Color32 {
         Color32::from_gray(200)
     }
 
-    pub(crate) fn hero_fill() -> Color32 {
-        rgb(pal().hero)
-    }
-    pub(crate) fn modal_footer_fill() -> Color32 {
-        rgb(pal().modal_footer)
-    }
-    pub(crate) fn modal_stroke_color() -> Color32 {
-        rgb(pal().modal_stroke)
-    }
     pub(crate) fn danger_border_color() -> Color32 {
-        rgb(pal().danger_border)
+        with(|p| p.danger_border)
     }
     pub(crate) fn danger_hover_bg() -> Color32 {
-        rgb(pal().danger_hover_bg)
+        with(|p| p.danger_hover_bg)
     }
     pub(crate) fn danger_pressed_bg() -> Color32 {
-        rgb(pal().danger_pressed_bg)
+        with(|p| p.danger_pressed_bg)
     }
     pub(crate) fn danger_fg() -> Color32 {
-        rgb(pal().danger_fg)
-    }
-    pub(crate) fn seg_pressed_color() -> Color32 {
-        rgb(pal().seg_pressed)
-    }
-    pub(crate) fn seg_divider_color() -> Color32 {
-        rgb(pal().seg_divider)
+        with(|p| p.danger_fg)
     }
     pub(crate) fn keycap_body() -> Color32 {
-        rgb(pal().keycap_body)
-    }
-    fn lerp_tuple(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color32 {
-        let t = t.clamp(0.0, 1.0);
-        let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        rgb((lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2)))
+        with(|p| p.keycap_body)
     }
     pub(crate) fn keycap_face(hover: f32) -> Color32 {
-        lerp_tuple(pal().keycap_face_lo, pal().keycap_face_hi, hover)
+        with(|p| mix(p.keycap_face_lo, p.keycap_face_hi, hover))
     }
     pub(crate) fn keycap_edge(hover: f32) -> Color32 {
-        lerp_tuple(pal().keycap_edge_lo, pal().keycap_edge_hi, hover)
+        with(|p| mix(p.keycap_edge_lo, p.keycap_edge_hi, hover))
     }
-    pub(crate) fn app_mark_fill() -> Color32 {
-        rgb(pal().app_mark)
+    pub(crate) fn btn_disabled_strong_bg() -> Color32 {
+        with(|p| p.btn_disabled_strong_bg)
     }
-  pub(super) fn seg_thumb_color() -> Color32 {
-    if ui_is_light() {
-      strong()
-    } else {
-      Color32::from_rgb(250, 250, 250)
+    pub(crate) fn btn_disabled_strong_fg() -> Color32 {
+        with(|p| p.btn_disabled_strong_fg)
     }
-  }
-  pub(super) fn seg_thumb_text_color() -> Color32 {
-    if ui_is_light() {
-      on_strong()
-    } else {
-      Color32::from_rgb(10, 10, 10)
+    pub(crate) fn btn_disabled_bg() -> Color32 {
+        with(|p| p.btn_disabled_bg)
     }
-  }
-
-  /// Texto e íconos fijos sobre imagen de video (tema claro u oscuro de la UI).
-  pub fn on_video() -> Color32 {
-    Color32::WHITE
-  }
-
-  pub(crate) fn btn_disabled_strong_bg() -> Color32 {
-    rgb(pal().btn_disabled_strong_bg)
-  }
-  pub(crate) fn btn_disabled_strong_fg() -> Color32 {
-    rgb(pal().btn_disabled_strong_fg)
-  }
-  pub(crate) fn btn_disabled_bg() -> Color32 {
-    rgb(pal().btn_disabled_bg)
-  }
-  pub(crate) fn btn_disabled_fg() -> Color32 {
-    rgb(pal().btn_disabled_fg)
-  }
-  pub(crate) fn secondary_pressed_fill() -> Color32 {
-    rgb(pal().secondary_pressed)
-  }
+    pub(crate) fn btn_disabled_fg() -> Color32 {
+        with(|p| p.btn_disabled_fg)
+    }
+    pub(crate) fn secondary_pressed_fill() -> Color32 {
+        with(|p| p.secondary_pressed)
+    }
 }
-
 #[allow(unused_imports)] // `live` y `warn` quedan listos para S2+ sin rediseño en S1.
-pub use colors::{accent, bg, border, card, control, control_hover, danger, icon, line, live, muted, on_strong, on_video, primary_hover, primary_pressed, selection,
+pub use colors::{accent, bg, border, card, control, control_hover, danger, icon, line, live, muted, on_strong, on_video, primary_hover, selection,
     strong, text, track_audio, track_lane, track_video, warn, wave,
 };
 
@@ -453,8 +290,6 @@ pub const TRACK_EDGE: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64)
 
 /// Respuesta al apretar con el mouse.
 pub const T_PRESS: f32 = 0.12;
-/// Interruptor que cambia de lado.
-pub const T_TOGGLE: f32 = 0.15;
 /// Diálogo que aparece.
 pub const T_MODAL: f32 = 0.2;
 /// Algo que aparece o se va encima de la pantalla (aviso, capa al soltar archivos).
@@ -473,33 +308,14 @@ pub fn ease_out(t: f32) -> f32 {
     egui::emath::easing::exponential_out(t)
 }
 
-/// Para lo que se mueve en pantalla. Es simétrica: si se invierte a mitad de camino no salta.
-pub fn ease_in_out(t: f32) -> f32 {
-    egui::emath::easing::cubic_in_out(t)
-}
-
-static USER_REDUCE_ANIMATIONS: AtomicBool = AtomicBool::new(false);
-
-/// Preferencia de Clippy en `ui.json` (se suma a Windows, no la reemplaza).
+/// Preferencia de ClipEz en `ui.json` (se suma a Windows, no la reemplaza).
 pub fn set_user_reduce_animations(on: bool) {
-    USER_REDUCE_ANIMATIONS.store(on, Ordering::Relaxed);
+    crate::ui::theme::apply_reduced_motion(on);
 }
 
 /// Windows con "Efectos de animación" apagado, más «Reducir animaciones» en Ajustes.
 pub fn reduced_motion() -> bool {
-    if USER_REDUCE_ANIMATIONS.load(Ordering::Relaxed) {
-        return true;
-    }
-    use windows::Win32::Foundation::BOOL;
-    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
-    static R: OnceLock<bool> = OnceLock::new();
-    *R.get_or_init(|| {
-        let mut on = BOOL(1);
-        let ok = unsafe {
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok()
-        };
-        ok && !on.as_bool()
-    })
+    crate::ui::motion::reduced()
 }
 
 /// Cuánto está apretado (0 a 1) algo que se toca con el mouse: responde apenas baja el botón.
@@ -536,7 +352,12 @@ pub fn setup_style(ctx: &egui::Context) {
 
 /// Aplica fuentes y colores de la interfaz (`light` = tema claro; la línea de tiempo sigue oscura).
 pub fn apply_style(ctx: &egui::Context, dark: bool) {
+    let design = crate::ui::theme::tokens();
+    if design.dark != dark {
+        crate::ui::theme::set_active(dark, design.skin, design.finish);
+    }
     colors::set_ui_palette(!dark);
+    let tokens = crate::ui::theme::tokens();
     // Solo fuentes de Windows: las que trae egui pesaban 1,4 MB en el exe.
     let mut fonts = egui::FontDefinitions::empty();
     let mut add = |file: &str, tweak: egui::FontTweak| {
@@ -566,42 +387,49 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
         *v = egui::Visuals::light();
         v.dark_mode = false;
     }
-    v.panel_fill = bg();
-    v.window_fill = card();
-    v.window_stroke = Stroke::new(1.0_f32, line());
-    v.extreme_bg_color = control();
-    v.faint_bg_color = card();
-    // Texto seleccionado: fondo gris y la letra sigue clara (egui no cambia el color de la letra,
-    // así que un fondo blanco la volvía invisible).
-    v.selection.bg_fill = selection();
-    v.selection.stroke = Stroke::new(1.0_f32, text());
+    v.panel_fill = tokens.bg_canvas;
+    v.window_fill = tokens.panel_elevated_fill;
+    v.window_stroke = Stroke::new(tokens.border_width, tokens.panel_stroke_top);
+    v.extreme_bg_color = tokens.control_fill;
+    v.faint_bg_color = tokens.panel_fill;
+    // Texto seleccionado: fondo con acento de la skin y letra legible.
+    v.selection.bg_fill = tokens.selection;
+    v.selection.stroke = Stroke::new(1.0_f32, tokens.text_primary);
     v.slider_trailing_fill = true;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text());
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line());
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tokens.text_primary);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(tokens.border_width, tokens.panel_stroke_bottom);
     for (w, fill) in [
-        (&mut v.widgets.inactive, control()),
-        (&mut v.widgets.hovered, control_hover()),
-        (&mut v.widgets.active, control_hover()),
-        (&mut v.widgets.open, control_hover()),
+        (&mut v.widgets.inactive, tokens.control_fill),
+        (&mut v.widgets.hovered, tokens.control_hover),
+        (&mut v.widgets.active, tokens.control_hover),
+        (&mut v.widgets.open, tokens.control_hover),
     ] {
-        w.rounding = 6.0.into();
-        w.bg_stroke = Stroke::NONE;
+        w.rounding = tokens.corner_radius_sm.into();
+        w.bg_stroke = Stroke::new(tokens.border_width.min(1.0), tokens.panel_stroke_top);
         w.weak_bg_fill = fill;
         w.bg_fill = fill;
-        w.fg_stroke = Stroke::new(1.5_f32, text());
+        w.fg_stroke = Stroke::new(1.5_f32, tokens.text_primary);
         w.expansion = 0.0;
     }
     style.spacing.slider_width = 160.0;
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.spacing.interact_size.y = 30.0;
+    style.spacing.interact_size.y = CONTROL_HEIGHT;
+    style.spacing.item_spacing = egui::vec2(8.0, ROW_GAP);
     style.spacing.scroll.floating = true;
     style.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
     style.text_styles.insert(TextStyle::Button, button_font());
     style.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
     ctx.set_style(style);
+    ctx.tessellation_options_mut(|o| {
+        // Feathering explícito para suavizar bordes redondeados de pills y tarjetas.
+        o.feathering = true;
+        o.feathering_size_in_pixels = 1.2;
+        o.round_text_to_pixels = true;
+    });
     ctx.options_mut(|o| {
         o.zoom_with_keyboard = false;
     });
+    ctx.request_repaint();
 }
 
 /// Segoe UI dibuja las letras un poco bajas dentro de su línea: subirlas un poco para que el texto
@@ -648,10 +476,17 @@ pub enum Kind {
     Accent,
 }
 
+fn mix_col(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
 fn kind_colors(kind: Kind, enabled: bool, hovered: bool, pressed: bool) -> (Color32, Color32) {
+    let t = crate::ui::theme::tokens();
     if !enabled {
         return match kind {
-            Kind::Primary | Kind::Selected => (colors::btn_disabled_strong_bg(), colors::btn_disabled_strong_fg()),
+            Kind::Primary | Kind::Selected | Kind::Accent => (colors::btn_disabled_strong_bg(), colors::btn_disabled_strong_fg()),
             _ => (
                 if kind == Kind::Ghost {
                     Color32::TRANSPARENT
@@ -663,45 +498,35 @@ fn kind_colors(kind: Kind, enabled: bool, hovered: bool, pressed: bool) -> (Colo
         };
     }
     match kind {
-        Kind::Primary | Kind::Selected => (
+        Kind::Primary | Kind::Selected | Kind::Accent => (
             if pressed {
-                primary_pressed()
+                mix_col(t.accent, Color32::BLACK, 0.14)
             } else if hovered {
-                primary_hover()
+                t.accent_hover
             } else {
-                strong()
+                t.accent
             },
-            on_strong(),
+            t.on_accent,
         ),
         Kind::Secondary => (
             if pressed {
                 colors::secondary_pressed_fill()
             } else if hovered {
-                control_hover()
+                t.control_hover
             } else {
-                control()
+                t.control_fill
             },
-            text(),
+            t.text_primary,
         ),
         Kind::Ghost => (
             if pressed {
-                control()
+                t.control_fill
             } else if hovered {
-                control_hover()
+                t.control_hover
             } else {
                 Color32::TRANSPARENT
             },
-            text(),
-        ),
-        Kind::Accent => (
-            if pressed {
-                accent().gamma_multiply(0.75)
-            } else if hovered {
-                accent().gamma_multiply(1.08)
-            } else {
-                accent()
-            },
-            on_strong(),
+            t.text_primary,
         ),
         Kind::Danger => (
             if pressed {
@@ -919,7 +744,7 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: Glyph, text: &str, kind: Kind, size
 }
 
 /// Lado de un botón de solo ícono.
-pub const ICON_BUTTON: f32 = 32.0;
+pub const ICON_BUTTON: f32 = CONTROL_HEIGHT;
 
 /// Botón cuadrado de solo ícono, para acciones que se reconocen sin texto (deshacer, zoom).
 /// `tip` dice qué hace (y su atajo): se ve al pasar el mouse, también con el botón apagado.
@@ -959,23 +784,49 @@ pub fn button_width(ui: &egui::Ui, glyph: Option<Glyph>, text: &str) -> f32 {
 /// Aire a los costados del texto de un botón que se ajusta a él (sumando los dos lados).
 const BUTTON_PAD: f32 = 28.0;
 
+/// Variante pública de `button_impl` para `ui::widgets::glass_button`.
+pub fn button_full(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, size: Vec2) -> egui::Response {
+    button_impl(ui, glyph, text, kind, size)
+}
+
 fn button_impl(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, size: Vec2) -> egui::Response {
     let enabled = ui.is_enabled();
+    let t = crate::ui::theme::tokens();
     let galley = ui.painter().layout_no_wrap(text.to_owned(), button_font(), Color32::PLACEHOLDER);
     let icon_w = glyph_room(glyph, text);
     let w = if size.x > 0.0 { size.x } else { galley.size().x + icon_w + BUTTON_PAD };
-    let h = if size.y > 0.0 { size.y } else { 32.0 };
+    // Altura dinámica: parte de una altura mínima y crece con el texto/ícono + padding
+    // (así los botones no recortan contenido al cambiar DPI, zoom o tamaño de fuente).
+    let min_h = CONTROL_HEIGHT.max(ui.spacing().interact_size.y);
+    let content_h = galley.size().y.max(GLYPH_W);
+    let auto_h = (content_h + 2.0 * ui.spacing().button_padding.y).max(min_h);
+    let h = if size.y > 0.0 { size.y.max(auto_h) } else { auto_h };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
         let (fill, fg) = kind_colors(kind, enabled, resp.hovered(), resp.is_pointer_button_down_on());
-        let mut shapes = vec![Shape::rect_filled(rect, 6.0, fill)];
-        if kind == Kind::Danger && enabled {
-            shapes.push(Shape::rect_stroke(rect.shrink(0.5), 6.0, Stroke::new(1.0_f32, colors::danger_border_color())));
+        let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist {
+            t.corner_radius_sm.min(2.0)
+        } else {
+            t.corner_radius_md.min(h * 0.5)
+        };
+        let mut shapes = Vec::new();
+        let primary = matches!(kind, Kind::Primary | Kind::Selected | Kind::Accent);
+        // Resplandor/acento y sombra suave de botón glass.
+        if primary && enabled && t.finish != crate::ui::theme::SurfaceFinish::Brutalist {
+            let glow = crate::ui::theme::tokens().accent_glow;
+            shapes.push(Shape::rect_filled(rect.expand2(egui::vec2(2.0, 4.0)), radius + 2.0, Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), 26)));
+            shapes.push(Shape::rect_filled(rect.translate(egui::vec2(0.0, 2.0)), radius, Color32::from_black_alpha(if resp.hovered() { 70 } else { 45 })));
         }
-        if kind == Kind::Ghost {
-            // Borde fino: que se vea como un botón aunque no tenga fondo.
-            let c = if enabled { border() } else { line() };
-            shapes.push(Shape::rect_stroke(rect.shrink(0.5), 6.0, Stroke::new(1.0_f32, c)));
+        if fill != Color32::TRANSPARENT {
+            shapes.push(Shape::rect_filled(rect, radius, fill));
+        }
+        if kind == Kind::Danger && enabled {
+            shapes.push(Shape::rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0_f32, colors::danger_border_color())));
+        }
+        if kind == Kind::Secondary || kind == Kind::Ghost || t.finish == crate::ui::theme::SurfaceFinish::Brutalist {
+            let c = if enabled { t.panel_stroke_top } else { line() };
+            let bw = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist && enabled { t.border_width } else { t.border_width.min(1.0) };
+            shapes.push(Shape::rect_stroke(rect.shrink(bw * 0.5), radius, Stroke::new(bw, c)));
         }
         // Ícono y texto se centran como un solo bloque.
         let left = rect.center().x - (icon_w + galley.size().x) / 2.0;
@@ -984,7 +835,30 @@ fn button_impl(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, 
         }
         let pos = Pos2::new(left + icon_w, rect.center().y - galley.size().y / 2.0);
         shapes.push(Shape::galley(ui.painter().round_pos_to_pixels(pos), galley, fg));
-        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+        // Micro-escala con resorte al pasar el mouse.
+        let dt = crate::ui::motion::frame_dt(ui.ctx());
+        let hover_t = if enabled && resp.hovered() { 1.0 } else { 0.0 };
+        let hover = crate::ui::motion::animate_spring(ui.ctx(), resp.id.with("glass_hover"), hover_t, dt, crate::ui::motion::SpringPreset::Hover);
+        let scale = 1.0 + 0.015 * hover;
+        if (scale - 1.0).abs() > 0.0001 {
+            let tr = scale_about(rect.center(), scale);
+            for sh in &mut shapes {
+                sh.transform(tr);
+            }
+        }
+        // El botón dibuja sus propios colores de deshabilitado; no dejamos que el painter de ui
+        // los vuelva a apagar con el fade gris de egui, que los dejaba casi ilegibles.
+        let mut painter = ui.painter().clone().with_layer_id(ui.layer_id());
+        painter.set_opacity(ui.painter().opacity());
+        let pressed = press(ui, &resp);
+        let s = 1.0 - PRESS_DEPTH * pressed;
+        if s < 1.0 {
+            let tr = scale_about(rect.center(), s);
+            for sh in &mut shapes {
+                sh.transform(tr);
+            }
+        }
+        painter.extend(shapes);
     }
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1004,139 +878,10 @@ pub fn wide_button(ui: &mut egui::Ui, text: &str, kind: Kind, h: f32) -> egui::R
 }
 
 // --- Selector de opciones (`seg`) -------------------------------------------------------
-/// Alto, aire entre la pista y la pastilla, y redondeo de la pista (el de la pastilla le resta el aire: curvas paralelas).
-const SEG_H: f32 = 32.0;
-const SEG_INSET: f32 = 3.0;
-const SEG_ROUND: f32 = 8.0;
-/// Aire mínimo a los costados del texto de cada opción (sumando los dos lados).
-const SEG_PAD: f32 = 16.0;
-/// Pastilla de la opción elegida (blanca con el texto negro, como siempre se marcó lo elegido), fondo de una opción
-/// mientras se aprieta y raya entre dos que no están elegidas.
-/// Alto de la raya entre opciones.
-const SEG_DIVIDER_H: f32 = 14.0;
 
-/// Pocas opciones cortas (una sola elegida) como un control segmentado: una pista con la elegida resaltada encima, que
-/// se desliza hasta la que se toca con el mouse. Llena el ancho: del mismo ancho cada opción si así entran los textos;
-/// si no, cada una mide su texto y lo que sobra se reparte. Si ni así entran en una línea es un desplegable, así no
-/// corta los textos ni sigue en otra línea.
+/// Control segmentado con pill deslizante por spring (`ui::widgets::animated_segmented_control`).
 pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
-    let width = ui.available_width();
-    let need: Vec<f32> = opts.iter().map(|(_, l)| text_width(ui, l) + SEG_PAD).collect();
-    if need.iter().sum::<f32>() + 2.0 * SEG_INSET > width {
-        return dropdown(ui, v, opts);
-    }
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, SEG_H), Sense::hover());
-    let inner = rect.shrink(SEG_INSET);
-    let n = opts.len() as f32;
-    let equal = inner.width() / n;
-    let spare = ((inner.width() - need.iter().sum::<f32>()) / n).max(0.0);
-    let fits = need.iter().all(|&w| w <= equal);
-    // Bordes de cada opción, en píxeles enteros para que la pastilla y las rayas queden nítidas.
-    let mut edges = vec![inner.left()];
-    for w in &need {
-        let x = edges.last().unwrap() + if fits { equal } else { w + spare };
-        edges.push(ui.painter().round_to_pixel(x));
-    }
-    *edges.last_mut().unwrap() = inner.right();
-    let cells: Vec<Rect> = edges.windows(2).map(|e| Rect::from_x_y_ranges(e[0]..=e[1], inner.y_range())).collect();
-
-    let mut changed = false;
-    let mut by_mouse = false;
-    let resps: Vec<egui::Response> = cells
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let r = ui.interact(c.expand(SEG_INSET), resp.id.with(i), Sense::click());
-            if r.clicked() && *v != opts[i].0 {
-                *v = opts[i].0;
-                changed = true;
-                by_mouse = r.clicked_by(egui::PointerButton::Primary);
-            }
-            if ui.is_enabled() {
-                r.on_hover_cursor(CursorIcon::PointingHand)
-            } else {
-                r
-            }
-        })
-        .collect();
-    let sel = opts.iter().position(|(o, _)| o == v);
-    let thumb = seg_thumb(ui, resp.id, rect, sel.map(|i| cells[i]), changed && by_mouse);
-    if !ui.is_rect_visible(rect) {
-        return changed;
-    }
-
-    let p = ui.painter();
-    p.rect_filled(rect, SEG_ROUND, control());
-    // Rayas entre dos opciones que no están elegidas: debajo y al lado de la pastilla no van.
-    for &x in &edges[1..edges.len() - 1] {
-        if thumb.is_some_and(|t| x > t.left() - 1.0 && x < t.right() + 1.0) {
-            continue;
-        }
-        let y = egui::Rangef::new(rect.center().y - SEG_DIVIDER_H / 2.0, rect.center().y + SEG_DIVIDER_H / 2.0);
-        p.vline(x - 0.5, y, Stroke::new(1.0_f32, colors::seg_divider_color()));
-    }
-    let pressed: Vec<f32> = resps.iter().map(|r| press(ui, r)).collect();
-    let thumb_round = SEG_ROUND - SEG_INSET;
-    if let Some(t) = thumb {
-        let depth = sel.map_or(0.0, |i| pressed[i]);
-        paint_pressed(
-            ui,
-            t.center(),
-            depth,
-            PRESS_DEPTH,
-            vec![Shape::rect_filled(t, thumb_round, colors::seg_thumb_color())],
-        );
-    }
-    for (i, ((_, label), cell)) in opts.iter().zip(&cells).enumerate() {
-        let galley = ui.painter().layout_no_wrap(label.to_string(), button_font(), Color32::PLACEHOLDER);
-        let pos = ui.painter().round_pos_to_pixels(cell.center() - galley.size() / 2.0);
-        let s = scale_about(cell.center(), 1.0 - PRESS_DEPTH * pressed[i]);
-        let mut shapes = Vec::new();
-        if pressed[i] > 0.0 && sel != Some(i) {
-            shapes.push(Shape::rect_filled(*cell, thumb_round, colors::seg_pressed_color()));
-        }
-        let rest = if resps[i].hovered() && ui.is_enabled() { text() } else { muted() };
-        shapes.push(Shape::galley(pos, galley.clone(), rest));
-        for sh in &mut shapes {
-            sh.transform(s);
-        }
-        p.extend(shapes);
-        // El texto cambia de color donde está la pastilla (también mientras se desliza), no de golpe.
-        if let Some(t) = thumb {
-            let mut lit = Shape::galley(pos, galley, colors::seg_thumb_text_color());
-            lit.transform(s);
-            p.with_clip_rect(t).add(lit);
-        }
-    }
-    changed
-}
-
-/// Dónde va la pastilla de `seg` (`to` es la opción elegida). Se desliza desde donde se ve hasta ahí solo si se eligió
-/// con el mouse (`slide`); si cambió de otra forma (teclado, otro clip, la ventana más ancha) salta. Repinta solo
-/// mientras se mueve. Guarda las posiciones respecto de la pista, por si esta se desplaza.
-fn seg_thumb(ui: &egui::Ui, id: egui::Id, track: Rect, to: Option<Rect>, slide: bool) -> Option<Rect> {
-    let key = id.with("thumb");
-    let Some(to) = to else {
-        ui.data_mut(|d| d.remove::<([f32; 2], [f32; 2], f64)>(key));
-        return None;
-    };
-    let now = ui.input(|i| i.time);
-    let target = [to.left() - track.left(), to.right() - track.left()];
-    let progress = |t0: f64| ease_out((((now - t0) as f32) / T_TOGGLE).clamp(0.0, 1.0));
-    let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [egui::lerp(a[0]..=b[0], t), egui::lerp(a[1]..=b[1], t)];
-    let (mut from, mut dest, mut t0) = ui.data(|d| d.get_temp::<([f32; 2], [f32; 2], f64)>(key)).unwrap_or((target, target, 0.0));
-    if dest != target {
-        from = if slide && !reduced_motion() { lerp(from, dest, progress(t0)) } else { target };
-        dest = target;
-        t0 = now;
-    }
-    ui.data_mut(|d| d.insert_temp(key, (from, dest, t0)));
-    let t = progress(t0);
-    if t < 1.0 && from != dest {
-        ui.ctx().request_repaint();
-    }
-    let [l, r] = lerp(from, dest, t);
-    Some(Rect::from_x_y_ranges((track.left() + l)..=(track.left() + r), to.y_range()))
+    crate::ui::widgets::animated_segmented_control(ui, v, opts)
 }
 
 /// Desplegable que llena el ancho, como el del micrófono: para listas largas, que cambian según la PC o que se eligen
@@ -1144,56 +889,44 @@ fn seg_thumb(ui: &egui::Ui, id: egui::Id, track: Rect, to: Option<Rect>, slide: 
 pub fn dropdown<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
     let current = opts.iter().find(|(o, _)| o == v).map_or("", |(_, l)| *l);
     let mut changed = false;
-    egui::ComboBox::from_id_salt(ui.next_auto_id())
-        .width(ui.available_width())
-        .truncate()
-        .selected_text(current)
-        .show_ui(ui, |ui| {
-            for (o, l) in opts {
-                changed |= ui.selectable_value(v, *o, *l).changed();
-            }
-        })
-        .response
-        .on_hover_text(current);
+    let id = ui.next_auto_id();
+    ui.scope(|ui| {
+        // Más aire entre el texto y la flecha para que los nombres largos no queden pegados.
+        ui.spacing_mut().icon_spacing = 14.0;
+        egui::ComboBox::from_id_salt(id)
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for (o, l) in opts {
+                    changed |= ui.selectable_value(v, *o, *l).changed();
+                }
+            })
+            .response
+            .on_hover_text(current);
+    });
     changed
 }
 
 pub fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     caption(ui, title);
     card_panel(ui, add);
-    ui.add_space(14.0);
+    ui.add_space(SECTION_GAP);
 }
 
-/// Contenedor con borde (tarjeta de ajustes). El color de fondo es `card()`.
+/// Tarjeta de ajustes con estilo glass (delega en `ui::widgets::glass_card`).
 pub fn card_panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::none()
-        .fill(colors::card())
-        .stroke(Stroke::new(1.0_f32, line()))
-        .rounding(10.0)
-        .inner_margin(Margin::symmetric(18.0, 14.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 10.0;
-            add(ui);
-        });
+    crate::ui::widgets::glass_card(ui, add);
 }
 
-/// Tarjeta destacada (lo principal de una página): un poco más clara y con más aire que `card`.
+/// Tarjeta destacada (lo principal de una página): glass elevado con más aire que `card`.
 pub fn hero_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::none()
-        .fill(colors::hero_fill())
-        .stroke(Stroke::new(1.0_f32, border()))
-        .rounding(12.0)
-        .inner_margin(Margin::symmetric(24.0, 20.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
+    crate::ui::widgets::glass_card_elevated(ui, add);
 }
 
 pub fn caption(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title.to_uppercase()).size(11.5).color(muted()).extra_letter_spacing(1.2));
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 }
 
 pub fn divider(ui: &mut egui::Ui) {
@@ -1202,16 +935,32 @@ pub fn divider(ui: &mut egui::Ui) {
     ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, line()));
 }
 
-/// Fila "etiqueta | control" con la etiqueta en una columna fija (si no entra, se corta con "…").
+/// Fila "etiqueta | control": etiqueta a la izquierda y control en una columna de ancho fijo,
+/// ambos centrados verticalmente en `CONTROL_HEIGHT`. El control siempre ocupa el mismo ancho
+/// (`CONTROL_WIDTH`) para que todas las filas queden alineadas en columna.
 pub fn row(ui: &mut egui::Ui, label: &str, label_w: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(34.0);
-        ui.allocate_ui_with_layout(egui::vec2(label_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_width(label_w);
-            ui.add(egui::Label::new(RichText::new(label).color(text())).truncate());
-        });
-        add(ui);
-    });
+    let width = ui.available_width().max(CONTROL_HEIGHT);
+    let label_w = label_w.max(0.0);
+    let control_w = crate::ui::theme::CONTROL_WIDTH.min((width - label_w - COLUMN_GAP).max(80.0));
+    let row_h = CONTROL_HEIGHT.max(40.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, row_h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(egui::vec2(label_w, row_h), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(label_w);
+                ui.add(egui::Label::new(RichText::new(label).color(text())).truncate());
+            });
+            ui.add_space(COLUMN_GAP);
+            ui.allocate_ui_with_layout(egui::vec2(control_w, row_h), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(row_h);
+                ui.set_max_width(control_w);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                add(ui);
+            });
+        },
+    );
 }
 
 /// Texto secundario debajo de una fila, alineado con la columna de controles.
@@ -1271,15 +1020,19 @@ pub fn setting(ui: &mut egui::Ui, title: &str, about: impl Into<String>, add: im
     });
 }
 
-/// Etiqueta chica con borde (la versión, "Recommended").
-// Para la sección de versión nueva (Fase 5).
-#[allow(dead_code)]
+/// Etiqueta chica tipo pill con tinte y borde nítido del color semántico.
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let t = crate::ui::theme::tokens();
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    let fill = Color32::from_rgba_unmultiplied(r, g, b, 46);
+    let stroke = Color32::from_rgba_unmultiplied(r, g, b, 210);
+    let rounding = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.pill_radius.min(999.0) };
     egui::Frame::none()
-        .stroke(Stroke::new(1.0_f32, border()))
-        .rounding(20.0)
-        .inner_margin(Margin::symmetric(8.0, 2.0))
-        .show(ui, |ui| ui.label(RichText::new(text).size(11.5).color(color)))
+        .fill(fill)
+        .stroke(Stroke::new(t.border_width.max(1.0), stroke))
+        .rounding(rounding)
+        .inner_margin(Margin::symmetric(10.0, 4.0))
+        .show(ui, |ui| ui.label(RichText::new(text).family(bold()).size(11.5).color(color)))
         .response
 }
 
@@ -1291,30 +1044,7 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
 }
 
 pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(42.0, 24.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let last_key = resp.id.with("last");
-    let last = ui.data(|d| d.get_temp::<bool>(last_key));
-    ui.data_mut(|d| d.insert_temp(last_key, *on));
-    // Solo el clic del mouse anima: Espacio/Enter sobre el interruptor también cuentan como clic en egui.
-    let external = last.is_some_and(|l| l != *on) && !resp.clicked_by(egui::PointerButton::Primary);
-    let time = if external || reduced_motion() { 0.0 } else { T_TOGGLE };
-    let t = ui.ctx().animate_bool_with_time_and_easing(resp.id, *on, time, ease_in_out);
-    let r = rect.height() / 2.0;
-    ui.painter().rect_filled(rect, r, mix(control_hover(), strong(), t));
-    let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
-    let thumb_off = if colors::ui_is_light() { muted() } else { BLACK };
-    let thumb_on = on_strong();
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), r - 4.0, mix(thumb_off, thumb_on, t));
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+    crate::ui::widgets::animated_toggle(ui, on)
 }
 
 /// 100 ns -> "1:05.25" (o "1:02:05.25" desde una hora)
@@ -1404,11 +1134,12 @@ pub fn modal(ctx: &egui::Context, id: &str, title: &str, subtitle: &str, width: 
         .fade_in(false)
         .show(ctx, |ui| {
             ui.multiply_opacity(e);
+            let t = crate::ui::theme::tokens();
             egui::Frame::none()
-                .fill(colors::card())
-                .stroke(Stroke::new(1.0_f32, colors::modal_stroke_color()))
-                .rounding(14.0)
-                .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(160) })
+                .fill(t.panel_elevated_fill)
+                .stroke(Stroke::new(t.border_width, t.panel_stroke_top))
+                .rounding(t.corner_radius_lg)
+                .shadow(t.shadow_elevation_2)
                 .show(ui, |ui| {
                     // En una ventana angosta, el diálogo se achica para dejar aire a los costados.
                     ui.set_width(width.min(screen.width() - 2.0 * MODAL_MARGIN));
@@ -1478,9 +1209,10 @@ pub fn modal_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 /// Pie del modal: fondo apenas distinto y botones.
 pub fn modal_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     full_line(ui);
+    let t = crate::ui::theme::tokens();
     egui::Frame::none()
-        .fill(colors::modal_footer_fill())
-        .rounding(egui::Rounding { nw: 0.0, ne: 0.0, sw: 14.0, se: 14.0 })
+        .fill(t.modal_footer)
+        .rounding(egui::Rounding { nw: 0.0, ne: 0.0, sw: t.corner_radius_lg, se: t.corner_radius_lg })
         .inner_margin(Margin::symmetric(26.0, 16.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1493,10 +1225,11 @@ pub fn modal_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 /// Caja destacada dentro de un modal (resúmenes, avisos).
 pub fn note_box(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let t = crate::ui::theme::tokens();
     egui::Frame::none()
-        .fill(bg())
-        .stroke(Stroke::new(1.0_f32, line()))
-        .rounding(10.0)
+        .fill(t.control_fill)
+        .stroke(Stroke::new(t.border_width.min(1.0), t.panel_stroke_top))
+        .rounding(t.corner_radius_md)
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1527,29 +1260,6 @@ fn close_button(ui: &mut egui::Ui) -> egui::Response {
     shapes.push(Shape::line_segment([c + egui::vec2(-s, s), c + egui::vec2(s, -s)], stroke));
     paint_pressed(ui, c, press(ui, &resp), PRESS_DEPTH_ICON, shapes);
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr!("Cerrar (Esc)", "Close (Esc)", "Fechar (Esc)"))
-}
-
-/// Ítem de navegación lateral (texto a la izquierda, resaltado si está activo).
-pub fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0), Sense::click());
-    let fill = if active {
-        control_hover()
-    } else if resp.hovered() {
-        control()
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, 7.0, fill);
-    if active {
-        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, rect.height() - 18.0));
-        ui.painter().rect_filled(bar, 1.5, strong());
-    }
-    let color = if active { text() } else { muted() };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(14.5), color);
-    let pos = egui::pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(ui.painter().round_pos_to_pixels(pos), galley, color);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Tecla física dibujada (como en la web): muestra el atajo y se toca para cambiarlo.
@@ -1587,24 +1297,38 @@ pub fn keycap(ui: &mut egui::Ui, label: &str, waiting: bool) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Mini logo (azulejo negro con el símbolo de grabación). Con el easter egg de Xaste activo, el logo de Xaste.
+/// Logo cuadrado de la marca (Botox). Con el easter egg de Xaste activo, el logo de Xaste.
+/// Se dibuja en una caja fija `size × size` respetando la proporción del cuadrado original.
 pub fn app_mark(ui: &mut egui::Ui, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    if crate::easter::enabled() {
-        let tex = xaste_texture(ui.ctx());
-        ui.painter().image(
-            tex.id(),
-            r,
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+    if !ui.is_rect_visible(r) {
         return;
     }
-    let p = ui.painter();
-    p.rect_filled(r, size * 0.22, colors::app_mark_fill());
-    let mark = if colors::ui_is_light() { strong() } else { WHITE };
-    p.circle_stroke(r.center(), size * 0.28, Stroke::new(size * 0.07, mark));
-    p.circle_filled(r.center(), size * 0.13, mark);
+    // Snap a píxeles físicos para que el logo no caiga entre medios píxeles y se vea nítido.
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let r = Rect::from_min_max(
+        Pos2::new(snap(r.min.x), snap(r.min.y)),
+        Pos2::new(snap(r.max.x), snap(r.max.y)),
+    );
+    let tex = if crate::easter::enabled() { xaste_texture(ui.ctx()) } else { botox_texture(ui.ctx()) };
+    ui.painter().image(
+        tex.id(),
+        r,
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn botox_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("botox_app_mark");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], crate::ui_kit::icon::botox_rgba_source());
+    let tex = ctx.load_texture("botox_app_mark", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
 }
 
 fn xaste_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -1650,7 +1374,10 @@ pub fn button_fit(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kin
 
 /// Botón con una tuerca dibujada (ajustes del editor).
 pub fn gear_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    // Ligeramente más chico que los controles (32 px) para que respire en la topbar.
+    let side = CONTROL_HEIGHT - 2.0;
+    let (w, h) = (side, side);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let c = rect.center();
     let col = if resp.hovered() { text() } else { icon() };
     let mut shapes = vec![

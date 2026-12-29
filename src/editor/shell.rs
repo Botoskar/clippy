@@ -22,7 +22,9 @@ pub enum View {
     Outbox,
 }
 
-pub const BAR_H: f32 = 56.0;
+use crate::ui::theme::{CARD_PADDING, CONTROL_HEIGHT, OUTER_MARGIN, ROW_GAP, SECTION_GAP, TOPBAR_HEIGHT};
+
+pub const BAR_H: f32 = TOPBAR_HEIGHT;
 
 const MESSAGE_MIN_W: f32 = 120.0;
 const PROGRESS_W: f32 = 240.0;
@@ -81,88 +83,109 @@ impl EditorApp {
             || self.help.is_some()
     }
 
-    /// Barra superior: navegación, pill, herramientas de edición y engranaje.
+    /// Barra superior glass: todos los controles comparten la misma altura y línea central.
     pub(super) fn shell_bar(&mut self, ui: &mut egui::Ui) {
-        let tight_bar = ui.ctx().screen_rect().width() <= 1100.0;
-        ui.horizontal_centered(|ui| {
-            app_mark(ui, 24.0);
-            ui.add_space(10.0);
-            for (v, label) in View::labels() {
-                let active = self.view == v;
-                let kind = if active { Kind::Secondary } else { Kind::Ghost };
-                if button_sized(ui, label, kind, egui::vec2(0.0, 32.0)).clicked() {
-                    self.set_view(v);
-                }
+        let screen_w = ui.ctx().screen_rect().width();
+        let tight_bar = screen_w <= 1100.0;
+        let narrow_bar = screen_w <= 880.0;
+        let tok = crate::ui::theme::tokens();
+        let bar_rect = ui.max_rect();
+        let brutal = tok.finish == crate::ui::theme::SurfaceFinish::Brutalist;
+        let rad = if brutal { tok.corner_radius_md.min(2.0) } else { tok.corner_radius_lg };
+        {
+            let p = ui.painter();
+            p.rect_filled(bar_rect, rad, tok.panel_fill);
+            // Un solo stroke fino y translúcido en glass; sin líneas especulares duras arriba/abajo.
+            p.rect_stroke(bar_rect.shrink(tok.border_width * 0.5), rad, egui::Stroke::new(tok.border_width, if brutal { tok.panel_stroke_bottom } else { tok.panel_stroke_top }));
+        }
+        // El contenido de la barra va embebido con el margen exterior uniforme: el logo queda
+        // centrado verticalmente en una caja fija de 26×26, sin tocar los bordes ni las pills.
+        // El grupo derecho lleva un poco más de aire para que Exportar/engranaje/Estilo no queden apretados.
+        const RIGHT_EXTRA_PAD: f32 = 6.0;
+        let inner = egui::Rect::from_min_max(
+            egui::pos2(bar_rect.left() + OUTER_MARGIN, bar_rect.top()),
+            egui::pos2((bar_rect.right() - OUTER_MARGIN - RIGHT_EXTRA_PAD).max(bar_rect.left() + OUTER_MARGIN + 80.0), bar_rect.bottom()),
+        );
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+        let ui = &mut row;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        app_mark(ui, 26.0);
+        ui.add_space(if narrow_bar { 8.0 } else { 10.0 });
+        let opts: Vec<(View, &str)> = View::labels().to_vec();
+        let tabs_w = if narrow_bar { 228.0 } else if tight_bar { 268.0 } else { 306.0 };
+        ui.allocate_ui_with_layout(egui::vec2(tabs_w, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+            let mut v = self.view;
+            if crate::ui::widgets::animated_segmented_control(ui, &mut v, &opts) {
+                self.set_view(v);
             }
-            ui.add_space(12.0);
-            self.recorder_pill(ui, tight_bar);
-            if self.view == View::Edit {
-                ui.add_space(16.0);
-                ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                    let tip = format!("{} ({})", tr!("Deshacer", "Undo", "Desfazer"), shortcuts::short(&self.prefs.keys, Act::Undo));
-                    if icon_only_button(ui, Glyph::Undo, Kind::Ghost, &tip).clicked() {
-                        self.undo();
-                    }
-                });
-                ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                    let tip = format!("{} ({})", tr!("Rehacer", "Redo", "Refazer"), shortcuts::short(&self.prefs.keys, Act::Redo));
-                    if icon_only_button(ui, Glyph::Redo, Kind::Ghost, &tip).clicked() {
-                        self.redo();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.add_enabled_ui(!self.is_blank(), |ui| {
-                    let tip = format!(
-                        "{} ({})",
-                        tr!("Vaciar la línea de tiempo para empezar otra (se puede deshacer)", "Clear the timeline to start another one (can be undone)", "Esvaziar a linha do tempo para começar outra (dá para desfazer)"),
-                        shortcuts::short(&self.prefs.keys, Act::NewEdit)
-                    );
-                    if tight_bar {
-                        if icon_only_button(ui, Glyph::Plus, Kind::Ghost, &tip).clicked() {
-                            self.new_edit();
-                        }
-                    } else if button(ui, tr!("Nueva edición", "New edit", "Nova edição"), Kind::Ghost).on_hover_text(tip).clicked() {
-                        self.new_edit();
-                    }
-                });
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let theme_tip = tr!(
-                    "Tema de la interfaz (Oscuro, Claro o Sistema). La línea de tiempo sigue oscura.",
-                    "Interface theme (Dark, Light, or System). The timeline stays dark.",
-                    "Tema da interface (Escuro, Claro ou Sistema). A linha do tempo continua escura."
-                );
-                if button(ui, self.ui.theme.label(), Kind::Ghost)
-                    .on_hover_text(theme_tip)
-                    .clicked()
-                {
-                    self.ui = self.ui.cycle();
-                    self.save_ui();
-                }
-                ui.add_space(6.0);
-                self.gear_menu(ui);
-                if self.view == View::Edit {
-                    ui.add_space(6.0);
-                    let enabled = !self.is_empty();
-                    let narrow = tight_bar;
-                    let export_tip = tr!("Exportar video", "Export video", "Exportar vídeo");
-                    let r = if narrow {
-                        ui.add_enabled_ui(enabled, |ui| icon_only_button(ui, Glyph::Export, Kind::Secondary, export_tip)).inner
-                    } else {
-                        ui.add_enabled_ui(enabled, |ui| icon_button(ui, Glyph::Export, export_tip, Kind::Secondary, egui::vec2(148.0, 36.0))).inner
-                    };
-                    if r.clicked() {
-                        self.export();
-                    }
-                    if !enabled {
-                        r.on_disabled_hover_text(tr!("Agregá al menos un clip a la línea de tiempo", "Add at least one clip to the timeline", "Adicione pelo menos um clipe à linha do tempo"));
-                    }
+        });
+        ui.add_space(if narrow_bar { 8.0 } else { 12.0 });
+        self.recorder_pill(ui, tight_bar);
+        if self.view == View::Edit {
+            ui.add_space(if narrow_bar { 6.0 } else { 12.0 });
+            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
+                let tip = format!("{} ({})", tr!("Deshacer", "Undo", "Desfazer"), shortcuts::short(&self.prefs.keys, Act::Undo));
+                if icon_only_button(ui, Glyph::Undo, Kind::Ghost, &tip).clicked() {
+                    self.undo();
                 }
             });
+            ui.add_space(if narrow_bar { 2.0 } else { 4.0 });
+            ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
+                let tip = format!("{} ({})", tr!("Rehacer", "Redo", "Refazer"), shortcuts::short(&self.prefs.keys, Act::Redo));
+                if icon_only_button(ui, Glyph::Redo, Kind::Ghost, &tip).clicked() {
+                    self.redo();
+                }
+            });
+            ui.add_space(if narrow_bar { 2.0 } else { 4.0 });
+            ui.add_enabled_ui(!self.is_blank(), |ui| {
+                let tip = format!(
+                    "{} ({})",
+                    tr!("Vaciar la línea de tiempo para empezar otra (se puede deshacer)", "Clear the timeline to start another one (can be undone)", "Esvaziar a linha do tempo para começar outra (dá para desfazer)"),
+                    shortcuts::short(&self.prefs.keys, Act::NewEdit)
+                );
+                if tight_bar {
+                    if icon_only_button(ui, Glyph::Plus, Kind::Ghost, &tip).clicked() {
+                        self.new_edit();
+                    }
+                } else if button(ui, tr!("Nueva edición", "New edit", "Nova edição"), Kind::Ghost).on_hover_text(tip).clicked() {
+                    self.new_edit();
+                }
+            });
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = if narrow_bar { 6.0 } else { 8.0 };
+            let style_tip = tr!(
+                "Apariencia: tema, acabado y color de la interfaz.",
+                "Appearance: theme, finish and interface color.",
+                "Aparência: tema, acabamento e cor da interface."
+            );
+            let kind = if self.style_popup { Kind::Selected } else { Kind::Secondary };
+            if crate::ui::widgets::glass_button(ui, None, tr!("Estilo", "Style", "Estilo"), kind, egui::vec2(if narrow_bar { 86.0 } else { 96.0 }, CONTROL_HEIGHT))
+                .on_hover_text(style_tip)
+                .clicked()
+            {
+                self.style_popup = !self.style_popup;
+            }
+            self.gear_menu(ui);
+            if self.view == View::Edit {
+                let enabled = !self.is_empty();
+                let export_tip = tr!("Exportar video", "Export video", "Exportar vídeo");
+                let r = if tight_bar {
+                    ui.add_enabled_ui(enabled, |ui| icon_only_button(ui, Glyph::Export, Kind::Secondary, export_tip)).inner
+                } else {
+                    ui.add_enabled_ui(enabled, |ui| icon_button(ui, Glyph::Export, export_tip, Kind::Secondary, egui::vec2(148.0, CONTROL_HEIGHT))).inner
+                };
+                if r.clicked() {
+                    self.export();
+                }
+                if !enabled {
+                    r.on_disabled_hover_text(tr!("Agregá al menos un clip a la línea de tiempo", "Add at least one clip to the timeline", "Adicione pelo menos um clipe à linha do tempo"));
+                }
+            }
         });
     }
 
-    fn recorder_pill(&self, ui: &mut egui::Ui, compact: bool) {
+    fn recorder_pill(&self, ui: &mut egui::Ui, compact: bool) -> egui::Response {
         let state = status::live(self.main_running, self.cfg.enabled, &self.recorder);
         let (dot, title_col) = match state {
             LiveState::Recording => (live(), live()),
@@ -175,40 +198,151 @@ impl EditorApp {
         let title = status::live_title(state);
         let detail = status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods));
         let tip = if detail.is_empty() { title.to_string() } else { format!("{title}\n{detail}") };
-        let margin = if compact { Margin::symmetric(8.0, 6.0) } else { Margin::symmetric(12.0, 6.0) };
-        egui::Frame::none()
-            .fill(card())
-            .stroke(egui::Stroke::new(1.0_f32, line()))
-            .rounding(20.0)
-            .inner_margin(margin)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    status_dot(ui, dot);
-                    let size = if compact { 12.5 } else { 13.0 };
-                    ui.label(RichText::new(title).family(bold()).size(size).color(title_col));
-                })
-                .response
-                .on_hover_text(tip);
+        let tok = crate::ui::theme::tokens();
+        let size = if compact { 12.5 } else { 13.0 };
+        let pad_x = if compact { 8.0 } else { 12.0 };
+        let galley = ui.painter().layout_no_wrap(title.to_string(), egui::FontId::new(size, bold()), title_col);
+        let dot_gap = if compact { 5.0 } else { 8.0 };
+        let dot_w = if compact { 12.0 } else { 14.0 };
+        let w = pad_x * 2.0 + dot_w + dot_gap + galley.size().x;
+        let (slot, resp) = ui.allocate_exact_size(egui::Vec2::new(w, CONTROL_HEIGHT), Sense::hover());
+        let pill_h = CONTROL_HEIGHT - 4.0;
+        let pill = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), pill_h));
+        let rad = if tok.finish == crate::ui::theme::SurfaceFinish::Brutalist { tok.corner_radius_sm.min(2.0) } else { pill_h * 0.5 };
+        let p = ui.painter();
+        p.rect_filled(pill, rad, tok.control_fill);
+        if tok.finish == crate::ui::theme::SurfaceFinish::Brutalist {
+            p.rect_stroke(pill.shrink(tok.border_width * 0.5), rad, egui::Stroke::new(tok.border_width, tok.panel_stroke_bottom));
+        }
+        let dot_c = egui::pos2(pill.left() + pad_x + dot_w * 0.5, pill.center().y);
+        let (halo_r, dot_r) = if compact { (5.5, 3.5) } else { (6.5, 4.0) };
+        p.circle_filled(dot_c, halo_r, dot.gamma_multiply(0.25));
+        p.circle_filled(dot_c, dot_r, dot);
+        p.text(
+            egui::pos2(pill.left() + pad_x + dot_w + dot_gap, pill.center().y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::new(size, bold()),
+            title_col,
+        );
+        resp.on_hover_text(tip)
+    }
+
+    /// Popup del selector rápido de tema/acabado/skin (esquina superior derecha del editor).
+    pub(super) fn style_popup_panel(&mut self, ctx: &egui::Context) {
+        if !self.style_popup {
+            return;
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let screen = ctx.screen_rect();
+        let tok = crate::ui::theme::tokens();
+        egui::Area::new(egui::Id::new("editor_style_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2((screen.right() - OUTER_MARGIN - 336.0).max(screen.left() + 12.0), screen.top() + TOPBAR_HEIGHT + 4.0))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(tok.panel_elevated_fill)
+                    .stroke(egui::Stroke::new(tok.border_width, tok.panel_stroke_top))
+                    .rounding(tok.corner_radius_lg)
+                    .shadow(tok.shadow_elevation_2)
+                    .inner_margin(Margin::same(CARD_PADDING))
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, ROW_GAP);
+                        ui.label(RichText::new(tr!("Apariencia", "Appearance", "Aparência")).family(bold()).size(16.0).color(tok.text_primary));
+                        ui.label(RichText::new(tr!("Tema", "Theme", "Tema")).size(12.5).color(tok.text_secondary));
+                        let topts = [
+                            (crate::app::appearance::ThemeMode::Dark, crate::app::appearance::ThemeMode::Dark.label()),
+                            (crate::app::appearance::ThemeMode::Light, crate::app::appearance::ThemeMode::Light.label()),
+                            (crate::app::appearance::ThemeMode::System, crate::app::appearance::ThemeMode::System.label()),
+                        ];
+                        let mut theme = self.ui.theme;
+                        if seg(ui, &mut theme, &topts) {
+                            self.ui.theme = theme;
+                            self.save_ui();
+                        }
+                        ui.label(RichText::new(tr!("Acabado", "Finish", "Acabamento")).size(12.5).color(tok.text_secondary));
+                        let fopts: Vec<(crate::ui::theme::SurfaceFinish, &str)> =
+                            crate::ui::theme::SurfaceFinish::ALL.iter().map(|&f| (f, f.label())).collect();
+                        let mut finish = self.ui.surface_finish;
+                        if seg(ui, &mut finish, &fopts) {
+                            self.ui.surface_finish = finish;
+                            self.save_ui();
+                        }
+                        ui.label(RichText::new(tr!("Color", "Color", "Cor")).size(12.5).color(tok.text_secondary));
+                        let sopts = crate::ui::theme::ColorSkin::ALL.map(|s| (s, s.label()));
+                        let mut skin = self.ui.color_skin;
+                        if seg(ui, &mut skin, &sopts) {
+                            self.ui.color_skin = skin;
+                            self.save_ui();
+                        }
+                        ui.horizontal(|ui| {
+                            let dark = crate::ui::theme::active_dark();
+                            for s in crate::ui::theme::ColorSkin::ALL {
+                                if crate::ui::widgets::skin_swatch(ui, s, dark, s == self.ui.color_skin).on_hover_text(s.label()).clicked() && self.ui.color_skin != s {
+                                    self.ui.color_skin = s;
+                                    self.save_ui();
+                                }
+                            }
+                        });
+                        ui.add_space(SECTION_GAP);
+                        if button(ui, tr!("Cerrar", "Close", "Fechar"), Kind::Secondary).clicked() {
+                            close = true;
+                        }
+                    });
             });
+        if close {
+            self.style_popup = false;
+        }
     }
 
     fn gear_menu(&mut self, ui: &mut egui::Ui) {
         let tip = format!("{} ({})", tr!("Menú del editor", "Editor menu", "Menu do editor"), shortcuts::short(&self.prefs.keys, Act::Shortcuts));
         let resp = gear_button(ui).on_hover_text(tip);
+        let popup_id = resp.id.with("gear_menu");
         if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(resp.id));
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
-        egui::popup::popup_below_widget(ui, resp.id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            ui.set_min_width(220.0);
-            if ui.button(tr!("Ajustes de ClipEz", "ClipEz settings", "Ajustes do ClipEz")).clicked() {
-                Mode::Settings.launch();
-                ui.close_menu();
-            }
-            if ui.button(tr!("Atajos y ayuda", "Shortcuts and help", "Atalhos e ajuda")).clicked() {
-                self.open_help(HelpTab::Keys);
-                ui.close_menu();
-            }
-        });
+        if !ui.memory(|m| m.is_popup_open(popup_id)) {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let screen = ctx.screen_rect();
+        let tok = crate::ui::theme::tokens();
+        // Menú anclado por la esquina superior derecha (crece hacia la izquierda), siempre dentro de la ventana.
+        let pos = egui::pos2(screen.right() - OUTER_MARGIN - 2.0, screen.top() + TOPBAR_HEIGHT + 4.0);
+        let mut close = false;
+        let area = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(&ctx, |ui| {
+                egui::Frame::none()
+                    .fill(tok.panel_elevated_fill)
+                    .stroke(egui::Stroke::new(tok.border_width, tok.panel_stroke_top))
+                    .rounding(tok.corner_radius_md)
+                    .shadow(tok.shadow_elevation_2)
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.set_width(230.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        let w = ui.available_width();
+                        if button_sized(ui, tr!("Ajustes de ClipEz", "ClipEz settings", "Ajustes do ClipEz"), Kind::Secondary, egui::vec2(w, 0.0)).clicked() {
+                            Mode::Settings.launch();
+                            close = true;
+                        }
+                        if button_sized(ui, tr!("Atajos y ayuda", "Shortcuts and help", "Atalhos e ajuda"), Kind::Secondary, egui::vec2(w, 0.0)).clicked() {
+                            self.open_help(HelpTab::Keys);
+                            close = true;
+                        }
+                    });
+            });
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let clicked_outside = ui.input(|i| i.pointer.any_click())
+            && pointer.is_some_and(|p| !area.response.rect.contains(p) && !resp.rect.contains(p));
+        if close || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.memory_mut(|m| m.close_popup());
+        }
     }
 
     pub(super) fn banner_visible(&self) -> bool {
@@ -224,10 +358,11 @@ impl EditorApp {
     pub(super) fn shell_banner(&mut self, ui: &mut egui::Ui) {
         let shown = self.job.is_some() || self.discord_job.is_some() || self.message.is_some();
         let fade = ui.ctx().animate_bool_with_time_and_easing(egui::Id::new("shell_banner"), shown, if shown { T_FADE } else { 0.0 }, ease_out);
+        let tok = crate::ui::theme::tokens();
         egui::Frame::none()
             .fill(card())
-            .stroke(egui::Stroke::new(1.0_f32, line()))
-            .rounding(10.0)
+            .stroke(egui::Stroke::new(tok.border_width, tok.panel_stroke_top))
+            .rounding(tok.corner_radius_md)
             .inner_margin(Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
                 ui.scope(|ui| {

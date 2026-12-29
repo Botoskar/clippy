@@ -18,6 +18,9 @@ const APPLY_UPDATE: &str = "--apply-update";
 const SETTINGS: &str = "--settings";
 const EDITOR: &str = "--editor";
 const BACKGROUND: &str = "--background";
+const RESTART: &str = "--restart";
+const SOUND: &str = "--sound";
+const SPLASH: &str = "--splash";
 
 pub enum Mode {
     /// Grabadora con ícono en la bandeja. `background`: sin abrir la ventana (inicio con Windows).
@@ -28,12 +31,21 @@ pub enum Mode {
     Editor(Option<PathBuf>),
     /// Corre desde el .exe descargado: reemplaza al instalado en esa ruta.
     ApplyUpdate(PathBuf),
+    /// Espera que se cierren los procesos actuales y vuelve a abrir la bandeja (easter egg de Xaste).
+    /// `with_sound`: suena la campanilla descendente mientras se reinicia (al desactivar).
+    Restart { with_sound: bool },
+    /// Animación tipo Phoenix del easter egg de Xaste.
+    Splash,
 }
 
 impl Mode {
     pub fn parse(args: &[String]) -> Mode {
         let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).map(PathBuf::from));
-        if let Some(target) = after(APPLY_UPDATE) {
+        if args.iter().any(|a| a == RESTART) {
+            Mode::Restart { with_sound: args.iter().any(|a| a == SOUND) }
+        } else if args.iter().any(|a| a == SPLASH) {
+            Mode::Splash
+        } else if let Some(target) = after(APPLY_UPDATE) {
             Mode::ApplyUpdate(target.unwrap_or_default())
         } else if args.iter().any(|a| a == SETTINGS) {
             Mode::Settings
@@ -51,6 +63,8 @@ impl Mode {
             Mode::Settings => "ajustes",
             Mode::Editor(_) => "editor",
             Mode::ApplyUpdate(_) => "actualizador",
+            Mode::Restart { .. } => "reinicio",
+            Mode::Splash => "xaste",
         }
     }
 
@@ -62,6 +76,9 @@ impl Mode {
             Mode::Editor(None) => vec![EDITOR.into()],
             Mode::Editor(Some(f)) => vec![EDITOR.into(), f.into()],
             Mode::ApplyUpdate(t) => vec![APPLY_UPDATE.into(), t.into()],
+            Mode::Restart { with_sound: false } => vec![RESTART.into()],
+            Mode::Restart { with_sound: true } => vec![RESTART.into(), SOUND.into()],
+            Mode::Splash => vec![SPLASH.into()],
         }
     }
 

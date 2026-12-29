@@ -1,4 +1,5 @@
 //! Ícono de la app (el logo) e ícono de la bandeja.
+//! Con el easter egg de Xaste activo, en lugar del logo va el de Xaste.
 
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
@@ -6,11 +7,22 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 #[path = "icon_draw.rs"]
 mod draw;
 
-pub use draw::app_rgba;
+use crate::easter;
 
 /// Ícono de la bandeja (estado grabando/pausado).
 pub fn hicon(size: u32, on: bool) -> HICON {
-    let px = draw::status_rgba(size, on);
+    let mut px = if easter::enabled() {
+        draw::xaste_rgba(size)
+    } else {
+        draw::app_rgba(size)
+    };
+    if !on {
+        for p in px.as_chunks_mut::<4>().0 {
+            p[0] = (p[0] as u16 * 110 / 255) as u8;
+            p[1] = (p[1] as u16 * 110 / 255) as u8;
+            p[2] = (p[2] as u16 * 110 / 255) as u8;
+        }
+    }
     // BGRA premultiplicado para GDI.
     let mut bgra = vec![0u8; px.len()];
     for i in (0..px.len()).step_by(4) {
@@ -32,7 +44,13 @@ pub fn hicon(size: u32, on: bool) -> HICON {
     }
 }
 
-/// Ícono de las ventanas (egui).
+/// Ícono de las ventanas (egui), el que se ve en la barra de tareas.
 pub fn window_icon() -> eframe::egui::IconData {
-    eframe::egui::IconData { rgba: app_rgba(64), width: 64, height: 64 }
+    let rgba = if easter::enabled() { draw::xaste_rgba(64) } else { draw::app_rgba(64) };
+    eframe::egui::IconData { rgba, width: 64, height: 64 }
+}
+
+/// Píxeles RGBA (256×256) del logo de Xaste, para dibujarlo en la interfaz.
+pub fn xaste_rgba_source() -> &'static [u8] {
+    draw::XASTE
 }

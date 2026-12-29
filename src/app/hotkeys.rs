@@ -17,7 +17,14 @@ use windows::Win32::UI::WindowsAndMessaging::{GetMessageTime, RI_KEY_BREAK, RI_K
 
 use super::keys::{down, hotkey_name, modifier};
 use crate::config::GlobalAction;
+use crate::easter::{Event as XasteEvent, Sequence};
 use crate::log::log;
+
+/// Lo que dispara una tecla escuchada por Raw Input: un atajo global o la secuencia del easter egg.
+pub enum HotkeyEvent {
+    Action(GlobalAction),
+    Xaste(XasteEvent),
+}
 
 /// Los dos avisos de una misma pulsación salen juntos de Windows, uno detrás del otro y con la misma hora
 /// (±1 tic de 16 ms); nadie aprieta dos veces el mismo atajo en menos que esto.
@@ -44,6 +51,8 @@ pub struct Hotkeys {
     held: Vec<Held>,
     /// Última acción disparada y la hora de la tecla que la disparó (`GetMessageTime`).
     last: Option<(GlobalAction, i32)>,
+    /// Secuencia del easter egg (Ctrl+Alt+. + "xaste8" / Ctrl+Alt+E).
+    sequence: Sequence,
 }
 
 /// Recibe el teclado por Raw Input en `hwnd`, con estas opciones.
@@ -58,7 +67,7 @@ impl Hotkeys {
         if let Err(e) = listen_keyboard(hwnd, RIDEV_INPUTSINK) {
             log(&format!("Raw Input no disponible, los atajos dependen solo de RegisterHotKey: {e}"));
         }
-        Self { hwnd, active: Vec::new(), held: Vec::new(), last: None }
+        Self { hwnd, active: Vec::new(), held: Vec::new(), last: None, sequence: Sequence::default() }
     }
 
     /// Registra estos atajos en lugar de los anteriores. Devuelve los nombres de los que usa otro programa.
@@ -87,25 +96,29 @@ impl Hotkeys {
     /// `WM_HOTKEY` o `WM_INPUT`: la acción del atajo, si es el primer aviso de esa pulsación. Se compara la hora
     /// en que Windows puso cada mensaje en la cola y no la de ahora: si la bandeja estuvo ocupada (pausar
     /// detiene la grabadora), dos pulsaciones seguidas se leen juntas pero siguen siendo dos.
-    pub fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<GlobalAction> {
+    pub fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<HotkeyEvent> {
         let t = unsafe { GetMessageTime() };
-        let a = match msg {
-            WM_HOTKEY => GlobalAction::from_id(wp.0 as i32)?,
-            WM_INPUT => self.pressed(lp, t)?,
-            _ => return None,
-        };
-        if self.last.is_some_and(|(prev, pt)| prev == a && within(t, pt, SAME_PRESS_MS)) {
-            return None;
+        match msg {
+            WM_HOTKEY => {
+                let a = GlobalAction::from_id(wp.0 as i32)?;
+                if self.duplicate(a, t) {
+                    return None;
+                }
+                self.last = Some((a, t));
+                Some(HotkeyEvent::Action(a))
+            }
+            WM_INPUT => self.pressed(lp, t),
+            _ => None,
         }
-        if msg == WM_INPUT {
-            log(&format!("atajo {a:?} por Raw Input"));
-        }
-        self.last = Some((a, t));
-        Some(a)
+    }
+
+    /// ¿Es el mismo aviso de la misma pulsación que ya llegó por el otro camino?
+    fn duplicate(&self, a: GlobalAction, t: i32) -> bool {
+        self.last.is_some_and(|(prev, pt)| prev == a && within(t, pt, SAME_PRESS_MS))
     }
 
     /// El atajo que se acaba de apretar según Raw Input (las repeticiones al mantenerlo no cuentan).
-    fn pressed(&mut self, lp: LPARAM, t: i32) -> Option<GlobalAction> {
+    fn pressed(&mut self, lp: LPARAM, t: i32) -> Option<HotkeyEvent> {
         let mut raw = RAWINPUT::default();
         let mut size = size_of::<RAWINPUT>() as u32;
         let header = size_of::<RAWINPUTHEADER>() as u32;
@@ -131,8 +144,18 @@ impl Hotkeys {
             }
             None => self.held.push(Held { vk, scan, time: t }),
         }
+        let mods = self.mods(t);
         // Mismos modificadores exactos que pide RegisterHotKey (Ctrl + F9 no es F9).
-        self.active.iter().find(|&&(_, k, m)| k == vk && m == self.mods(t)).map(|&(a, ..)| a)
+        if let Some(&(a, ..)) = self.active.iter().find(|&&(_, k, m)| k == vk && m == mods) {
+            if self.duplicate(a, t) {
+                return None;
+            }
+            log(&format!("atajo {a:?} por Raw Input"));
+            self.last = Some((a, t));
+            return Some(HotkeyEvent::Action(a));
+        }
+        // Raw Input ve todas las teclas: por acá pasa la secuencia del easter egg.
+        self.sequence.key(vk, mods).map(HotkeyEvent::Xaste)
     }
 
     /// Modificadores apretados cuando se apretó la tecla de la hora `t`. Si Windows no avisó que se soltó uno

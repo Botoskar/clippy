@@ -30,7 +30,7 @@ use super::track::{self, Input, Track};
 use super::{game, mux, screen};
 use crate::config::{CaptureMode, Config};
 use crate::editor::library::{clean_name, next_stem};
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::log::log;
 use crate::mf::{frames_at, time_of, Mf};
 use crate::ui_kit::sound;
@@ -174,18 +174,31 @@ impl Why {
         }
     }
 
-    /// Para la pantalla.
+    /// Para la pantalla, en el idioma de la interfaz.
     fn reason(self, game: Option<&str>) -> String {
-        // Al principio de la frase, "The game".
-        let (g, first) = game.map_or(("the game", "The game"), |g| (g, g));
-        match self {
-            Why::Blocked => format!(
-                "{first} is keeping its window out of screen capture, so clips only have what's behind it. Restarting {g} usually fixes it."
+        let g = game.unwrap_or(tr!("el juego", "the game", "o jogo"));
+        let text = match self {
+            Why::Blocked => trf!(
+                "{g} no deja capturar su ventana, así que los clips solo muestran lo que hay detrás. Cerrar y volver a abrir {g} normalmente lo arregla.",
+                "{g} is keeping its window out of screen capture, so clips only have what's behind it. Restarting {g} usually fixes it.",
+                "{g} está impedindo a captura da janela, então os clipes mostram só o que está atrás. Reiniciar {g} costuma resolver."
             ),
-            Why::Exclusive => format!(
-                "{first} is in exclusive full screen, so Windows doesn't show it to ClipEz and clips only have the desktop. Set {g}'s display mode to borderless or windowed fullscreen."
+            Why::Exclusive => trf!(
+                "{g} está en pantalla completa exclusiva, así que Windows no se lo muestra a ClipEz y los clips solo tienen el escritorio. Poné el modo de pantalla de {g} en «sin bordes» o «ventana a pantalla completa».",
+                "{g} is in exclusive full screen, so Windows doesn't show it to ClipEz and clips only have the desktop. Set {g}'s display mode to borderless or windowed fullscreen.",
+                "{g} está em tela cheia exclusiva, então o Windows não mostra para o ClipEz e os clipes têm só a área de trabalho. Coloque o modo de tela do {g} em «sem bordas» ou «janela em tela cheia»."
             ),
-            Why::Unknown => format!("Windows isn't showing {g} to ClipEz, so clips only have the desktop. ClipEz keeps trying by itself."),
+            Why::Unknown => trf!(
+                "Windows no le muestra {g} a ClipEz, así que los clips solo tienen el escritorio. Si {g} está en pantalla completa exclusiva, probá «sin bordes»; ClipEz sigue intentando solo.",
+                "Windows isn't showing {g} to ClipEz, so clips only have the desktop. If {g} is in exclusive full screen, try borderless; ClipEz keeps trying by itself.",
+                "O Windows não mostra {g} para o ClipEz, então os clipes têm só a área de trabalho. Se {g} estiver em tela cheia exclusiva, tente «sem bordas»; o ClipEz continua tentando sozinho."
+            ),
+        };
+        // Al principio de la frase, "El juego" / "The game" / "O jogo".
+        let mut chars = text.chars();
+        match chars.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            None => text,
         }
     }
 }
@@ -1394,6 +1407,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn hidden_reason_for_exclusive_full_screen_is_localized_and_mentions_borderless() {
+        crate::i18n::set(crate::i18n::Language::Es);
+        let msg = Why::Exclusive.reason(Some("ACOrigins"));
+        assert!(msg.starts_with("ACOrigins está en pantalla completa exclusiva"), "{msg}");
+        assert!(msg.contains("sin bordes"), "{msg}");
+        let no_game = Why::Unknown.reason(None);
+        assert!(no_game.starts_with("Windows no le muestra el juego"), "{no_game}");
     }
 
     #[test]

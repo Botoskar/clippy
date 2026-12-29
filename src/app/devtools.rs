@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::{RIDEV_NOHOTKEYS, RIDEV_NOLEGACY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::hotkeys::{listen_keyboard, Hotkeys};
+use super::hotkeys::{listen_keyboard, HotkeyEvent, Hotkeys};
 use super::keys::{MOD_CTRL, MOD_SHIFT};
 use crate::config::GlobalAction;
 
@@ -110,7 +110,7 @@ extern "system" fn listener(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     if m == WM_HOTKEY {
         HOTKEY_MSGS.with(|n| *n.borrow_mut() += 1);
     }
-    if let Some(a) = HOTKEYS.with(|k| k.borrow_mut().as_mut()?.on_message(m, wp, lp)) {
+    if let Some(HotkeyEvent::Action(a)) = HOTKEYS.with(|k| k.borrow_mut().as_mut()?.on_message(m, wp, lp)) {
         FIRED.with(|v| v.borrow_mut().push((a, if m == WM_HOTKEY { "WM_HOTKEY" } else { "Raw Input" })));
     }
     unsafe { DefWindowProcW(h, m, wp, lp) }

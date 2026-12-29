@@ -247,8 +247,13 @@ impl Capture {
     }
 
     /// El modo de video del monitor cambió desde que se abrió la captura (pantalla completa exclusiva).
+    /// Compara resolución y Hz actuales contra el modo guardado del escritorio: un juego que pone
+    /// 1920x1080 a 60 Hz en un escritorio de 1920x1080 a 200 Hz también es exclusiva.
     pub fn mode_changed(&self) -> bool {
-        screen::desktop(&self.out.name).is_some_and(|d| d != (self.width, self.height) && d != (self.height, self.width))
+        match (screen::desktop_mode(&self.out.name), screen::current_mode(&self.out.name)) {
+            (Some(saved), Some(now)) => saved != now,
+            _ => screen::desktop(&self.out.name).is_some_and(|d| d != (self.width, self.height) && d != (self.height, self.width)),
+        }
     }
 
     /// Llegan imágenes nuevas después de `since` y el modo de video del monitor es el del escritorio: la del

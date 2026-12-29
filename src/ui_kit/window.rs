@@ -94,7 +94,7 @@ pub fn window_options(title: &str, min: [f32; 2]) -> eframe::NativeOptions {
 /// Prueba (CLIPPY_TEST_WINDOW=<ancho>x<alto>): la ventana se abre de ese tamaño y sin maximizar (lo más chico es su
 /// tamaño mínimo), para ver cómo queda angosta.
 #[cfg(feature = "devtools")]
-fn test_window() -> Option<[f32; 2]> {
+pub(crate) fn test_window() -> Option<[f32; 2]> {
     let s = std::env::var("CLIPPY_TEST_WINDOW").ok()?;
     let (w, h) = s.split_once('x')?;
     Some([w.parse().ok()?, h.parse().ok()?])
@@ -102,7 +102,7 @@ fn test_window() -> Option<[f32; 2]> {
 
 /// Prueba (`CLIPPY_TEST_POS=x,y`): posición en pantalla de la esquina superior izquierda (píxeles físicos aprox.).
 #[cfg(feature = "devtools")]
-fn test_position() -> Option<[i32; 2]> {
+pub(crate) fn test_position() -> Option<[i32; 2]> {
     let s = std::env::var("CLIPPY_TEST_POS").ok()?;
     let (x, y) = s.split_once(',')?;
     Some([x.trim().parse().ok()?, y.trim().parse().ok()?])

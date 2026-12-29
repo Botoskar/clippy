@@ -15,12 +15,13 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::autostart;
-use super::hotkeys::Hotkeys;
+use super::hotkeys::{HotkeyEvent, Hotkeys};
 use super::keys::hotkey_name;
 use super::status::{self, Status};
 use super::mode::{tray_class, tray_mutex, tray_running, Mode, Window, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE, WM_VERSION};
 use super::update;
 use crate::config::{self, Config, GlobalAction};
+use crate::easter::{self, Event as EasterEvent};
 use crate::i18n::{tr, trf};
 use crate::log::log;
 use crate::record::recorder::{Event, Notify, Recorder};
@@ -135,6 +136,11 @@ pub fn run(background: bool) {
                     false,
                 )
             });
+        }
+        // Easter egg de Xaste: si venía pendiente, mostrar la animación una vez (después del reinicio).
+        if easter::enabled_raw() && easter::take_splash() {
+            Mode::Splash.launch();
+            log("easter egg de Xaste: animación");
         }
         if first_run || !background {
             open_settings();
@@ -385,6 +391,39 @@ impl App {
         }
     }
 
+    /// Activa el easter egg de Xaste: logo en toda la app, animación y un reinicio del cliente.
+    fn activate_xaste(&mut self) {
+        if easter::enabled_raw() {
+            return;
+        }
+        easter::set_enabled(true);
+        easter::request_splash();
+        log("easter egg de Xaste activado");
+        self.restart(false);
+    }
+
+    /// Desactiva el easter egg de Xaste: sonido descendente, reinicio y todo vuelve al logo normal.
+    fn disable_xaste(&mut self) {
+        if !easter::enabled_raw() {
+            return;
+        }
+        easter::set_enabled(false);
+        log("easter egg de Xaste desactivado");
+        self.restart(true);
+    }
+
+    /// Lanza el proceso de reinicio y cierra este cliente. Si no se pudo lanzar, sigue abierto.
+    fn restart(&mut self, with_sound: bool) {
+        let spawned = std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| Mode::Restart { with_sound }.spawn(&exe).is_ok());
+        if spawned {
+            self.quit();
+        } else {
+            log("no se pudo lanzar el reinicio del easter egg");
+        }
+    }
+
     /// Cierra todo: grabadora, editor y ventana principal.
     fn quit(&mut self) {
         Window::Editor.close();
@@ -497,6 +536,22 @@ fn run_action(action: GlobalAction) {
     }
 }
 
+fn run_easter(ev: EasterEvent) {
+    match ev {
+        // Ctrl + Alt + . (o Ctrl + Alt + X): fanfarria de activación del easter egg.
+        EasterEvent::Start => sound::play_unlock(),
+        // Cada tecla correcta de "xaste8", con el tono subiendo.
+        EasterEvent::Key(step) => sound::play_key(step),
+        EasterEvent::Complete(step) => {
+            sound::play_key(step);
+            with_app(|a| a.activate_xaste());
+        }
+        EasterEvent::Disable => {
+            with_app(|a| a.disable_xaste());
+        }
+    }
+}
+
 fn open_clips_folder() {
     if let Some(d) = with_app(|a| a.cfg.output_dir.clone()) {
         open_folder(&d);
@@ -519,8 +574,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_HOTKEY | WM_INPUT => {
-            if let Some(action) = with_app(|a| a.hotkeys.on_message(msg, wp, lp)).flatten() {
-                run_action(action);
+            if let Some(ev) = with_app(|a| a.hotkeys.on_message(msg, wp, lp)).flatten() {
+                match ev {
+                    HotkeyEvent::Action(action) => run_action(action),
+                    HotkeyEvent::Xaste(e) => run_easter(e),
+                }
             }
             // Con WM_INPUT, Windows libera la tecla leída en DefWindowProc.
             DefWindowProcW(hwnd, msg, wp, lp)

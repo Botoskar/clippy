@@ -7,8 +7,8 @@ use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_REGISTRY_SETTINGS, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
+    ENUM_REGISTRY_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 
 pub struct Screen {
@@ -106,15 +106,31 @@ pub fn rotated(name: &str) -> bool {
     })
 }
 
+/// Resolución y Hz del modo `init` (guardado del escritorio o el actual) del monitor `name`.
+fn mode(name: &str, init: ENUM_DISPLAY_SETTINGS_MODE) -> Option<(u32, u32, u32)> {
+    let wname: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe { EnumDisplaySettingsW(PCWSTR(wname.as_ptr()), init, &mut dm) }
+        .as_bool()
+        .then_some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+        .filter(|&(w, h, _)| w > 0 && h > 0)
+}
+
 /// Resolución del escritorio que eligió el usuario en Windows (la guardada, no la que puso un juego
 /// en pantalla completa). None si no se puede leer.
 pub fn desktop(name: &str) -> Option<(u32, u32)> {
-    let wname: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    unsafe { EnumDisplaySettingsW(PCWSTR(wname.as_ptr()), ENUM_REGISTRY_SETTINGS, &mut dm) }
-        .as_bool()
-        .then_some((dm.dmPelsWidth, dm.dmPelsHeight))
-        .filter(|&(w, h)| w > 0 && h > 0)
+    mode(name, ENUM_REGISTRY_SETTINGS).map(|(w, h, _)| (w, h))
+}
+
+/// Resolución y Hz del escritorio guardado (lo que eligió el usuario en Windows).
+pub fn desktop_mode(name: &str) -> Option<(u32, u32, u32)> {
+    mode(name, ENUM_REGISTRY_SETTINGS)
+}
+
+/// Resolución y Hz del modo de video que tiene puesto el monitor ahora (un juego en pantalla completa
+/// exclusiva lo cambia sin tocar el escritorio guardado).
+pub fn current_mode(name: &str) -> Option<(u32, u32, u32)> {
+    mode(name, ENUM_CURRENT_SETTINGS)
 }
 
 fn header(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, size: usize, adapter: windows::Win32::Foundation::LUID, id: u32) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {

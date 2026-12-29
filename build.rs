@@ -20,6 +20,7 @@ fn png(size: u32) -> Vec<u8> {
 fn main() {
     println!("cargo:rerun-if-changed=src/ui_kit/icon_draw.rs");
     println!("cargo:rerun-if-changed=assets/logo-256.rgba");
+    println!("cargo:rerun-if-changed=assets/xaste-256.rgba");
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];

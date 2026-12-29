@@ -7,6 +7,7 @@ mod config;
 #[cfg(feature = "devtools")]
 mod devtools;
 mod discord;
+mod easter;
 mod editor;
 mod i18n;
 mod log;
@@ -31,6 +32,8 @@ fn main() {
     config::load();
     match mode {
         Mode::ApplyUpdate(target) => std::process::exit(app::update::apply(&target)),
+        Mode::Restart { with_sound } => std::process::exit(app::restart::run(with_sound)),
+        Mode::Splash => easter::splash::run(),
         Mode::Settings => settings::run(),
         Mode::Editor(file) => editor::run(file),
         Mode::Tray { background } => app::tray::run(background),

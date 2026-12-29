@@ -1587,14 +1587,35 @@ pub fn keycap(ui: &mut egui::Ui, label: &str, waiting: bool) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Mini logo (azulejo negro con el símbolo de grabación).
+/// Mini logo (azulejo negro con el símbolo de grabación). Con el easter egg de Xaste activo, el logo de Xaste.
 pub fn app_mark(ui: &mut egui::Ui, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if crate::easter::enabled() {
+        let tex = xaste_texture(ui.ctx());
+        ui.painter().image(
+            tex.id(),
+            r,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
     let p = ui.painter();
     p.rect_filled(r, size * 0.22, colors::app_mark_fill());
     let mark = if colors::ui_is_light() { strong() } else { WHITE };
     p.circle_stroke(r.center(), size * 0.28, Stroke::new(size * 0.07, mark));
     p.circle_filled(r.center(), size * 0.13, mark);
+}
+
+fn xaste_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("xaste_app_mark");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([256, 256], crate::ui_kit::icon::xaste_rgba_source());
+    let tex = ctx.load_texture("xaste_app_mark", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
 }
 
 /// Una línea de texto (toma el color al dibujarla), cortada con "…" si pasa de `max_w`.

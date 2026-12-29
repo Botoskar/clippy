@@ -539,10 +539,14 @@ impl eframe::App for SettingsApp {
             .exact_width(260.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 18.0)))
-            .show(ctx, |ui| self.nav(ui));
+            .show(ctx, |ui| {
+                crate::easter::snow::paint(ui);
+                self.nav(ui);
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::symmetric(PAGE_MARGIN.x, 0.0)))
             .show(ctx, |ui| {
+                crate::easter::snow::paint(ui);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.add_space(PAGE_MARGIN.y);
                     centered(ui, 860.0, |ui| {

@@ -2,8 +2,10 @@
 #![allow(dead_code)]
 
 /// Logo de la app, 256×256 RGBA sin premultiplicar. El recorte ya trae el fondo transparente.
-const LOGO: &[u8] = include_bytes!("../../assets/logo-256.rgba");
-const LOGO_SIZE: u32 = 256;
+pub const LOGO: &[u8] = include_bytes!("../../assets/logo-256.rgba");
+/// Logo de Xaste (easter egg), 256×256 RGBA sin premultiplicar.
+pub const XASTE: &[u8] = include_bytes!("../../assets/xaste-256.rgba");
+pub const LOGO_SIZE: u32 = 256;
 
 /// Ícono de estado (bandeja). Grabando: el logo. Pausado: el mismo logo, más apagado.
 pub fn status_rgba(size: u32, on: bool) -> Vec<u8> {
@@ -20,6 +22,15 @@ pub fn status_rgba(size: u32, on: bool) -> Vec<u8> {
 
 /// Ícono de la app, escalado desde el logo.
 pub fn app_rgba(size: u32) -> Vec<u8> {
+    scaled(LOGO, size)
+}
+
+/// Logo de Xaste, escalado al tamaño pedido.
+pub fn xaste_rgba(size: u32) -> Vec<u8> {
+    scaled(XASTE, size)
+}
+
+fn scaled(src: &[u8], size: u32) -> Vec<u8> {
     let mut v = vec![0u8; (size * size * 4) as usize];
     if size == 0 {
         return v;
@@ -29,7 +40,7 @@ pub fn app_rgba(size: u32) -> Vec<u8> {
         for x in 0..size {
             let sx = (x as f32 + 0.5) * scale - 0.5;
             let sy = (y as f32 + 0.5) * scale - 0.5;
-            let px = sample(sx, sy);
+            let px = sample(src, sx, sy);
             let i = ((y * size + x) * 4) as usize;
             v[i..i + 4].copy_from_slice(&px);
         }
@@ -37,15 +48,15 @@ pub fn app_rgba(size: u32) -> Vec<u8> {
     v
 }
 
-fn sample(x: f32, y: f32) -> [u8; 4] {
+fn sample(src: &[u8], x: f32, y: f32) -> [u8; 4] {
     let x0 = x.floor() as i32;
     let y0 = y.floor() as i32;
     let tx = x - x0 as f32;
     let ty = y - y0 as f32;
-    let p00 = texel(x0, y0);
-    let p10 = texel(x0 + 1, y0);
-    let p01 = texel(x0, y0 + 1);
-    let p11 = texel(x0 + 1, y0 + 1);
+    let p00 = texel(src, x0, y0);
+    let p10 = texel(src, x0 + 1, y0);
+    let p01 = texel(src, x0, y0 + 1);
+    let p11 = texel(src, x0 + 1, y0 + 1);
     let mut out = [0u8; 4];
     for c in 0..4 {
         let top = p00[c] as f32 * (1.0 - tx) + p10[c] as f32 * tx;
@@ -55,9 +66,9 @@ fn sample(x: f32, y: f32) -> [u8; 4] {
     out
 }
 
-fn texel(x: i32, y: i32) -> [u8; 4] {
+fn texel(src: &[u8], x: i32, y: i32) -> [u8; 4] {
     let x = x.clamp(0, LOGO_SIZE as i32 - 1) as u32;
     let y = y.clamp(0, LOGO_SIZE as i32 - 1) as u32;
     let i = ((y * LOGO_SIZE + x) * 4) as usize;
-    [LOGO[i], LOGO[i + 1], LOGO[i + 2], LOGO[i + 3]]
+    [src[i], src[i + 1], src[i + 2], src[i + 3]]
 }

@@ -259,12 +259,18 @@ impl eframe::App for EditorApp {
             shell::View::Library => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(card()).inner_margin(Margin::symmetric(16.0, 14.0)))
-                    .show(ctx, |ui| self.library_view(ui));
+                    .show(ctx, |ui| {
+                        crate::easter::snow::paint(ui);
+                        self.library_view(ui);
+                    });
             }
             shell::View::Outbox => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
-                    .show(ctx, |ui| self.outbox_view(ui));
+                    .show(ctx, |ui| {
+                        crate::easter::snow::paint(ui);
+                        self.outbox_view(ui);
+                    });
             }
             shell::View::Edit => {
                 let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
@@ -305,7 +311,10 @@ impl eframe::App for EditorApp {
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(bg()).inner_margin(Margin::same(18.0)))
-                    .show(ctx, |ui| self.preview(ui));
+                    .show(ctx, |ui| {
+                        crate::easter::snow::paint(ui);
+                        self.preview(ui);
+                    });
             }
         }
 

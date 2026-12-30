@@ -14,7 +14,9 @@ use super::capture::Frame;
 
 /// Conversiones mandadas a la GPU que todavía no se le pasaron al encoder. Si se llena (la placa va atrasada con
 /// un juego al 100 %), ese cuadro no se convierte. El resto del pool queda para las que el encoder sigue leyendo.
-const IN_FLIGHT: usize = 8;
+/// El encoder de la placa pide en ráfagas: con la fila más chica que el pool, los cuadros que llegan en el medio
+/// se salteaban aunque el encoder los fuera a pedir después (a 60 fps se perdían ~9 por segundo). Al pool entero.
+const IN_FLIGHT: usize = 16;
 
 /// Una imagen convertida del pool, con lo que avisa cuándo la GPU terminó de escribirla.
 struct Slot {

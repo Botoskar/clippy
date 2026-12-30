@@ -104,6 +104,12 @@ struct EditorApp {
     assets: Vec<Asset>,
     /// Catálogo completo (`scan_all`) para la vista Biblioteca.
     catalog: Vec<Asset>,
+    /// Vista derivada del catálogo (filtro + orden + agrupación + contadores por carpeta), cacheada.
+    catalog_view: Option<browser::CatalogView>,
+    /// Versión del catálogo: sube en cada escaneo (invalida la vista cacheada).
+    catalog_gen: u64,
+    /// Versión de los favoritos (invalida la vista cacheada).
+    favorites_gen: u64,
     /// Exportaciones en la carpeta de salida (vista Salida).
     outbox_assets: Vec<Asset>,
     scan_due: bool,
@@ -421,6 +427,7 @@ impl EditorApp {
             self.favorites.insert(key);
         }
         library::save_favorites(&self.favorites);
+        self.favorites_gen += 1;
     }
 
     pub(super) fn is_favorite(&self, path: &std::path::Path) -> bool {
@@ -445,6 +452,9 @@ impl EditorApp {
             prefs: Prefs::load(),
             assets: Vec::new(),
             catalog: Vec::new(),
+            catalog_view: None,
+            catalog_gen: 0,
+            favorites_gen: 0,
             outbox_assets: Vec::new(),
             scan_due: false,
             last_scan: None,

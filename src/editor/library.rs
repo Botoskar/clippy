@@ -711,10 +711,6 @@ pub fn lib_filter_counts(assets: &[Asset], on_timeline: &HashSet<PathBuf>, favor
     (all, edited, imported, fav)
 }
 
-pub fn assets_in_folder(assets: &[Asset], dir: &Path) -> usize {
-    assets.iter().filter(|a| a.path.parent() == Some(dir)).count()
-}
-
 /// El `.cam.mp4` de una segunda pantalla: "Clippy 4.cam.mp4" junto a "Clippy 4.mp4". No se lista solo en la
 /// biblioteca: es la cámara del clip principal.
 pub fn is_cam(p: &Path) -> bool {
@@ -1542,7 +1538,6 @@ mod tests {
         assert_eq!(filter_section(&assets, all.clone(), &LibFilter::Favorites, &tl, &fav), vec![1]);
         let (a, e, i, f) = lib_filter_counts(&assets, &tl, &fav);
         assert_eq!((a, e, i, f), (2, 1, 1, 1));
-        assert_eq!(assets_in_folder(&assets, Path::new(".")), 0);
         assert_eq!(build_catalog_cells(&assets, &[0, 1], LibSort::TitleAsc).len(), 2);
         assert!(matches!(build_catalog_cells(&assets, &[0, 1], LibSort::ModifiedDesc).first(), Some(GridCell::DayHeader(_))));
     }

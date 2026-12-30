@@ -128,8 +128,35 @@ struct CatalogKey {
     catalog_gen: u64,
     /// Versión de los favoritos.
     favorites_gen: u64,
-    /// Resumen de la línea de tiempo (rutas y tramos), para el filtro «Editados».
+    /// Resumen de la línea de tiempo (solo el conjunto de rutas), para el filtro «Editados».
     timeline_hash: u64,
+    /// Día local actual (año/mes/día empaquetado): los encabezados «Hoy»/«Ayer» cambian al cruzar medianoche.
+    local_day: i64,
+}
+
+/// Día local de ahora, empaquetado como `año*10000 + mes*100 + día` (una llamada por cuadro: si cambia el día
+/// local, la vista cacheada se recalcula y los encabezados «Hoy»/«Ayer» vuelven a quedar bien).
+fn local_day_key() -> i64 {
+    pack_local_day(library::local_day(std::time::SystemTime::now(), library::local_offset_secs()))
+}
+
+fn pack_local_day((y, m, d): (i32, u32, u32)) -> i64 {
+    i64::from(y) * 10_000 + i64::from(m) * 100 + i64::from(d)
+}
+
+/// Hash del conjunto de rutas de la línea de tiempo (para el filtro «Editados»): el orden y los tramos no
+/// importan, y dos copias de la misma ruta dan el mismo hash. Se ordena y se sacan duplicados para que el
+/// hash sea estable.
+fn timeline_hash_of(paths: &[&std::path::Path]) -> u64 {
+    let mut sorted: Vec<&std::path::Path> = paths.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut h = DefaultHasher::new();
+    sorted.len().hash(&mut h);
+    for p in sorted {
+        p.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Lo que la vista Biblioteca usa del catálogo, precalculado y cacheado hasta que cambie su clave.
@@ -146,7 +173,12 @@ pub(super) struct CatalogView {
 
 impl CatalogView {
     /// Construye la vista desde el catálogo y su clave (lo que hacía `EditorApp` en cada cuadro).
-    fn build(catalog: &[Asset], key: &CatalogKey, on_timeline: &HashSet<PathBuf>, favorites: &HashSet<PathBuf>) -> Self {
+    fn build(
+        catalog: &[Asset],
+        key: &CatalogKey,
+        on_timeline: &HashSet<PathBuf>,
+        favorites: &HashSet<PathBuf>,
+    ) -> Self {
         let mut idx = library::filter_indices(catalog, &key.query);
         idx = library::filter_section(catalog, idx, &key.filter, on_timeline, favorites);
         library::sort_indices(catalog, &mut idx, key.sort);
@@ -463,21 +495,15 @@ impl EditorApp {
     }
 
     fn timeline_hash(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.tracks.iter().map(|t| t.clips.len()).sum::<usize>().hash(&mut h);
-        for t in &self.tracks {
-            for c in &t.clips {
-                c.path.hash(&mut h);
-                c.start.hash(&mut h);
-                c.end().hash(&mut h);
-            }
-        }
-        h.finish()
+        let paths: Vec<&std::path::Path> =
+            self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.as_path())).collect();
+        timeline_hash_of(&paths)
     }
 
     /// La vista derivada del catálogo (filter → filtro de sección → orden → agrupación), cacheada: se recalcula
-    /// solo si cambió la búsqueda, el filtro, el orden, el catálogo (escaneo/altas/bajas), los favoritos o la
-    /// línea de tiempo. Sin cambios, cada cuadro reusa lo ya calculado.
+    /// solo si cambió la búsqueda, el filtro, el orden, el catálogo (escaneo/altas/bajas), los favoritos, la
+    /// línea de tiempo o el día local (los encabezados «Hoy»/«Ayer»). Sin cambios, cada cuadro reusa lo ya
+    /// calculado.
     pub(super) fn catalog_view(&mut self) -> &CatalogView {
         let key = CatalogKey {
             query: self.browser.query.trim().to_owned(),
@@ -486,6 +512,7 @@ impl EditorApp {
             catalog_gen: self.catalog_gen,
             favorites_gen: self.favorites_gen,
             timeline_hash: self.timeline_hash(),
+            local_day: local_day_key(),
         };
         if self.catalog_view.as_ref().is_none_or(|v| v.key != key) {
             let view = CatalogView::build(&self.catalog, &key, &self.timeline_paths(), &self.favorites);
@@ -525,7 +552,8 @@ impl EditorApp {
     }
 
     pub(super) fn draw_catalog_grid(&mut self, ui: &mut egui::Ui, todo: &mut Vec<LibraryDo>) {
-        let cells = self.catalog_view().cells.clone();        let mut local: Vec<Do> = Vec::new();
+        let cells = self.catalog_view().cells.clone();
+        let mut local: Vec<Do> = Vec::new();
         if cells.is_empty() {
             ui.add_space(24.0);
             if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
@@ -1603,7 +1631,27 @@ mod catalog_view_tests {
     }
 
     fn key(query: &str, filter: library::LibFilter, sort: library::LibSort, cat: u64, fav: u64, tl: u64) -> CatalogKey {
-        CatalogKey { query: query.into(), filter, sort, catalog_gen: cat, favorites_gen: fav, timeline_hash: tl }
+        key_day(query, filter, sort, cat, fav, tl, 20_261_230)
+    }
+
+    fn key_day(
+        query: &str,
+        filter: library::LibFilter,
+        sort: library::LibSort,
+        cat: u64,
+        fav: u64,
+        tl: u64,
+        day: i64,
+    ) -> CatalogKey {
+        CatalogKey {
+            query: query.into(),
+            filter,
+            sort,
+            catalog_gen: cat,
+            favorites_gen: fav,
+            timeline_hash: tl,
+            local_day: day,
+        }
     }
 
     fn catalog() -> Vec<Asset> {
@@ -1629,7 +1677,8 @@ mod catalog_view_tests {
         // Con espacios de más, la búsqueda es la misma recortada.
         let k1 = key("clip 001", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
         let k2 = key("  clip 001  ", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
-        assert_eq!(CatalogView::build(&cat, &k1, &tl, &fav).pick_order, CatalogView::build(&cat, &k2, &tl, &fav).pick_order);
+        let con_espacios = CatalogView::build(&cat, &k2, &tl, &fav);
+        assert_eq!(CatalogView::build(&cat, &k1, &tl, &fav).pick_order, con_espacios.pick_order);
     }
 
     #[test]
@@ -1675,7 +1724,36 @@ mod catalog_view_tests {
         assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 2, 1));
         assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 2));
         // La carpeta del filtro también entra en la clave.
-        assert_ne!(base, key("", library::LibFilter::Folder(PathBuf::from("C:/c")), library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(
+            base,
+            key("", library::LibFilter::Folder(PathBuf::from("C:/c")), library::LibSort::TitleAsc, 1, 1, 1)
+        );
+        // Cambia el día local (cruzó medianoche o la zona): los encabezados «Hoy»/«Ayer» quedan viejos.
+        assert_ne!(base, key_day("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1, 20_261_231));
+    }
+
+    #[test]
+    fn el_hash_de_la_linea_cambia_al_agregar_o_quitar_rutas() {
+        let a = std::path::Path::new("C:/c/clip_000.mp4");
+        let b = std::path::Path::new("C:/c/clip_001.mp4");
+        let vacio = timeline_hash_of(&[]);
+        let con_a = timeline_hash_of(&[a]);
+        // Agregar una ruta cambia el hash; quitarla (o duplicarla, mismo conjunto) vuelve al anterior.
+        assert_ne!(vacio, con_a);
+        assert_eq!(con_a, timeline_hash_of(&[a, a]));
+        assert_ne!(con_a, timeline_hash_of(&[a, b]));
+        // El orden no importa: el mismo conjunto da el mismo hash.
+        assert_eq!(timeline_hash_of(&[a, b]), timeline_hash_of(&[b, a]));
+    }
+
+    #[test]
+    fn el_dia_local_empaqueta_distinto_ante_cambio_de_dia() {
+        assert_eq!(pack_local_day((2026, 12, 30)), 20_261_230);
+        // Medianoche: pasa de un día al siguiente (y de año, al 1 de enero).
+        assert_ne!(pack_local_day((2026, 12, 30)), pack_local_day((2026, 12, 31)));
+        assert_ne!(pack_local_day((2026, 12, 31)), pack_local_day((2027, 1, 1)));
+        // El día de ahora es coherente con el empaquetado (después de 1970-01-01).
+        assert!(local_day_key() > 19_700_101);
     }
 
     #[test]

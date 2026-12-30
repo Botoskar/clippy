@@ -75,6 +75,8 @@ struct SettingsApp {
     clips: (usize, Option<SystemTime>),
     /// Carpeta de los clips y las de cada juego, con sus fechas, la última vez que se contaron.
     clips_seen: Vec<(PathBuf, Option<SystemTime>)>,
+    /// Carpeta de salida con la que se calcularon los clips (para recalcular si el usuario eligió otra).
+    clips_for_dir: PathBuf,
     mics: Vec<(String, String)>,
     /// Versión nueva disponible y estado de la descarga.
     update: Option<(String, String)>,
@@ -132,7 +134,8 @@ impl SettingsApp {
         let ui_sig = appearance::ui_sig();
         appearance::apply_appearance(&ctx, &ui);
         let cfg = config::load();
-        let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), true);
+        let out_dir = cfg.output_dir.clone();
+        let watcher = Watcher::new(ctx.clone(), out_dir.clone(), true);
         let mut s = Self {
             saved: cfg.clone(),
             prev: cfg.clone(),
@@ -154,6 +157,7 @@ impl SettingsApp {
             mtime: config::config_mtime(),
             clips: (0, None),
             clips_seen: Vec::new(),
+            clips_for_dir: out_dir,
             mics: audio::capture_devices(),
             update: None,
             update_status: Default::default(),
@@ -328,38 +332,48 @@ impl SettingsApp {
     }
 
     /// Relee lo que cambia desde afuera (la grabadora, la bandeja, clips nuevos), solo si hubo un aviso.
+    /// Los avisos `app` (logs, config, bandeja) no recontar clips: esos se recalculan solo cuando
+    /// cambió la carpeta de salida (ej. el botón "Cambiar") o hubo un aviso de clips.
     fn poll_outside(&mut self, ctx: &egui::Context) {
         self.reload_ui(ctx);
         self.watcher.set_clips(&self.cfg.output_dir);
-        if !self.watcher.take_changed() {
+        let ev = self.watcher.take_event();
+        if !ev.app && !ev.clips {
             return;
         }
-        self.main_running = find_tray().is_some();
-        self.recorder = status::load();
-        // La grabadora escribe update.json cuando encuentra una versión nueva: el botón aparece al toque,
-        // aunque esta ventana se haya abierto antes de que terminara la consulta.
-        if !self.updating {
-            self.update = update::available();
+        if ev.app {
+            self.main_running = find_tray().is_some();
+            self.recorder = status::load();
+            // La grabadora escribe update.json cuando encuentra una versión nueva: el botón aparece al toque,
+            // aunque esta ventana se haya abierto antes de que terminara la consulta.
+            if !self.updating {
+                self.update = update::available();
+            }
+            // Las novedades quedan listas cuando arranca la grabadora recién actualizada (a veces después
+            // de abrir esta ventana, si hubo que bajar el texto).
+            self.news = update::news();
+            // Si se cambió algo desde la bandeja (ej. pausar), reflejarlo acá.
+            let m = config::config_mtime();
+            if m != self.mtime {
+                self.mtime = m;
+                if self.cfg == self.saved {
+                    let c = config::load();
+                    self.cfg = c.clone();
+                    self.saved = c.clone();
+                    self.prev = c;
+                    self.refresh_discord_masked();
+                }
+            }
         }
-        // Las novedades quedan listas cuando arranca la grabadora recién actualizada (a veces después
-        // de abrir esta ventana, si hubo que bajar el texto).
-        self.news = update::news();
-        let seen = clip_dirs(&self.cfg.output_dir);
-        if self.clips_seen != seen {
-            self.clips = count_clips(&seen);
-            self.clips_seen = seen;
-            self.clips_bytes = clips_folder_bytes(&self.clips_seen);
-        }
-        // Si se cambió algo desde la bandeja (ej. pausar), reflejarlo acá.
-        let m = config::config_mtime();
-        if m != self.mtime {
-            self.mtime = m;
-            if self.cfg == self.saved {
-                let c = config::load();
-                self.cfg = c.clone();
-                self.saved = c.clone();
-                self.prev = c;
-                self.refresh_discord_masked();
+        // El aviso inicial (y los de clips) sí calculan los tamaños al abrir Ajustes; las escrituras
+        // de logs no pasan por acá.
+        if ev.clips || self.cfg.output_dir != self.clips_for_dir {
+            let seen = clip_dirs(&self.cfg.output_dir);
+            self.clips_for_dir = self.cfg.output_dir.clone();
+            if self.clips_seen != seen {
+                self.clips = count_clips(&seen);
+                self.clips_seen = seen;
+                self.clips_bytes = clips_folder_bytes(&self.clips_seen);
             }
         }
         self.reload_ui(ctx);

@@ -517,6 +517,9 @@ impl EditorApp {
             prev_view: shell::View::Library,
         };
         app.scan();
+        // El watcher arranca con el aviso inicial prendido; ya vamos a escanear acá, así que lo
+        // descartamos para no reescanear la biblioteca dos veces al abrir.
+        app.watcher.take_event();
         let notice = app.restore_session();
         #[cfg(feature = "devtools")]
         app.load_test_timeline();

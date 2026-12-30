@@ -120,6 +120,19 @@ impl ToSdr {
         Ok(())
     }
 
+    /// Olvida la vista directa del cuadro del capturador: se sueltó la duplicación o la captura de Windows y el cuadro
+    /// que tenía no sirve más (y en una sesión nueva puede ser otro). Se llama con cada `self.dup = None` /
+    /// `self.wgc = None`.
+    ///
+    /// Nota: Desktop Duplication entrega cuadros sin keyed mutex y puede alternar entre dos texturas de ida y vuelta,
+    /// así que el SRV queda bien cacheado por puntero COM (si vuelve el mismo objeto, es el mismo cuadro); pero si la
+    /// duplicación se pierde y se reabre, el nuevo cuadro puede ser otra textura: por eso `forget_frame` borra la
+    /// caché de la sesión vieja y `direct_ok` vuelve a `true` para reintentar la vista directa.
+    pub fn forget_frame(&mut self) {
+        self.direct = None;
+        self.direct_ok = true;
+    }
+
     /// La vista del cuadro de 16 bits y, si el shader no puede leerlo directo, la copia propia que hay que llenar
     /// (la misma mientras no cambie el tamaño).
     fn view(&mut self, src: &ID3D11Texture2D) -> Result<(ID3D11ShaderResourceView, Option<ID3D11Texture2D>)> {
@@ -138,6 +151,8 @@ impl ToSdr {
                 }
                 Err(e) => {
                     crate::log::log(&format!("HDR: el cuadro no acepta vista directa, se copia primero: {e}"));
+                    // Ni la vista cacheada (si la hubo) sirve más: se va con el cuadro que no la acepta.
+                    self.direct = None;
                     self.direct_ok = false;
                 }
             }
@@ -373,6 +388,15 @@ mod tests {
         assert!(to_sdr.direct_ok && to_sdr.direct.is_some());
         check(&context, &device, &dst);
 
+        // Al soltar el capturador (cambio de sesión, Alt+Tab, …) la vista del cuadro se suelta con él y `direct_ok`
+        // queda en true para reintentar en la sesión nueva.
+        to_sdr.forget_frame();
+        assert!(to_sdr.direct.is_none() && to_sdr.direct_ok);
+        to_sdr.run(&context, &src, &dst, WHITE).unwrap();
+        unsafe { context.Flush() };
+        check(&context, &device, &dst);
+        assert!(to_sdr.direct.is_some());
+
         // El camino viejo con copia, apagando la vista directa: misma imagen de salida.
         to_sdr.direct_ok = false;
         to_sdr.run(&context, &src, &dst, WHITE).unwrap();
@@ -380,7 +404,10 @@ mod tests {
         check(&context, &device, &dst);
     }
 
+    // Medición, no corre por defecto (240 pasadas a 1080p: en una máquina sin GPU las hace WARP y se van minutos).
+    // Correrla a mano: `cargo test --locked hdr_bench -- --ignored --nocapture` (imprime µs/cuadro con y sin copia).
     #[test]
+    #[ignore]
     fn hdr_bench() {
         let (device, context) = device();
         let (w, h) = (1920, 1080);

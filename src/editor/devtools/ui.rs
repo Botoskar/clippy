@@ -155,6 +155,7 @@ pub(super) fn test_ui(steps: &[String]) -> i32 {
     let ctx = egui::Context::default();
     crate::ui_kit::theme::setup_style(&ctx);
     let mut app = EditorApp::new(ctx.clone(), None);
+    app.wait_scan();
     app.set_view(crate::editor::shell::View::Edit);
     let mut sim = Sim { ctx, app, time: 0.0, mods: egui::Modifiers::NONE, at: Pos2::ZERO };
     sim.frame(Vec::new());

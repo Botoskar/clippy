@@ -19,6 +19,7 @@ pub(super) fn test_session(clip: &Path) -> i32 {
     crate::ui_kit::theme::setup_style(&ctx);
     let open = |file: Option<PathBuf>| {
         let mut app = EditorApp::new(ctx.clone(), file);
+        app.wait_scan();
         app.set_view(View::Edit);
         app
     };

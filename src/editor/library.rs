@@ -738,7 +738,7 @@ pub fn is_video(p: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-/// Nombre de carpeta de exportación (biblioteca y `scan_all` la omiten).
+/// Nombre de carpeta de exportación (biblioteca y `scan_library` la omiten).
 pub fn is_exports_dir_name(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "exportados" | "exports")
 }
@@ -748,7 +748,7 @@ pub fn is_temp_clip_path(p: &Path) -> bool {
     p.to_string_lossy().contains("clippy-tmp")
 }
 
-/// Subcarpeta de la raíz de clips que no entra en `scan_all`.
+/// Subcarpeta de la raíz de clips que no entra en `scan_library`.
 pub fn skip_library_subdir(root: &Path, dir: &Path) -> bool {
     dir.parent() == Some(root)
         && dir
@@ -788,8 +788,113 @@ fn asset_from_path(p: PathBuf, imported: bool) -> Option<Asset> {
     })
 }
 
+/// Un solo recorrido que reemplaza `scan` + `scan_all` (antes se leía todo dos veces): deja lo que se ve
+/// (`dir` None = la de los clips, con sus carpetas; `dir` Some = adentro de esa carpeta), y el catálogo
+/// completo (raíz, un nivel de subcarpetas e importados). Los más nuevos primero. Cada archivo se hace
+/// `stat` una sola vez: lo que se ve reaprovecha los datos del catálogo.
+pub fn scan_library(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folder>, Vec<Asset>, Vec<Asset>) {
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut catalog: Vec<Asset> = Vec::new();
+    let mut seen = HashSet::new();
+    // La raíz se lee una sola vez: sus videos (catálogo) y sus subcarpetas (la misma lista que llena el
+    // catálogo da el número de la carpeta).
+    let mut root_videos: Vec<PathBuf> = Vec::new();
+    let mut d_is_root_or_sub = dir == Some(root);
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = e.path();
+        if is_video(&p) && !is_cam(&p) && !is_temp_clip_path(&p) {
+            root_videos.push(p.clone());
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) && !skip_library_subdir(root, &p) {
+            if dir == Some(p.as_path()) {
+                d_is_root_or_sub = true;
+            }
+            subs_push(&mut folders, &p, root, &mut seen, &mut catalog);
+        }
+    }
+    for p in root_videos {
+        push_asset(&mut seen, &mut catalog, root, p, false);
+    }
+    for p in imported {
+        if p.exists() {
+            push_asset(&mut seen, &mut catalog, root, p.clone(), true);
+        }
+    }
+    // Lo que se ve ahora: reaprovecha el catálogo (las raíces y las subcarpetas ya están con su stat); solo
+    // se hace stat extra para una carpeta de afuera, importados no listables y la carpeta Exportados.
+    let mut assets: Vec<Asset> = Vec::new();
+    match dir {
+        // En la raíz o en una subcarpeta de la raíz: son entradas del catálogo con esa carpeta.
+        Some(d) if d_is_root_or_sub => {
+            assets.extend(catalog.iter().filter(|a| a.path.parent() == Some(d)).cloned());
+        }
+        // Carpeta de afuera (o Exportados): sus videos con su stat, deduplicados.
+        Some(d) => {
+            let mut vistos = HashSet::new();
+            for p in videos_in(d) {
+                if vistos.insert(p.clone()) {
+                    if let Some(a) = asset_from_path(p, false) {
+                        assets.push(a);
+                    }
+                }
+            }
+        }
+        // La raíz: sus videos y todos los importados. Un importado que vive adentro de una subcarpeta de
+        // la raíz entra al catálogo con su flag en false (el catálogo lo agota antes), pero en el panel
+        // se ve como importado: se marca acá, como lo ponía `scan`. Los empates de fecha pueden quedar
+        // en otro orden (la lista igual se ordena por fecha).
+        None => {
+            let importados: HashSet<&PathBuf> = imported.iter().collect();
+            assets.extend(catalog.iter().filter(|a| a.path.parent() == Some(root) || a.imported || importados.contains(&a.path)).map(|a| {
+                let mut a = a.clone();
+                if importados.contains(&a.path) && a.path.parent() != Some(root) {
+                    a.imported = true;
+                }
+                a
+            }));
+            let mut vistos = HashSet::new();
+            for p in imported {
+                if p.exists() && !listable_clip(root, p) && vistos.insert(p.clone()) {
+                    if let Some(a) = asset_from_path(p.clone(), true) {
+                        assets.push(a);
+                    }
+                }
+            }
+        }
+    }
+    folders.sort_by_key(|f| f.name.to_lowercase());
+    assets.sort_by_key(|a| std::cmp::Reverse(a.modified));
+    catalog.sort_by_key(|a| std::cmp::Reverse(a.modified));
+    (folders, assets, catalog)
+}
+
+/// Un video para el catálogo: solo los listables, sin repetir (con su stat).
+fn push_asset(seen: &mut HashSet<PathBuf>, catalog: &mut Vec<Asset>, root: &Path, p: PathBuf, imported: bool) {
+    if !listable_clip(root, &p) || !seen.insert(p.clone()) {
+        return;
+    }
+    if let Some(a) = asset_from_path(p, imported) {
+        catalog.push(a);
+    }
+}
+
+/// Un video de la subcarpeta `sub` para el catálogo (con el número de la carpeta de paso).
+fn subs_push(folders: &mut Vec<Folder>, sub: &Path, root: &Path, seen: &mut HashSet<PathBuf>, catalog: &mut Vec<Asset>) {
+    let mut count = 0;
+    for p in videos_in(sub) {
+        count += 1;
+        push_asset(seen, catalog, root, p, false);
+    }
+    folders.push(Folder {
+        name: sub.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        count,
+        path: sub.to_path_buf(),
+    });
+}
+
 /// Las carpetas de adentro de la de los clips (`root`) y los videos que se ven: en la de los clips (`dir` None), los
 /// suyos y los importados; dentro de una carpeta, los de ella. Los más nuevos primero.
+/// Para la biblioteca completa se usa `scan_library` (un solo recorrido); esta queda para listar una carpeta suelta.
 pub fn scan(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folder>, Vec<Asset>) {
     let mut v: Vec<Asset> = Vec::new();
     let mut seen = HashSet::new();
@@ -823,41 +928,6 @@ pub fn scan(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folde
     folders.sort_by_key(|f| f.name.to_lowercase());
     v.sort_by_key(|a| std::cmp::Reverse(a.modified));
     (folders, v)
-}
-
-/// Todos los clips listables: raíz, un nivel de subcarpetas e importados (sin exportados, temporales ni `.cam`).
-pub fn scan_all(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    let mut v = Vec::new();
-    let mut seen = HashSet::new();
-    let mut add = |p: PathBuf, imported: bool| {
-        if !listable_clip(root, &p) || !seen.insert(p.clone()) {
-            return;
-        }
-        if let Some(a) = asset_from_path(p, imported) {
-            v.push(a);
-        }
-    };
-    for p in videos_in(root).filter(|p| listable_clip(root, p)) {
-        add(p, false);
-    }
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for e in rd.flatten() {
-            let sub = e.path();
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || skip_library_subdir(root, &sub) {
-                continue;
-            }
-            for p in videos_in(&sub).filter(|p| listable_clip(root, p)) {
-                add(p, false);
-            }
-        }
-    }
-    for p in imported {
-        if p.exists() {
-            add(p.clone(), true);
-        }
-    }
-    v.sort_by_key(|a| std::cmp::Reverse(a.modified));
-    v
 }
 
 /// Export con prefijo Clippy cuando la carpeta de salida es la raíz de clips o está fuera de ella.
@@ -1611,13 +1681,25 @@ mod tests {
         std::fs::create_dir_all(root.join("Exportados")).unwrap();
         std::fs::write(root.join("Exportados/out.mp4"), b"x").unwrap();
         let imported = vec![PathBuf::from("C:/ext/im.mp4")];
-        let list = scan_all(&root, &imported);
-        let names: Vec<_> = list.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
+        let (folders, panel, catalog) = scan_library(&root, None, &imported);
+        let names: Vec<_> = catalog.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
         assert!(names.contains(&"root.mp4"));
         assert!(names.contains(&"inner.mp4"));
         assert!(!names.contains(&"hidden.mp4"));
         assert!(!names.contains(&"out.mp4"));
         assert!(!names.iter().any(|n| *n == "im.mp4"));
+        // Lo que se ve en la raíz: sus videos con los importados (el importado que no existe, no).
+        let panel_names: Vec<_> = panel.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
+        assert!(panel_names.contains(&"root.mp4"));
+        assert!(!panel_names.contains(&"inner.mp4"));
+        assert_eq!(folders.iter().find(|f| f.name == "Game").map(|f| f.count), Some(1));
+        assert!(!folders.iter().any(|f| f.name.eq_ignore_ascii_case("Exportados")));
+        // Vista adentro de una subcarpeta: solo sus videos, con las carpetas y el catálogo completos.
+        let (sub_folders, sub_panel, sub_catalog) = scan_library(&root, Some(root.join("Game").as_path()), &imported);
+        let sub_names: Vec<_> = sub_panel.iter().filter_map(|a| a.path.file_name().and_then(|s| s.to_str())).collect();
+        assert_eq!(sub_names, vec!["inner.mp4"]);
+        assert_eq!(sub_folders.len(), folders.len());
+        assert!(sub_catalog.iter().any(|a| a.path.file_name().is_some_and(|n| n == "inner.mp4")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

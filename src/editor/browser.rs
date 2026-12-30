@@ -109,7 +109,7 @@ pub(super) struct Browser {
     /// Desde cuándo está lo arrastrado sobre «Volver» (pasado T_DWELL se abre la biblioteca).
     dwell: Option<f64>,
     copies: Vec<Copying>,
-    /// Filtro de la vista Biblioteca (`scan_all`).
+    /// Filtro de la vista Biblioteca (`scan_library`).
     pub(super) query: String,
     /// Pedir foco en el campo de búsqueda (Ctrl+F).
     pub(super) find_focus: bool,
@@ -355,14 +355,131 @@ enum Do {
     Dialog(Dialog),
 }
 
+/// Resultado de un escaneo corrido en un hilo de fondo (solo el del arranque).
+pub(super) struct ScanResult {
+    folders: Vec<Folder>,
+    assets: Vec<Asset>,
+    catalog: Vec<Asset>,
+    outbox: Vec<Asset>,
+    disk: Option<crate::ui_kit::window::DiskSpace>,
+}
+
+/// El escaneo del arranque, en vuelo: con qué se pidió y de dónde llega el resultado.
+pub(super) struct ScanJob {
+    dir: Option<PathBuf>,
+    root: PathBuf,
+    export_dir: PathBuf,
+    imported: Vec<PathBuf>,
+    /// Generación de pedidos al nacer: si `request_scan` corrió mientras volaba, el resultado ya está viejo.
+    gen: u64,
+    rx: mpsc::Receiver<ScanResult>,
+}
+
 impl EditorApp {
     /// Pide releer la biblioteca (como mucho una vez cada 500 ms; ver `poll_scan`).
     pub(super) fn request_scan(&mut self) {
         self.scan_due = true;
+        self.scan_gen += 1;
+    }
+
+    /// Corre el primer escaneo en un hilo de fondo, para que no frene el primer cuadro. Si no hay hilo, como siempre.
+    pub(super) fn start_async_scan(&mut self) {
+        self.imported.retain(|p| p.exists());
+        let dir = self.browser.dir.clone();
+        let root = self.cfg.output_dir.clone();
+        let export_dir = self.export_output_dir();
+        let imported = self.imported.clone();
+        let jimported = imported.clone();
+        let gen = self.scan_gen;
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let (jdir, jroot, jexport) = (dir.clone(), root.clone(), export_dir.clone());
+        match std::thread::Builder::new().name("clippy-scan".into()).spawn(move || {
+            let (folders, assets, catalog) = library::scan_library(&jroot, jdir.as_deref(), &jimported);
+            let outbox = library::scan_exports(&jexport, &jroot);
+            let disk = crate::ui_kit::window::disk_space(&jroot);
+            let _ = tx.send(ScanResult { folders, assets, catalog, outbox, disk });
+            // Despierta la UI para que aplique el resultado en el cuadro siguiente (si dormía sin eventos).
+            ctx.request_repaint();
+        }) {
+            Ok(_worker) => self.scan_job = Some(ScanJob { dir, root, export_dir, imported, gen, rx }),
+            Err(_) => self.scan(),
+        }
+    }
+
+    /// Aplica el resultado de un escaneo a la vista.
+    fn apply_scan_result(&mut self, res: ScanResult) {
+        self.browser.folders = res.folders;
+        self.assets = res.assets;
+        self.catalog = res.catalog;
+        self.outbox_assets = res.outbox;
+        self.disk_space = res.disk;
+        self.last_scan = Some(Instant::now());
+        self.prune_scan_selection();
+    }
+
+    /// Aplica el escaneo de fondo si ya terminó y sigue vigente; si quedó desactualizado o el hilo murió
+    /// sin avisar, lo reemplaza por un escaneo sincrónico (en el arranque: como siempre).
+    fn finish_async_scan(&mut self) {
+        let Some(job) = self.scan_job.as_ref() else { return };
+        match job.rx.try_recv() {
+            Ok(res) => {
+                let job = self.scan_job.take().unwrap();
+                let vigente = self.browser.dir == job.dir
+                    && self.cfg.output_dir == job.root
+                    && self.export_output_dir() == job.export_dir
+                    && self.imported == job.imported
+                    && self.scan_gen == job.gen;
+                if vigente {
+                    self.apply_scan_result(res);
+                    self.scan_due = false; // no hubo pedidos durante el vuelo: no hace falta releer
+                } else {
+                    self.scan_due = true; // cambió algo mientras volaba: el poll normal re-lee
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // En vuelo: que la UI no se duerma mientras esperamos (por si acaso; el hilo repinta al terminar).
+                self.ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // El hilo murió sin enviar: sin el escaneo, la biblioteca nunca cargaría.
+                self.scan_job = None;
+                self.scan_gen += 1;
+                self.scan();
+            }
+        }
+    }
+
+    /// Espera el escaneo del arranque (harness de tests: la biblioteca queda como con el scan sincrónico).
+    /// Si el resultado quedó desactualizado se descarta y queda pedido el re-escaneo (corre sincrónico acá).
+    #[cfg(feature = "devtools")]
+    pub(crate) fn wait_scan(&mut self) {
+        while let Some(job) = self.scan_job.take() {
+            if let Ok(res) = job.rx.recv() {
+                let vigente = self.browser.dir == job.dir
+                    && self.cfg.output_dir == job.root
+                    && self.export_output_dir() == job.export_dir
+                    && self.imported == job.imported
+                    && self.scan_gen == job.gen;
+                if vigente {
+                    self.apply_scan_result(res);
+                    self.scan_due = false;
+                } else {
+                    self.scan_due = true;
+                }
+            }
+        }
+        if self.scan_due {
+            self.scan();
+        }
     }
 
     /// Corre un escaneo pendiente si ya pasó el intervalo mínimo.
     pub(super) fn poll_scan(&mut self) {
+        self.finish_async_scan();
+        if self.scan_job.is_some() {
+            return; // ya hay un escaneo en vuelo: cuando aterrice se aplica (o se vuelve a pedir)
+        }
         if !self.scan_due {
             return;
         }
@@ -382,7 +499,7 @@ impl EditorApp {
         }
     }
 
-    /// Vuelve a leer la carpeta que se ve y el catálogo completo (`scan_all`).
+    /// Vuelve a leer la carpeta que se ve y el catálogo completo (`scan_library`).
     pub(super) fn scan(&mut self) {
         self.last_scan = Some(Instant::now());
         self.scan_due = false;
@@ -395,13 +512,18 @@ impl EditorApp {
             self.open_dir(None);
             return;
         }
-        let (folders, assets) = library::scan(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
+        let (folders, assets, catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
         self.browser.folders = folders;
         self.assets = assets;
-        self.catalog = library::scan_all(&self.cfg.output_dir, &self.imported);
+        self.catalog = catalog;
         let export_dir = self.export_output_dir();
         self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
         self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
+        self.prune_scan_selection();
+    }
+
+    /// Saca de la selección lo que ya no se ve en el panel o la biblioteca.
+    fn prune_scan_selection(&mut self) {
         let shown_panel: HashSet<&Path> = self.assets.iter().map(|a| a.path.as_path()).collect();
         let shown_catalog: HashSet<PathBuf> = self.filtered_catalog_paths().into_iter().collect();
         if self.view == View::Library {

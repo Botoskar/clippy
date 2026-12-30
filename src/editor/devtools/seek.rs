@@ -14,6 +14,7 @@ pub(super) fn test_seek(clip: &Path) -> i32 {
     let ctx = egui::Context::default();
     crate::ui_kit::theme::setup_style(&ctx);
     let mut app = EditorApp::new(ctx.clone(), None);
+    app.wait_scan();
     app.set_view(crate::editor::shell::View::Edit);
     app.add_to_timeline(clip);
     let has_cam = media::cam_path(clip).is_some();

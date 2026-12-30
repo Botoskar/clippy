@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -156,7 +156,7 @@ impl EditorApp {
                 let k = 1.0 - ease_out(p);
                 for (t, row) in self.tracks.iter().zip(xs.iter_mut()) {
                     for (pc, x) in t.clips.iter().zip(row.iter_mut()) {
-                        if let Some(&(_, d)) = from.iter().find(|(id, _)| *id == pc.id) {
+                        if let Some(&d) = from.get(&pc.id) {
                             x.0 += d * k;
                             x.1 += d * k;
                         }
@@ -189,13 +189,13 @@ impl EditorApp {
     }
 
     /// Recién soltado algo: cada pieza se desliza desde donde se veía (`was`: x de su inicio) hasta su lugar.
-    fn settle_from(&mut self, ui: &egui::Ui, was: &[(u64, f32)], tx: impl Fn(i64) -> f32) {
+    fn settle_from(&mut self, ui: &egui::Ui, was: &HashMap<u64, f32>, tx: impl Fn(i64) -> f32) {
         if reduced_motion() {
             return;
         }
-        let mut from = Vec::new();
+        let mut from = HashMap::new();
         for t in &self.tracks {
-            from.extend(t.clips.iter().filter_map(|p| was.iter().find(|w| w.0 == p.id).map(|w| (p.id, w.1 - tx(p.start)))));
+            from.extend(t.clips.iter().filter_map(|p| was.get(&p.id).map(|&w| (p.id, w - tx(p.start)))));
         }
         self.settle = Some((ui.input(|i| i.time), from));
     }
@@ -259,7 +259,7 @@ impl EditorApp {
                 self.loader.want_strip(p);
             }
             if resp.dnd_release_payload::<Dragged>().is_some() {
-                let mut was = self.seen(&xs);
+                let mut was: HashMap<u64, f32> = self.seen(&xs).into_iter().collect();
                 let new = self.drop_videos(&d.paths, *start, *vt, *at);
                 was.extend(new.into_iter().map(|(id, t)| (id, tx(t))));
                 self.settle_from(ui, &was, tx);
@@ -479,8 +479,8 @@ impl EditorApp {
                         let to = rows.iter().find(|(k, yr)| yr.contains(h.y) && self.tracks[*k].kind == kind && self.tracks[*k].role == role).map_or(ti, |r| r.0);
                         // Dónde se ve cada pieza al soltar (lo que se movía, corrido como la arrastrada bajo el mouse).
                         let dx = a - xs[ti][i].0;
-                        let moving: Vec<(usize, usize)> = self.moved_with(id, to).into_iter().map(|p| p.0).collect();
-                        let mut was: Vec<(u64, f32)> = Vec::new();
+                        let moving: HashSet<(usize, usize)> = self.moved_with(id, to).into_iter().map(|p| p.0).collect();
+                        let mut was: HashMap<u64, f32> = HashMap::new();
                         for (tj, (t, row)) in self.tracks.iter().zip(&xs).enumerate() {
                             was.extend(t.clips.iter().zip(row).enumerate().map(|(j, (p, x))| (p.id, if moving.contains(&(tj, j)) { x.0 + dx } else { x.0 })));
                         }
@@ -640,7 +640,7 @@ impl EditorApp {
             }),
             _ => None,
         };
-        let moving: Vec<(usize, usize)> = moved.iter().flat_map(|m| m.0.iter().map(|p| p.0)).collect();
+        let moving: HashSet<(usize, usize)> = moved.iter().flat_map(|m| m.0.iter().map(|p| p.0)).collect();
         // Con un solo clip elegido, sus agarraderas se ven siempre; con varios, solo en el que está bajo el mouse.
         let single = self.selected_groups().len() == 1;
         for (ti, t) in self.tracks.iter().enumerate() {
@@ -650,8 +650,10 @@ impl EditorApp {
             // Lo que no se ve (pista oculta) o no se oye (pista muda) queda tenue.
             let alpha = if t.hidden || t.muted { 0.4 } else { 1.0 };
             let overlaps = t.overlaps();
+            // El viewport con margen: las piezas afuera no gastan fondo, miniaturas, onda ni rótulo.
+            let view = painter.clip_rect().expand(4.0);
             for (i, (p, &x)) in t.clips.iter().zip(&xs[ti]).enumerate() {
-                if !moving.contains(&(ti, i)) {
+                if !moving.contains(&(ti, i)) && Rect::from_x_y_ranges(body(ui.ctx(), x), yr).intersects(view) {
                     let m = draw_piece(&painter, p, info.get(&p.path), x, row, video, pps, self.is_selected(p), alpha, overlaps[i]);
                     missing.entry(p.path.clone()).or_default().extend(m);
                 }
@@ -663,6 +665,9 @@ impl EditorApp {
                 }
                 let a = xs[ti][i].0;
                 let r = Rect::from_min_max(Pos2::new(a, row.top() + 1.0), Pos2::new(a + fin as f32 / 1e7 * pps, row.bottom() - 1.0));
+                if !r.intersects(view) {
+                    continue;
+                }
                 painter.rect_filled(r, 0.0, WHITE.gamma_multiply(0.12));
                 // La que entra sube con su curva y la que sale baja con la suya.
                 let st = Stroke::new(1.0_f32, WHITE.gamma_multiply(0.7));
@@ -696,7 +701,7 @@ impl EditorApp {
         }
         // Con el imán, una barra marca dónde queda una pieza cuyo centro cae en `center` de la pista `dest` (sin contar las
         // piezas `skip`, que se están moviendo). En la pista de cámara no: ahí los huecos son a propósito.
-        let magnet_bar = |dest: usize, center: i64, skip: &[(usize, usize)], row: Rect| {
+        let magnet_bar = |dest: usize, center: i64, skip: &HashSet<(usize, usize)>, row: Rect| {
             if !self.prefs.magnet || self.tracks[dest].role == TrackRole::Camera {
                 return;
             }
@@ -716,7 +721,7 @@ impl EditorApp {
             let row = Rect::from_x_y_ranges(rect.x_range(), yr);
             if !barred.contains(&ti) {
                 barred.push(ti);
-                magnet_bar(ti, p.start + p.len / 2, &[], row);
+                magnet_bar(ti, p.start + p.len / 2, &HashSet::new(), row);
             }
             let video = self.tracks[ti].kind == TrackKind::Video;
             let m = draw_piece(&painter, &p, info.get(&p.path), (tx(p.start), tx(p.end())), row.translate(egui::vec2(0.0, -4.0)), video, pps, true, 0.75, (0, 0));

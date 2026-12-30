@@ -110,12 +110,36 @@ pub fn system_theme_token() -> u32 {
   if ok { data } else { u32::MAX }
 }
 
+/// El editor consulta el tema por cuadro; leer el registro cuesta ~30 µs por llamada,
+/// así que con "Sistema" solo sondeamos a este intervalo (el cambio igual se detecta en <=2 s).
+const SYSTEM_THEME_CHECK_MS: u64 = 2000;
+static LAST_SYS_THEME_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+  SystemTime::now()
+    .duration_since(SystemTime::UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+/// Helper puro para tests: corresponde sondear el registro en este cuadro.
+fn registry_check_due(now_ms: u64, last_check_ms: u64) -> bool {
+  now_ms.saturating_sub(last_check_ms) >= SYSTEM_THEME_CHECK_MS
+}
+
 /// Si el tema es Sistema y Windows cambió claro/oscuro, vuelve a aplicar el estilo.
+/// Sondea el registro a lo sumo cada `SYSTEM_THEME_CHECK_MS`, no por cuadro.
 pub fn sync_system_theme(ctx: &egui::Context, prefs: &UiPrefs, last: &mut Option<u32>) {
   if prefs.theme != ThemeMode::System {
     *last = None;
     return;
   }
+  let now = now_unix_ms();
+  let last_check = LAST_SYS_THEME_CHECK_MS.load(std::sync::atomic::Ordering::Relaxed);
+  if !registry_check_due(now, last_check) {
+    return;
+  }
+  LAST_SYS_THEME_CHECK_MS.store(now, std::sync::atomic::Ordering::Relaxed);
   let tok = system_theme_token();
   if last.replace(tok) != Some(tok) {
     apply_appearance(ctx, prefs);
@@ -188,6 +212,20 @@ mod tests {
     assert!(p.starts_with(std::env::temp_dir()));
     assert_eq!(load(), prefs);
     let _ = fs::remove_file(&p);
+  }
+
+  #[test]
+  fn registry_check_due_throttles_and_wraps_safely() {
+    let t0 = 1_767_000_000_000u64; // epoch ms realista
+    // Cumple intervalo: sondea.
+    assert!(registry_check_due(t0, t0 - SYSTEM_THEME_CHECK_MS));
+    assert!(registry_check_due(t0, t0 - 10 * SYSTEM_THEME_CHECK_MS));
+    // Menos de 2 s: no sondea.
+    assert!(!registry_check_due(t0, t0 - 1_500));
+    assert!(!registry_check_due(t0, t0));
+    // Reloj hacia atrás (cambio de hora): saturating da 0, no fuerza sondeo por un delta masivo;
+    // el sondeo se reanuda cuando el reloj real alcanza last + intervalo.
+    assert!(!registry_check_due(500, t0));
   }
 
   #[test]

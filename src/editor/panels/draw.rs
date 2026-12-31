@@ -5,10 +5,43 @@ use std::sync::Arc;
 use super::{fmt_len, CORNER, CORNER_IN, CUT, PIECE_R};
 use crate::clipcache::Wave;
 use crate::editor::inspector::fmt_speed;
-use crate::i18n::tr;
+use crate::i18n::{lang, tr};
 use crate::editor::library;
 use crate::editor::timeline::Piece;
 use crate::ui_kit::theme::*;
+use std::sync::{LazyLock, Mutex};
+
+/// Los rótulos de las piezas de la línea: por archivo, lo que dura (y a qué velocidad) en cada versión.
+/// El texto solo depende del archivo, el largo, la velocidad y el idioma; con la línea quieta se repite
+/// cuadro a cuadro, así que se arma una vez y se reusa. Acotado: el de cada archivo guarda hasta 256
+/// largos, y con muchas rutas distintas se limpia entero (recortar sin parar vuelve a llenarlo de a poco).
+type PieceLabelMap = HashMap<String, HashMap<(i64, u64, u8), String>>;
+
+static PIECE_LABELS: LazyLock<Mutex<PieceLabelMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const PIECE_LABELS_CAP: usize = 256;
+const PIECE_LABELS_PATHS_CAP: usize = 512;
+
+/// El rótulo de la pieza, del caché (el `&str` vive mientras el caller no suelte el guard del caché).
+fn piece_label<'a>(labels: &'a mut PieceLabelMap, p: &Piece) -> &'a str {
+    if labels.len() > PIECE_LABELS_PATHS_CAP {
+        labels.clear();
+    }
+    let key = (p.len, p.speed.to_bits(), lang() as u8);
+    let name = p.path.to_string_lossy();
+    if !labels.contains_key(name.as_ref()) {
+        // Sin caché para ese archivo: se arma y queda guardado (clona la ruta una sola vez).
+        labels.entry(name.to_string()).or_default();
+    }
+    let inner = labels.get_mut(name.as_ref()).unwrap();
+    if inner.len() >= PIECE_LABELS_CAP {
+        inner.clear();
+    }
+    inner.entry(key).or_insert_with(|| {
+        let how = if p.still() { tr!("  ·  congelado", "  ·  frozen", "  ·  congelado").to_string() } else if p.speed != 1.0 { format!("  ·  {}", fmt_speed(p.speed)) } else { String::new() };
+        format!("{}  ·  {}{how}", library::pretty_name(&p.path), fmt_len(p.len))
+    })
+    .as_str()
+}
 /// Lo que ocupa en x una pieza que va de `a` a `b`: `CUT` más adentro de cada lado y alineado a los píxeles, así el
 /// video y el sonido de un clip muestran el corte en el mismo lugar. Una de pocos píxeles se achica menos para
 /// seguir viéndose (queda de 2 px, o de lo que mida) entre los huecos de sus vecinas.
@@ -130,9 +163,12 @@ pub(super) fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&libra
     }
     // Etiqueta: en la imagen, y en el sonido solo si va suelto (si no, ya la tiene su pareja).
     if (video || p.link == 0) && r.width() > 70.0 && r.height() >= 22.0 {
-        let how = if p.still() { tr!("  ·  congelado", "  ·  frozen", "  ·  congelado").to_string() } else if p.speed != 1.0 { format!("  ·  {}", fmt_speed(p.speed)) } else { String::new() };
-        let label = format!("{}  ·  {}{how}", library::pretty_name(&p.path), fmt_len(p.len));
+        // El rótulo sale del caché (solo depende del archivo, el largo, la velocidad y el idioma): con la
+        // línea quieta se reusa cuadro a cuadro y no se vuelve a armar el texto por cada pieza visible.
+        let mut labels = PIECE_LABELS.lock().unwrap();
+        let label = piece_label(&mut labels, p);
         let g = one_line(painter, label, FontId::proportional(11.5), r.width() - 22.0);
+        drop(labels);
         let badge = Rect::from_min_size(r.min + egui::vec2(6.0, 4.0), g.size() + egui::vec2(10.0, 4.0));
         painter.rect_filled(badge, 4.0, BADGE);
         painter.galley(badge.min + egui::vec2(5.0, 2.0), g, WHITE.gamma_multiply(alpha.max(0.6)));

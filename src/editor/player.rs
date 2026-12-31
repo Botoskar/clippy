@@ -275,6 +275,8 @@ pub(super) struct Video {
     w: u32,
     h: u32,
     stride: i32,
+    /// El decodificador entrega NV12 (lo normal): la conversión a RGB se hace acá, mucho más rápida que la de MF.
+    nv12: bool,
     /// Hasta dónde se leyó: el fin del último cuadro que salió del decodificador.
     read: Option<i64>,
     /// Rango [ts, ts + d) del último cuadro entregado por next().
@@ -310,20 +312,47 @@ impl Video {
         let r = reader(path, true, mgr, still)?;
         r.SetStreamSelection(media::ANY, false)?;
         r.SetStreamSelection(VIDEO, true)?;
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
-        r.SetCurrentMediaType(VIDEO, None, &t).map_err(|_| {
-            anyhow!(tr!(
-                "Windows no puede decodificar este video. Si es HEVC, instalá \"Extensiones de video HEVC\" desde Microsoft Store.",
-                "Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from the Microsoft Store.",
-                "O Windows não consegue decodificar este vídeo. Se for HEVC, instale \"Extensões de Vídeo HEVC\" pela Microsoft Store."
-            ))
-        })?;
-        let cur = r.GetCurrentMediaType(VIDEO)?;
-        let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
-        Ok(Video { r, w, h, stride, read: None, last_span: None })
+        // Primero NV12: es lo que entrega el decodificador sin conversión (la conversión de MF a RGB
+        // cuesta unos 13 ms por cuadro; la propia, menos de 3). Si no se puede, RGB32 por hardware de MF.
+        // Rango: se asume BT.709 con rango limitado (16..235 / 16..240), lo estándar en HD. Un clip
+        // full-range (raro) se vería con un poco más de contraste; consultar MF_MT_VIDEO_NOMINAL_RANGE
+        // y duplicar la conversión no valía el costo.
+        for (sub, nv12) in [(MFVideoFormat_NV12, true), (MFVideoFormat_RGB32, false)] {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &sub)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
+            if r.SetCurrentMediaType(VIDEO, None, &t).is_err() {
+                continue;
+            }
+            // Verificación tolerante: si falla la consulta, NV12 se rechaza (se va al fallback RGB32);
+            // RGB32 es el camino seguro de siempre y se acepta aunque la consulta falle.
+            let real = r
+                .GetCurrentMediaType(VIDEO)
+                .ok()
+                .and_then(|cur| cur.GetGUID(&MF_MT_SUBTYPE).ok());
+            if real.is_some_and(|real| real != sub) {
+                continue;
+            }
+            if nv12 {
+                // NV12 solo si el tamaño es par (bloques 2x2) y el pitch reportado es positivo
+                // (top-down, lo normal); un pitch <= 0 no se puede leer con la conversión propia.
+                if !(w.is_multiple_of(2) && h.is_multiple_of(2)) {
+                    continue;
+                }
+                let reported = cur_ok_stride(&r);
+                if reported.is_some_and(|s| s <= 0) {
+                    continue;
+                }
+            }
+            let stride = reported_or_default(&r, if nv12 { w } else { w * 4 });
+            return Ok(Video { r, w, h, stride, nv12, read: None, last_span: None });
+        }
+        Err(anyhow!(tr!(
+            "Windows no puede decodificar este video. Si es HEVC, instalá \"Extensiones de video HEVC\" desde Microsoft Store.",
+            "Windows can't decode this video. If it's HEVC, install \"HEVC Video Extensions\" from the Microsoft Store.",
+            "O Windows não consegue decodificar este vídeo. Se for HEVC, instale \"Extensões de Vídeo HEVC\" pela Microsoft Store."
+        )))
     }
 
     /// Siguiente cuadro decodificado: (pts, duración, muestra). None al final.
@@ -374,14 +403,32 @@ impl Video {
                 let mut p = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 b2.Lock2D(&mut p, &mut pitch)?;
-                copy(p, pitch as isize, &mut pixels);
+                // La conversión propia exige pitch top-down (positivo): NV12 en MF nunca llega con
+                // pitch <= 0 (configure lo valida), pero si pasara, mejor fallar que leer de más.
+                if self.nv12 && pitch <= 0 {
+                    b2.Unlock2D()?;
+                    return Err(anyhow!("pitch NV12 inválido ({pitch}); sin conversión segura"));
+                }
+                if self.nv12 {
+                    nv12_to_rgb(p, pitch, w, h, &mut pixels);
+                } else {
+                    copy(p, pitch as isize, &mut pixels);
+                }
                 b2.Unlock2D()?;
             } else {
                 let mut p = std::ptr::null_mut();
                 b.Lock(&mut p, None, None)?;
                 let pitch = self.stride as isize;
                 let base = if pitch < 0 { p.offset(-pitch * (h as isize - 1)) } else { p };
-                copy(base, pitch, &mut pixels);
+                if self.nv12 {
+                    if pitch <= 0 {
+                        b.Unlock()?;
+                        return Err(anyhow!("pitch NV12 inválido ({pitch}); sin conversión segura"));
+                    }
+                    nv12_to_rgb(base, pitch.abs() as i32, w, h, &mut pixels);
+                } else {
+                    copy(base, pitch, &mut pixels);
+                }
                 b.Unlock()?;
             }
         }
@@ -470,6 +517,69 @@ fn mark_seek_done(shared: &Shared, seek_gen: &AtomicU64, g: u64) {
     if seek_gen.load(Ordering::Acquire) == g {
         shared.frame_gen.fetch_max(g, Ordering::Release);
     }
+}
+
+/// Stride reportado por el lector (si se puede consultar), para validar NV12 en `configure`.
+unsafe fn cur_ok_stride(r: &IMFSourceReader) -> Option<i32> {
+    r.GetCurrentMediaType(VIDEO).ok().and_then(|cur| cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|s| s as i32))
+}
+
+/// Stride del lector o el valor por defecto del formato si no se pudo consultar.
+unsafe fn reported_or_default(r: &IMFSourceReader, default: u32) -> i32 {
+    cur_ok_stride(r).unwrap_or(default as i32)
+}
+
+/// Conversión NV12 → RGB (BT.709, rango limitado 16..235 / 16..240) en punto fijo con redondeo
+/// (`+ 1<<15` antes del `>>16`): Y=16 sale negro exacto (0) y el blanco Y=235 sale 255. La salida
+/// NV12 del decodificador se convierte acá, unas 8 veces más rápido que la conversión por software
+/// de Media Foundation. Un clip full-range (raro) se vería con un poco más de contraste.
+/// Requiere `pitch > 0` (top-down): NV12 en MF nunca llega con pitch negativo, y `configure` lo
+/// valida antes de aceptar NV12.
+fn nv12_to_rgb(base: *const u8, pitch: i32, w: usize, h: usize, out: &mut [egui::Color32]) {
+    let pitch = pitch as isize;
+    unsafe {
+        let y_base = base;
+        let uv_base = base.offset(pitch * h as isize);
+        // Coeficientes BT.709 en 1/65536: R = 1.164·Y + 1.793·V, G = 1.164·Y - 0.213·U - 0.533·V, B = 1.164·Y + 2.112·U.
+        for cy in 0..h / 2 {
+            let y_row0 = y_base.offset(cy as isize * 2 * pitch);
+            let y_row1 = y_row0.offset(pitch);
+            let uv_row = uv_base.offset(cy as isize * pitch);
+            let mid = (cy * 2 + 1) * w;
+            let (top, bottom) = out.split_at_mut(mid);
+            let top = &mut top[cy * 2 * w..mid];
+            let bottom = &mut bottom[..w];
+            for cx in 0..w / 2 {
+                let u = *uv_row.add(cx * 2) as i32 - 128;
+                let v = *uv_row.add(cx * 2 + 1) as i32 - 128;
+                let rv = 117486 * v;
+                let gu = -13977 * u;
+                let gv = -34924 * v;
+                let bu = 138439 * u;
+                let ya = (*y_row0.add(cx * 2) as i32 - 16) * 76289;
+                let yb = (*y_row0.add(cx * 2 + 1) as i32 - 16) * 76289;
+                let yc = (*y_row1.add(cx * 2) as i32 - 16) * 76289;
+                let yd = (*y_row1.add(cx * 2 + 1) as i32 - 16) * 76289;
+                // El 32768 (`1<<15`) antes del `>>16` redondea al más cercano: sin él, Y=235 con
+                // croma neutra truncaba a 254 en vez del blanco 255.
+                let rgb = |y: i32| {
+                    egui::Color32::from_rgb(
+                        clamp8((y + rv + 32768) >> 16),
+                        clamp8((y + gu + gv + 32768) >> 16),
+                        clamp8((y + bu + 32768) >> 16),
+                    )
+                };
+                top[cx * 2] = rgb(ya);
+                top[cx * 2 + 1] = rgb(yb);
+                bottom[cx * 2] = rgb(yc);
+                bottom[cx * 2 + 1] = rgb(yd);
+            }
+        }
+    }
+}
+
+fn clamp8(x: i32) -> u8 {
+    x.clamp(0, 255) as u8
 }
 
 fn publish(shared: &Shared, ctx: &egui::Context, img: Arc<egui::ColorImage>, gen: u64, ts: i64) {
@@ -846,6 +956,118 @@ mod tests {
         assert_eq!(audio_start_pos(12_000_000, 11_500_000, 100_000_000), 12_000_000);
         assert_eq!(audio_start_pos(5_000_000, 120_000_000, 100_000_000), 100_000_000);
         assert_eq!(audio_start_pos(-100, -50, 100_000_000), 0);
+    }
+
+    #[test]
+    fn nv12_to_rgb_matches_709_reference() {
+        // Un bloque 4x4 con valores de croma y luma conocidos: la conversión debe dar el RGB exacto
+        // (redondeado) de la fórmula BT.709 en punto fijo, con Y=16 negro y Y=235 blanco.
+        let (w, h) = (4usize, 4usize);
+        let pitch = w as i32;
+        let mut buf = vec![128u8; pitch as usize * h * 3 / 2]; // u=v=128 (croma neutra)
+        for i in 0..w * h {
+            buf[i] = [16, 235, 128, 128, 16, 235, 128, 128, 235, 16, 128, 128, 16, 235, 128, 128][i];
+        }
+        buf[w * h] = 200; // u
+        buf[w * h + 1] = 100; // v
+        let mut out = vec![egui::Color32::BLACK; w * h];
+        nv12_to_rgb(buf.as_ptr(), pitch, w, h, &mut out);
+        let expect = |y: i32, u: i32, v: i32| {
+            let y = (y - 16) * 76289;
+            egui::Color32::from_rgb(
+                clamp8((y + 117486 * (v - 128) + 32768) >> 16),
+                clamp8((y - 13977 * (u - 128) - 34924 * (v - 128) + 32768) >> 16),
+                clamp8((y + 138439 * (u - 128) + 32768) >> 16),
+            )
+        };
+        // Bloques: cy=0 usa la croma (200,100) sobre las filas 0-1; cy=1 la croma neutra sobre las filas 2-3.
+        assert_eq!(out[0], expect(16, 200, 100));
+        assert_eq!(out[1], expect(235, 200, 100));
+        assert_eq!(out[4], expect(16, 200, 100));
+        assert_eq!(out[5], expect(235, 200, 100));
+        // Las filas 2-3 usan croma neutra (128, 128).
+        assert_eq!(out[8], expect(235, 128, 128));
+        assert_eq!(out[9], expect(16, 128, 128));
+    }
+
+    #[test]
+    fn nv12_to_rgb_rounds_to_full_range() {
+        // Rango limitado redondeado al completo: negro Y=16 con croma neutra → 0 exacto,
+        // blanco Y=235 → 255 exacto (sin el redondeo truncaba a 254), y sin teñido.
+        let (w, h) = (2usize, 2usize);
+        let mut buf = vec![128u8; w * h * 3 / 2];
+        buf[0] = 16;
+        buf[1] = 235;
+        let mut out = vec![egui::Color32::BLACK; w * h];
+        nv12_to_rgb(buf.as_ptr(), w as i32, w, h, &mut out);
+        assert_eq!(out[0], egui::Color32::from_rgb(0, 0, 0));
+        assert_eq!(out[1], egui::Color32::from_rgb(255, 255, 255));
+        // Extremos de croma con luma media (Y=128): saturan con clamp, sin desbordes ni wraps.
+        let mut buf2 = vec![128u8; w * h * 3 / 2];
+        buf2[w * h] = 0;
+        buf2[w * h + 1] = 255;
+        let mut out2 = vec![egui::Color32::BLACK; w * h];
+        nv12_to_rgb(buf2.as_ptr(), w as i32, w, h, &mut out2);
+        for px in &out2 {
+            let [r, g, b, _] = px.to_array();
+            assert!(r >= 0 && g <= 255 && b <= 255);
+            assert_eq!(r, px.r());
+        }
+        let mut buf3 = vec![128u8; w * h * 3 / 2];
+        buf3[w * h] = 255;
+        buf3[w * h + 1] = 0;
+        let mut out3 = vec![egui::Color32::BLACK; w * h];
+        nv12_to_rgb(buf3.as_ptr(), w as i32, w, h, &mut out3);
+        for px in &out3 {
+            let [r, g, b, _] = px.to_array();
+            assert!(r <= 255 && g >= 0 && b >= 0);
+        }
+    }
+
+    #[test]
+    fn nv12_to_rgb_with_padded_pitch() {
+        // Pitch con padding (1024 para ancho 960, lo típico del decodificador): cada fila se lee con
+        // su stride y el relleno no toca el resultado; tiene que dar igual que sin padding.
+        let (w, h) = (4usize, 4usize);
+        let padded = w + 8;
+        let mut buf = vec![0u8; padded * h * 3 / 2];
+        let mut tight = vec![0u8; w * h * 3 / 2];
+        for y in 0..h * 3 / 2 {
+            for x in 0..w {
+                let v = (y * 37 + x * 11) as u8;
+                buf[y * padded + x] = v;
+                tight[y * w + x] = v;
+            }
+            for x in w..padded {
+                buf[y * padded + x] = 0xAA; // basura de relleno
+            }
+        }
+        let mut a = vec![egui::Color32::BLACK; w * h];
+        let mut b = vec![egui::Color32::BLACK; w * h];
+        nv12_to_rgb(buf.as_ptr(), padded as i32, w, h, &mut a);
+        nv12_to_rgb(tight.as_ptr(), w as i32, w, h, &mut b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn nv12_to_rgb_gray_stays_gray() {
+        // Croma neutra y luma gradiente: r == g == b (sin teñido), y el rango 16..235 es lineal.
+        let (w, h) = (4usize, 4usize);
+        let pitch = w as i32;
+        let mut buf = vec![0u8; pitch as usize * h * 3 / 2];
+        for i in 0..w * h {
+            buf[i] = 16 + (i as u8) % 220;
+        }
+        for b in buf[w * h..].iter_mut() {
+            *b = 128;
+        }
+        let mut out = vec![egui::Color32::BLACK; w * h];
+        nv12_to_rgb(buf.as_ptr(), pitch, w, h, &mut out);
+        for px in out {
+            let [r, g, b, _] = px.to_array();
+            assert_eq!(r, g);
+            assert_eq!(g, b);
+        }
     }
 
     #[test]

@@ -152,6 +152,8 @@ pub struct ThemeTokens {
 
     pub panel_fill: Color32,
     pub panel_elevated_fill: Color32,
+    /// Lo que flota encima de otra cosa (diálogos, menús): casi opaco, para que no se lea lo de abajo.
+    pub overlay_fill: Color32,
     pub panel_stroke_top: Color32,
     pub panel_stroke_bottom: Color32,
 
@@ -257,6 +259,8 @@ impl ThemeTokens {
         let panel_fill = rgba(panel_rgb, panel_alpha);
         let panel_elevated_fill = rgba(mix(rgb(panel_rgb), white, 0.07).to_tuple(), panel_alpha.saturating_add(12));
 
+        let overlay_fill = rgba(mix(rgb(panel_rgb), white, 0.07).to_tuple(), panel_alpha.max(250));
+
         // Bordes suaves y translúcidos para los acabados glass: sin filos blancos ni líneas negras.
         // Brutalist conserva su borde duro y esquinas rectas.
         let border_rgb = if dark { white } else { black };
@@ -286,7 +290,7 @@ impl ThemeTokens {
         let (danger, success, warning, live) = if dark {
             (rgb((255, 105, 115)), rgb((74, 222, 128)), rgb((251, 191, 36)), rgb((235, 85, 85)))
         } else {
-            (rgb((196, 48, 48)), rgb((22, 163, 74)), rgb((180, 83, 9)), rgb((220, 70, 70)))
+            (rgb((196, 48, 48)), rgb((21, 128, 61)), rgb((180, 83, 9)), rgb((220, 70, 70)))
         };
 
         let orbs = match finish {
@@ -336,13 +340,15 @@ impl ThemeTokens {
             SurfaceFinish::Classic | SurfaceFinish::Brutalist => {
                 if dark { rgb((32, 32, 34)) } else { rgb((235, 235, 240)) }
             }
-            _ => with_alpha(if dark { white } else { black }, if dark { 0.075 } else { 0.06 }),
+            // egui premultiplica en lineal: un blanco al 2 % ya aclara unos 38 niveles. Con más, el control quedaba
+            // gris medio y el texto atenuado encima no se leía.
+            _ => with_alpha(if dark { white } else { black }, if dark { 0.02 } else { 0.06 }),
         };
         let control_hover = match finish {
             SurfaceFinish::Classic | SurfaceFinish::Brutalist => {
                 if dark { rgb((48, 48, 52)) } else { rgb((222, 222, 230)) }
             }
-            _ => with_alpha(if dark { white } else { black }, if dark { 0.135 } else { 0.11 }),
+            _ => with_alpha(if dark { white } else { black }, if dark { 0.045 } else { 0.11 }),
         };
 
         let panel_base = rgb(panel_rgb);
@@ -364,6 +370,7 @@ impl ThemeTokens {
             bg_ambient_orbs: orbs,
             panel_fill,
             panel_elevated_fill,
+            overlay_fill,
             panel_stroke_top,
             panel_stroke_bottom,
             text_primary,
@@ -755,6 +762,26 @@ mod tests {
                     let on = luminance(t.on_accent);
                     let ratio_accent = (l3.max(on) + 0.05) / (l3.min(on) + 0.05);
                     assert!(ratio_accent >= 3.0, "acento ilegible {ratio_accent} en {skin:?}/dark={dark}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn muted_text_is_readable_on_controls() {
+        // Lo mismo que hace la placa: color premultiplicado más lo que deja pasar del fondo.
+        let over = |c: Color32, bg: Color32| {
+            let m = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - c.a() as f32 / 255.0)).min(255.0) as u8;
+            Color32::from_rgb(m(c.r(), bg.r()), m(c.g(), bg.g()), m(c.b(), bg.b()))
+        };
+        for skin in ColorSkin::ALL {
+            for finish in SurfaceFinish::ALL {
+                for dark in [true, false] {
+                    let t = ThemeTokens::new(dark, skin, finish);
+                    let bg = over(t.control_fill, over(t.panel_fill, t.bg_canvas));
+                    let (a, b) = (luminance(t.text_muted), luminance(bg));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.0, "contraste {ratio} en {skin:?}/{finish:?}/dark={dark}");
                 }
             }
         }

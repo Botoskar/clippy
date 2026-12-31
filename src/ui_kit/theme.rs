@@ -126,7 +126,7 @@ pub mod colors {
                         let rgb = mix(t.control_hover, t.accent, 0.18);
                         let [r, g, b, _] = rgb.to_srgba_unmultiplied();
                         let base_a = t.control_hover.to_srgba_unmultiplied()[3] as f32 / 255.0;
-                        let a = (base_a * 1.45).clamp(0.10, 0.24);
+                        let a = (base_a * 1.45).clamp(0.06, 0.24);
                         Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8)
                     }
                 },
@@ -225,6 +225,10 @@ pub mod colors {
     pub fn track_lane() -> Color32 {
         Color32::from_rgb(10, 10, 14)
     }
+    /// Borde de la pieza elegida. En claro, blanco se confundía con el panel de alrededor.
+    pub fn piece_selected() -> Color32 {
+        if ui_is_light() { accent() } else { Color32::WHITE }
+    }
     pub fn wave() -> Color32 {
         Color32::from_gray(200)
     }
@@ -267,7 +271,7 @@ pub mod colors {
     }
 }
 #[allow(unused_imports)] // `live` y `warn` quedan listos para S2+ sin rediseño en S1.
-pub use colors::{accent, bg, border, card, control, control_hover, danger, icon, line, live, muted, on_strong, on_video, primary_hover, selection,
+pub use colors::{accent, bg, border, card, control, control_hover, danger, icon, line, live, muted, on_strong, on_video, piece_selected, primary_hover, selection,
     strong, text, track_audio, track_lane, track_video, warn, wave,
 };
 
@@ -388,7 +392,7 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
         v.dark_mode = false;
     }
     v.panel_fill = tokens.bg_canvas;
-    v.window_fill = tokens.panel_elevated_fill;
+    v.window_fill = tokens.overlay_fill;
     v.window_stroke = Stroke::new(tokens.border_width, tokens.panel_stroke_top);
     v.extreme_bg_color = tokens.control_fill;
     v.faint_bg_color = tokens.panel_fill;
@@ -715,6 +719,32 @@ pub fn glyph(g: Glyph, center: Pos2, size: f32, col: Color32) -> Vec<Shape> {
     v
 }
 
+/// Una imagen con las esquinas redondeadas, como la tarjeta que la contiene.
+pub fn cover_shape(tex: egui::TextureId, rect: Rect, rounding: f32) -> Shape {
+    let mut r = egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE);
+    r.fill_texture_id = tex;
+    r.uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    r.into()
+}
+
+/// Pantalla o lista vacía: ícono, qué pasa y qué hacer, centrados en el lugar que queda.
+pub fn empty_state(ui: &mut egui::Ui, icon_glyph: Glyph, title: &str, hint: &str) {
+    const DISC: f32 = 64.0;
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.28).max(24.0));
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(DISC), Sense::hover());
+        let rounding = crate::ui::theme::tokens().pill_radius.min(DISC / 2.0);
+        ui.painter().rect_filled(r, rounding, control());
+        ui.painter().extend(glyph(icon_glyph, r.center(), 24.0, icon()));
+        ui.add_space(6.0);
+        ui.label(RichText::new(title).family(bold()).size(16.0).color(text()));
+        if !hint.is_empty() {
+            ui.set_max_width(ui.available_width().min(420.0));
+            ui.label(RichText::new(hint).size(13.0).color(muted()));
+        }
+    });
+}
+
 /// Lado de `icon_toggle`.
 pub const ICON_TOGGLE: f32 = 24.0;
 
@@ -1024,7 +1054,8 @@ pub fn setting(ui: &mut egui::Ui, title: &str, about: impl Into<String>, add: im
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let t = crate::ui::theme::tokens();
     let [r, g, b, _] = color.to_srgba_unmultiplied();
-    let fill = Color32::from_rgba_unmultiplied(r, g, b, 46);
+    // En oscuro, el mismo tinte tapaba el texto con su propio color.
+    let fill = Color32::from_rgba_unmultiplied(r, g, b, if t.dark { 10 } else { 46 });
     let stroke = Color32::from_rgba_unmultiplied(r, g, b, 210);
     let rounding = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.pill_radius.min(999.0) };
     egui::Frame::none()
@@ -1136,7 +1167,7 @@ pub fn modal(ctx: &egui::Context, id: &str, title: &str, subtitle: &str, width: 
             ui.multiply_opacity(e);
             let t = crate::ui::theme::tokens();
             egui::Frame::none()
-                .fill(t.panel_elevated_fill)
+                .fill(t.overlay_fill)
                 .stroke(Stroke::new(t.border_width, t.panel_stroke_top))
                 .rounding(t.corner_radius_lg)
                 .shadow(t.shadow_elevation_2)

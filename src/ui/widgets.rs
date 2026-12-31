@@ -172,7 +172,9 @@ pub fn animated_toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let prog = motion::animate_spring(ui.ctx(), resp.id.with("toggle"), target, dt, SpringPreset::Toggle);
     let press = crate::ui_kit::theme::press(ui, &resp);
     let radius = if t.finish == SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { h * 0.5 };
-    let track = mix(t.control_hover, t.accent, prog.clamp(0.0, 1.0));
+    // Apagado, un gris opaco: `control_hover` es translúcido y, sin su alfa, en claro daba negro.
+    let off = mix(t.text_muted, t.bg_canvas, 0.6);
+    let track = mix(off, t.accent, prog.clamp(0.0, 1.0));
     let p = ui.painter();
     if *on && t.finish != SurfaceFinish::Brutalist {
         p.rect_filled(rect.expand(3.0), radius + 3.0, alpha(t.accent, 0.18 * prog.clamp(0.0, 1.0)));

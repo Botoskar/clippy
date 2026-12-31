@@ -604,7 +604,11 @@ impl EditorApp {
         while s <= end_s {
             let x = x0 + s * pps;
             painter.line_segment([Pos2::new(x, ruler.bottom() - 8.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0_f32, tl_muted()));
-            painter.text(Pos2::new(x + 4.0, ruler.top() + 2.0), Align2::LEFT_TOP, fmt_ruler(s), FontId::proportional(11.0), tl_muted());
+            // A la derecha de la cabeza del cursor; el último, solo si entra entero.
+            let label = painter.layout_no_wrap(fmt_ruler(s), FontId::proportional(11.0), tl_muted());
+            if x + 8.0 + label.size().x <= ruler.right() {
+                painter.galley(Pos2::new(x + 8.0, ruler.top() + 2.0), label, tl_muted());
+            }
             let half = x + step * pps / 2.0;
             painter.line_segment([Pos2::new(half, ruler.bottom() - 4.0), Pos2::new(half, ruler.bottom())], Stroke::new(1.0_f32, tl_line()));
             s += step;

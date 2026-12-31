@@ -384,7 +384,7 @@ impl Editor {
                         let kind = if capturing { Kind::Selected } else { Kind::Secondary };
                         // Todos del mismo ancho; crece solo si no entra, como Rehacer con sus dos atajos.
                         let text_w = one_line(ui.painter(), text.clone(), egui::TextStyle::Button.resolve(ui.style()), f32::INFINITY).size().x;
-                        let w = (text_w + 2.0 * ui.spacing().button_padding.x).ceil().max(150.0);
+                        let w = (text_w + 2.0 * ui.spacing().button_padding.x).ceil().max(136.0);
                         if button_fit(ui, None, &text, kind, egui::vec2(w, 30.0)).on_hover_text(tr!("Clic para cambiar · Esc cancela", "Click to change · Esc cancels", "Clique para mudar · Esc cancela")).clicked() {
                             this.capturing = if capturing { None } else { Some(a) };
                             this.note = None;
@@ -397,13 +397,19 @@ impl Editor {
             }
             ui.add_space(8.0);
         };
+        // Más aire entre columnas: la tecla de una quedaba pegada al nombre de la otra.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 24.0);
         ui.columns(2, |cols| {
+            for c in cols.iter_mut() {
+                c.spacing_mut().item_spacing.x = gap;
+            }
             let g = groups();
             draw_group(&mut cols[0], g[0], self);
             draw_group(&mut cols[0], g[2], self);
             draw_group(&mut cols[1], g[1], self);
             draw_group(&mut cols[1], g[3], self);
         });
+        ui.spacing_mut().item_spacing.x = gap;
         if let Some(n) = &self.note {
             ui.label(RichText::new(n).size(12.5).color(muted()));
         }

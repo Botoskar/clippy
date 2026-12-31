@@ -16,6 +16,9 @@ use super::{EditorApp, HelpTab};
 /// Velocidades a un toque (en el panel y en el clic derecho).
 pub(super) const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
+/// Ancho desde el que entran dos campos por fila (y cuatro velocidades).
+const PAIR_MIN_W: f32 = 200.0;
+
 /// Copia del plan de exportación para guardar/entregar desde la caché del panel (`ExportPlan` no es `Clone`).
 fn clone_plan(p: &ExportPlan) -> ExportPlan {
     ExportPlan {
@@ -52,6 +55,7 @@ fn drag_field(ui: &mut egui::Ui, label: &str, value: &mut f64, speed: f64, range
             dv = dv.range(lo..=hi);
         }
         let w = (cell_w - 44.0).max(50.0);
+        ui.spacing_mut().button_padding.x = 4.0;
         out = Some(ui.add_sized([w, CONTROL_HEIGHT - 4.0], dv));
     });
     out
@@ -355,9 +359,10 @@ impl EditorApp {
             let mut ox = (f.safe_offset()[0] * cw) as f64;
             let mut oy = (f.safe_offset()[1] * ch) as f64;
             let inner_w = ui.available_width();
-            let cell_w = ((inner_w - 8.0) * 0.5).floor().max(80.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            // En el panel más angosto no entran dos campos por fila: uno debajo del otro.
+            let cell_w = if inner_w < PAIR_MIN_W { inner_w } else { ((inner_w - 8.0) * 0.5).floor() };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 if let Some(r) = drag_field(ui, "X", &mut ox, 1.0, None, " px", cell_w) {
                     if starts_edit(ui, &r) {
                         self.push_undo();
@@ -387,8 +392,8 @@ impl EditorApp {
             ui.add_space(6.0);
             let mut pw = (f.safe_scale()[0] * 100.0) as f64;
             let mut ph = (f.safe_scale()[1] * 100.0) as f64;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 if let Some(r) = drag_field(ui, tr!("Ancho", "Width", "Largura"), &mut pw, 1.0, Some((SCALE_MIN as f64 * 100.0, SCALE_MAX as f64 * 100.0)), " %", cell_w) {
                     if starts_edit(ui, &r) {
                         self.push_undo();
@@ -554,7 +559,7 @@ impl EditorApp {
         ui.add_space(6.0);
         let export_ok = !self.is_empty() && !busy;
         ui.add_enabled_ui(export_ok, |ui| {
-            if button(ui, tr!("Exportar video", "Export video", "Exportar vídeo"), Kind::Secondary).clicked() {
+            if wide_button(ui, tr!("Exportar video", "Export video", "Exportar vídeo"), Kind::Secondary, 0.0).clicked() {
                 self.export();
             }
         });
@@ -564,9 +569,9 @@ impl EditorApp {
         caption(ui, tr!("Velocidad", "Speed", "Velocidade"));
         let pick = (speed * 100.0).round() as u32;
         let gap = 6.0;
-        let cols = 4.0;
-        let cell = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor().max(44.0);
-        for (row_i, chunk) in SPEEDS.chunks(4).enumerate() {
+        let cols = if ui.available_width() < PAIR_MIN_W { 3 } else { 4 };
+        let cell = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor().max(44.0);
+        for (row_i, chunk) in SPEEDS.chunks(cols).enumerate() {
             if row_i > 0 {
                 ui.add_space(gap);
             }
@@ -584,6 +589,9 @@ impl EditorApp {
         }
         ui.add_space(8.0);
         let mut s = speed;
+        // Con el ancho de fábrica, el deslizador y su número no entraban en el panel angosto y lo ensanchaban.
+        ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(60.0, 240.0);
+        ui.visuals_mut().selection.bg_fill = accent();
         let r = ui.add(egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX).logarithmic(true).custom_formatter(|v, _| fmt_speed(v)).custom_parser(|t| t.trim_end_matches('×').trim().replace(',', ".").parse().ok()));
         if starts_edit(ui, &r) {
             self.push_undo();

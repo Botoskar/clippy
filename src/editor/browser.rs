@@ -21,7 +21,7 @@ use crate::ui_kit::window::open_folder;
 use super::library::{self, Asset, Folder, GridCell};
 use super::shortcuts::{self, Act};
 use super::shell::View;
-use super::EditorApp;
+use super::{EditorApp, Track};
 
 /// Alto del título y los datos debajo de la miniatura de una tarjeta.
 const CARD_TEXT_H: f32 = 42.0;
@@ -223,6 +223,27 @@ impl CatalogView {
         let by_path = std::sync::Arc::new(idx.iter().map(|&i| (catalog[i].path.clone(), i)).collect());
         CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path, filter_counts }
     }
+
+    /// La vista guardada si su clave sigue siendo `key`; si no, la rehace. (En producción la vigencia
+    /// campo por campo la chequea `catalog_view_vigente`; esto queda para los tests de la clave.)
+    #[cfg(test)]
+    fn cached(cache: &mut Option<Self>, key: CatalogKey, build: impl FnOnce(&CatalogKey) -> Self) -> &Self {
+        if cache.as_ref().is_none_or(|v| v.key != key) {
+            *cache = Some(build(&key));
+        }
+        cache.as_ref().unwrap()
+    }
+}
+
+/// Cambia el catálogo y sube su versión: sin eso, la vista guardada seguiría siendo la de antes del escaneo (la
+/// biblioteca abría vacía).
+fn replace_catalog(catalog: &mut Vec<Asset>, gen: &mut u64, scanned: Vec<Asset>) {
+    *catalog = scanned;
+    *gen += 1;
+}
+
+fn timeline_paths_of(tracks: &[Track]) -> HashSet<PathBuf> {
+    tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.clone())).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +261,18 @@ pub(super) enum Dialog {
     Name { name: String, files: Vec<PathBuf>, rename: Option<PathBuf>, error: Option<String> },
 }
 
+fn no_videos() -> &'static str {
+    tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")
+}
+
+fn no_videos_hint() -> &'static str {
+    tr!(
+        "Guardá un clip mientras jugás, tocá Importar o arrastrá videos a la ventana.",
+        "Save a clip while you play, click Import or drag videos into the window.",
+        "Salve um clipe enquanto joga, clique em Importar ou arraste vídeos para a janela."
+    )
+}
+
 /// "1 video", "3 videos".
 fn videos(n: usize) -> String {
     let c = fmt_count(n);
@@ -250,13 +283,13 @@ fn videos(n: usize) -> String {
 }
 
 /// Lo que entra en el renglón de abajo de una tarjeta: tamaño y de dónde viene.
-fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thumb: Rect, duration_ns: i64) {
+fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thumb: Rect, right: f32, duration_ns: i64) {
     if duration_ns <= 0 || thumb.width() < 8.0 {
         return;
     }
     let wave_rect = Rect::from_min_max(
-        Pos2::new(thumb.left() + 4.0, thumb.bottom() - 22.0),
-        Pos2::new(thumb.right() - 4.0, thumb.bottom() - 6.0),
+        Pos2::new(thumb.left() + 6.0, thumb.bottom() - 22.0),
+        Pos2::new(right, thumb.bottom() - 6.0),
     );
     painter.rect_filled(wave_rect, 3.0, BADGE.gamma_multiply(0.85));
     let mid = wave_rect.center().y;
@@ -295,7 +328,7 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         Shape::rect_filled(thumb, card_rad, if hover > 0.2 { control_hover() } else { control() }),
     ];
     match info.and_then(|i| i.cover.as_ref()) {
-        Some(t) => shapes.push(Shape::image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
+        Some(t) => shapes.push(cover_shape(t.id(), thumb, card_rad)),
         // Copiándose, encima va cuánto falta.
         None if copying.is_some() => {}
         None => {
@@ -315,7 +348,8 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         info.and_then(|i| i.wave.as_ref()).filter(|w| !w.is_empty()),
     );
     if used {
-        let c = thumb.min + egui::vec2(15.0, 15.0);
+        // Al lado de la estrella de favorito.
+        let c = thumb.min + egui::vec2(41.0, 16.0);
         shapes.push(Shape::circle_filled(c, 9.0, WHITE));
         shapes.push(Shape::line(vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5), c + egui::vec2(4.5, -3.5)], Stroke::new(2.0_f32, BLACK)));
     }
@@ -357,17 +391,20 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     }
     paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
     if let Some((pr, wave)) = wave_draw {
-        draw_card_wave(p, wave, thumb, pr.duration);
+        // Hasta la duración, sin quedar debajo de ella.
+        let right = dur_badge.map_or(thumb.right(), |r| r.left()) - 6.0;
+        draw_card_wave(p, wave, thumb, right, pr.duration);
     }
     if let (Some(r), Some(pr)) = (dur_badge, info.and_then(|i| i.probe.as_ref())) {
         let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
         p.rect_filled(r, tok.pill_radius.min(10.0), Color32::from_rgba_unmultiplied(0, 0, 0, 165));
         p.galley(r.min + egui::vec2(4.0, 2.0), g, WHITE);
     }
-    let star_c = thumb.min + egui::vec2(10.0, 10.0);
+    let star_c = thumb.min + egui::vec2(16.0, 16.0);
     let star_r = ui.interact(Rect::from_center_size(star_c, Vec2::splat(22.0)), resp.id.with("fav"), Sense::click());
+    p.circle_filled(star_c, 10.0, BADGE);
     let star_txt = if favorite { "★" } else { "☆" };
-    let star_col = if favorite { accent() } else { WHITE.gamma_multiply(0.75) };
+    let star_col = if favorite { accent() } else { WHITE };
     p.text(star_c, Align2::CENTER_CENTER, star_txt, FontId::proportional(14.0), star_col);
     let fav_click = star_r.clicked();
     // "+": sumarla a la línea de tiempo, con el mouse encima o elegida.
@@ -418,7 +455,7 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
     let p = ui.painter();
     let mut shapes = vec![Shape::rect_filled(thumb, 6.0, if drop { control_hover() } else { control() })];
     if drop {
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, WHITE)));
+        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, accent())));
     } else if ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none() {
         shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, border())));
     }
@@ -522,7 +559,7 @@ impl EditorApp {
     fn apply_scan_result(&mut self, res: ScanResult) {
         self.browser.folders = res.folders;
         self.assets = res.assets;
-        self.catalog = res.catalog;
+        replace_catalog(&mut self.catalog, &mut self.catalog_gen, res.catalog);
         self.outbox_assets = res.outbox;
         self.disk_space = res.disk;
         self.last_scan = Some(Instant::now());
@@ -626,11 +663,10 @@ impl EditorApp {
         let (folders, assets, catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
         self.browser.folders = folders;
         self.assets = assets;
-        self.catalog = catalog;
+        replace_catalog(&mut self.catalog, &mut self.catalog_gen, catalog);
         let export_dir = self.export_output_dir();
         self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
         self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
-        self.catalog_gen += 1;
         self.prune_scan_selection();
     }
 
@@ -685,8 +721,7 @@ impl EditorApp {
     pub(super) fn catalog_view(&mut self) -> &CatalogView {
         if !self.catalog_view_vigente() {
             let key = self.catalog_view_actual();
-            let on_timeline: HashSet<PathBuf> =
-                self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.clone())).collect();
+            let on_timeline = timeline_paths_of(&self.tracks);
             self.catalog_view = Some(CatalogView::build(&self.catalog, &key, &on_timeline, &self.favorites));
         }
         self.catalog_view.as_ref().unwrap()
@@ -726,11 +761,13 @@ impl EditorApp {
         let cells = self.catalog_view().cells.clone();
         let mut local: Vec<Do> = Vec::new();
         if cells.is_empty() {
-            ui.add_space(24.0);
-            if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
-                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
+            if self.scan_job.is_some() {
+                // El primer escaneo sigue en marcha: todavía no se sabe si está vacía.
+            } else if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
+                empty_state(ui, Glyph::Film, no_videos(), no_videos_hint());
             } else {
-                ui.label(RichText::new(tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde.")).color(text()));
+                let hint = tr!("Probá con otra búsqueda u otra sección.", "Try another search or section.", "Tente outra busca ou seção.");
+                empty_state(ui, Glyph::Film, tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde."), hint);
             }
         } else {
             let grid_w = (ui.available_width() - GRID_RIGHT_INSET).max(120.0);
@@ -858,7 +895,7 @@ impl EditorApp {
                     }
                     // Soltar ahí crea una carpeta con lo arrastrado (pide el nombre, como «Mover a» → «Carpeta nueva…»).
                     if dragged.is_some() && r.contains_pointer() {
-                        ui.painter().rect_stroke(r.rect.expand(2.0), 8.0, Stroke::new(2.0_f32, WHITE));
+                        ui.painter().rect_stroke(r.rect.expand(2.0), 8.0, Stroke::new(2.0_f32, accent()));
                         self.browser.target = Some(Target::NewFolder);
                         if let Some(d) = r.dnd_release_payload::<Dragged>() {
                             todo.push(Do::Dialog(Dialog::Name { name: new_folder().into(), files: d.paths.clone(), rename: None, error: None }));
@@ -878,7 +915,7 @@ impl EditorApp {
                         let zone = back.rect.union(name.rect).expand(4.0);
                         let r = ui.interact(zone, ui.id().with("lib_back_drop"), Sense::hover());
                         if dragged.is_some() && r.contains_pointer() {
-                            ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, WHITE));
+                            ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, accent()));
                             self.browser.target = Some(Target::Dir(None));
                             let now = ui.input(|i| i.time);
                             let left = T_DWELL as f64 - (now - *self.browser.dwell.get_or_insert(now));
@@ -940,13 +977,8 @@ impl EditorApp {
                 );
                 ui.label(RichText::new(hint).color(muted()));
             } else {
-                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
-                let hint = tr!(
-                    "Guardá un clip mientras jugás, tocá Importar o arrastrá videos a la ventana.",
-                    "Save a clip while you play, click Import or drag videos into the window.",
-                    "Salve um clipe enquanto joga, clique em Importar ou arraste vídeos para a janela."
-                );
-                ui.label(RichText::new(hint).color(muted()));
+                ui.label(RichText::new(no_videos()).color(text()));
+                ui.label(RichText::new(no_videos_hint()).color(muted()));
             }
         } else {
             let nf = if self.browser.dir.is_none() { self.browser.folders.len() } else { 0 };
@@ -1857,6 +1889,24 @@ mod catalog_view_tests {
         let k2 = key("  clip 001  ", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
         let con_espacios = CatalogView::build(&cat, &k2, &tl, &fav);
         assert_eq!(CatalogView::build(&cat, &k1, &tl, &fav).pick_order, con_espacios.pick_order);
+    }
+
+    /// La biblioteca se dibuja vacía mientras el escaneo del arranque vuela: al llegar, tiene que mostrar los clips.
+    #[test]
+    fn el_escaneo_reemplaza_la_vista_vacia() {
+        fn view<'a>(cache: &'a mut Option<CatalogView>, catalog: &[Asset], gen: u64) -> &'a CatalogView {
+            let k = key("", library::LibFilter::All, library::LibSort::ModifiedDesc, gen, 0, 0);
+            CatalogView::cached(cache, k, |k| CatalogView::build(catalog, k, &HashSet::new(), &HashSet::new()))
+        }
+        let (mut assets, mut gen, mut cache) = (Vec::new(), 0, None);
+        assert!(view(&mut cache, &assets, gen).cells.is_empty());
+        replace_catalog(&mut assets, &mut gen, catalog());
+        let v = view(&mut cache, &assets, gen);
+        assert_eq!(library::visible_asset_slots(&v.cells).len(), 3);
+        assert_eq!(v.pick_order.len(), 3);
+        // Y al revés: si un escaneo posterior no encuentra nada, la vista queda vacía.
+        replace_catalog(&mut assets, &mut gen, Vec::new());
+        assert!(view(&mut cache, &assets, gen).cells.is_empty());
     }
 
     #[test]

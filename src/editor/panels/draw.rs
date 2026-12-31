@@ -195,11 +195,18 @@ pub(super) fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&librar
             // La malla no cambia mientras no cambie su clave (rect de la pieza, recorte, zoom, ganancia, opacidad
             // ni forma de onda): se arma una vez y se reutiliza. Si hay que rearmarla, se guarda. El mapa vive en
             // `ctx.data_mut` (mutado en el lugar, sin clonar nada por pieza) y sus entradas viejas se van tirando.
-            // Dentro del closure no se toca el contexto (el lock ya lo tiene el mapa): todo se calcula afuera.
+            // Adentro del closure no se consulta el contexto (el lock ya lo tiene el mapa): `now`, `ppp` y la
+            // clave se calculan afuera, y `wave_mesh` sólo usa esos valores ya traídos.
+            // Ojo: al paneo o zoom las claves son absolutas (el rect cambia con cada pixel), así que cada
+            // posición distinta rearma las ondas visibles: es lo esperado, la caché sirve para los cuadros en
+            // que nada se movió (pausado, o reproducción sin scroll).
             let mesh = ctx.data_mut(|d| {
                 let cache = d.get_temp_mut_or_insert_with(egui::Id::new("clippy_wave_mesh_cache"), WaveMeshCache::default);
-                match cache.map.get(&key) {
-                    Some((_, m)) => m.clone(),
+                match cache.map.get_mut(&key) {
+                    Some((t, m)) => {
+                        *t = now; // último uso real: así el LRU tira lo que de verdad se dejó de ver
+                        m.clone()
+                    }
                     None => {
                         let m = Arc::new(wave_mesh(p, w, ar, clip.clip_rect(), a, pps, gain, alpha, mid, half, ppp));
                         cache.map.insert(key, (now, m.clone()));
@@ -269,6 +276,9 @@ struct WaveMeshCache {
 /// poco (cada pieza ancha ronda los 15 mil), y en memoria son menos de 10 MB. Al pasar, se tira primero lo
 /// que no se usó hace más de unos segundos y, si aun así sigue pasado, lo menos usado.
 const MAX_WAVE_MESH_VERTS: usize = 300_000;
+/// Cuántas mallas se guardan como mucho (una por pieza de audio que estuvo en pantalla): acota lo que ocupa
+/// el mapa aunque las mallas sean chicas (piezas angostas).
+const MAX_WAVE_MESHES: usize = 1024;
 
 impl WaveMeshCache {
     /// Vértices sumados de las mallas guardadas.
@@ -276,22 +286,25 @@ impl WaveMeshCache {
         self.map.values().map(|(_, m)| m.vertices.len()).sum()
     }
 
-    /// Cuando se pasa del límite, tira las que no se usaron hace más de unos segundos (dejan de verse hace rato
-    /// y ya no van a servir salvo que el usuario vuelva a ese lugar del zoom). Si aun así sigue pasado, va
-    /// tirando las menos usadas. `now` es la hora del cuadro (se trae afuera, sin tocar el contexto adentro).
+    /// Cuando se pasa de los límites, tira las que no se usaron hace más de unos segundos (dejan de verse hace
+    /// rato y ya no van a servir salvo que el usuario vuelva a ese lugar del zoom) y, si aun así sigue pasado,
+    /// una sola pasada ordenada por antigüedad va tirando las menos usadas hasta volver a entrar.
     fn sweep(&mut self, now: f64) {
-        if self.verts() < MAX_WAVE_MESH_VERTS {
+        if self.map.len() <= MAX_WAVE_MESHES && self.verts() < MAX_WAVE_MESH_VERTS {
             return;
         }
         self.map.retain(|_, (t, _)| now - *t < 5.0);
-        while self.verts() > MAX_WAVE_MESH_VERTS {
-            let Some((mut best, mut best_t)) = self.map.iter().next().map(|(k, (t, _))| (k.clone(), *t)) else { break };
-            for (k, (t, _)) in &self.map {
-                if t.total_cmp(&best_t) == std::cmp::Ordering::Less {
-                    (best, best_t) = (k.clone(), *t);
+        if self.map.len() > MAX_WAVE_MESHES || self.verts() > MAX_WAVE_MESH_VERTS {
+            let mut verts = self.verts();
+            let mut by_age: Vec<(WaveKey, f64)> = self.map.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+            by_age.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (k, _) in by_age {
+                if verts <= MAX_WAVE_MESH_VERTS && self.map.len() <= MAX_WAVE_MESHES {
+                    break;
                 }
+                let (_, m) = self.map.remove(&k).unwrap();
+                verts -= m.vertices.len();
             }
-            self.map.remove(&best);
         }
     }
 }
@@ -390,31 +403,44 @@ mod tests {
     }
 
     /// La malla servida de caché tiene que ser igual a la recién armada (misma cantidad de barras, mismos
-    /// índices): dibuja dos veces la misma pieza y compara contra un armado aparte.
+    /// índices y mismos vértices), y una onda nueva (otro número, con el mismo contenido) tiene que rearma.
     #[test]
     fn wave_cache_serves_the_same_mesh() {
         let ctx = egui::Context::default();
         let (ar, a, pps, alpha) = (Rect::from_min_size(Pos2::new(40.0, 10.0), egui::vec2(320.0, 60.0)), 40.0, 60.0, 1.0);
         let pie = piece();
-        let mut info = Info::default();
-        info.wave = Some(wave(4_000));
+        let info = |w: &Wave| {
+            let mut i = Info::default();
+            i.wave = Some(w.clone());
+            i
+        };
+        let w = wave(4_000);
         let draw = |info: &Info| {
             let p = painter(&ctx);
             ctx.begin_pass(RawInput::default());
             draw_wave(&p, &pie, Some(info), ar, a, pps, alpha);
             ctx.end_pass()
         };
-        draw(&info); // rearma y guarda
-        let out = draw(&info); // sirve de caché
+        draw(&info(&w)); // rearma y guarda
+        let out = draw(&info(&w)); // sirve de caché
         let meshes: Vec<&egui::Mesh> = out.shapes.iter().flat_map(|s| if let Shape::Mesh(m) = &s.shape { Some(m) } else { None }).collect();
         assert_eq!(meshes.len(), 1);
         assert!(!meshes[0].vertices.is_empty());
         let p = painter(&ctx);
         ctx.begin_pass(RawInput::default());
-        let built = wave_mesh(&pie, info.wave.as_ref().unwrap(), ar, ar.shrink(1.0).intersect(p.clip_rect()), a, pps, pie.gain.min(2.0), alpha, ar.center().y, (ar.height() / 2.0 - 4.0).max(1.0), ctx.pixels_per_point());
+        let built = wave_mesh(&pie, &w, ar, ar.shrink(1.0).intersect(p.clip_rect()), a, pps, pie.gain.min(2.0), alpha, ar.center().y, (ar.height() / 2.0 - 4.0).max(1.0), ctx.pixels_per_point());
         let _ = ctx.end_pass();
-        assert_eq!(meshes[0].vertices.len(), built.vertices.len());
         assert_eq!(meshes[0].indices, built.indices);
+        assert_eq!(meshes[0].vertices.len(), built.vertices.len());
+        for (c, b) in meshes[0].vertices.iter().zip(&built.vertices) {
+            assert_eq!(c.pos.x.total_cmp(&b.pos.x), std::cmp::Ordering::Equal);
+            assert_eq!(c.pos.y.total_cmp(&b.pos.y), std::cmp::Ordering::Equal);
+            assert_eq!(c.color, b.color);
+        }
+        // Una onda reconstruida (mismo contenido, otro número) invalida la caché: su clave es otra y rearma.
+        let rebuilt: Wave = (0..4_000).map(|k| ((k * 7 % 251) as u8, (k * 11 % 201) as u8)).collect();
+        assert_eq!(rebuilt, w); // mismo contenido
+        assert_ne!(WaveKey::of(&pie, &rebuilt, ar, ar, a, pps, alpha, 1.0), WaveKey::of(&pie, &w, ar, ar, a, pps, alpha, 1.0));
     }
 
     /// El límite por vértices: con muchas mallas guardadas, `sweep` deja el total dentro del tope.
@@ -433,6 +459,22 @@ mod tests {
         c.sweep(0.0);
         assert!(c.verts() <= MAX_WAVE_MESH_VERTS);
         let _ = ctx.end_pass();
+    }
+
+    /// El tope de entradas: aunque las mallas sean chicas y el total de vértices quede abajo, `sweep` no deja
+    /// que el mapa crezca sin límite.
+    #[test]
+    fn wave_mesh_cache_sweep_bounds_entry_count() {
+        let mut c = WaveMeshCache::default();
+        for k in 0..1500i32 {
+            let mut m = egui::Mesh::default();
+            m.vertices.resize(8, egui::epaint::Vertex { pos: Pos2::ZERO, uv: Pos2::ZERO, color: Color32::WHITE });
+            let ar = Rect::from_min_max(Pos2::new(10.0 + k as f32, 0.0), Pos2::new(110.0 + k as f32, 60.0));
+            c.map.insert(WaveKey::of(&piece(), &wave(4), ar, ar, 10.0, 60.0, 1.0, 1.0), (0.0, Arc::new(m)));
+        }
+        assert!(c.verts() < MAX_WAVE_MESH_VERTS);
+        c.sweep(0.0);
+        assert!(c.map.len() <= MAX_WAVE_MESHES);
     }
 
     /// La clave tiene que cambiar con cada cosa que cambia la malla dibujada, y no con nada más.

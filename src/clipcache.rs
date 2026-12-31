@@ -35,12 +35,20 @@ struct Cached {
 /// `gen` es un número que cambia en cada forma de onda nueva (parcial, completa o leída de la caché): le sirve
 /// al editor para saber cuándo rearmar lo que dibuja. Dos ondas con el mismo contenido son iguales aunque
 /// difieran en `gen`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Wave {
     gen: u64,
     peak: Vec<u8>,
     rms: Vec<u8>,
+}
+
+/// Una vacía, con número propio: ni siquiera dos ondas vacías comparten número (cada una invalida su caché
+/// por separado). `gen` no vuelve a 0 en ninguna forma de onda nueva.
+impl Default for Wave {
+    fn default() -> Self {
+        wave_with_gen(Vec::new(), Vec::new())
+    }
 }
 
 /// Número de la próxima forma de onda nueva: uno distinto por cada onda que se arma.
@@ -332,6 +340,15 @@ mod tests {
         let mut f = std::fs::File::create(&p).unwrap();
         write!(f, "{}", serde_json::to_string(&c).unwrap()).unwrap();
         p
+    }
+
+    #[test]
+    fn wave_default_always_gets_a_fresh_gen() {
+        // Ninguna forma de onda nueva comparte número con otra (ni aun las vacías), para que las cachés de
+        // dibujo no sirvan una onda vieja.
+        assert_ne!(Wave::default().gen(), Wave::default().gen());
+        assert_ne!(Wave::default().gen(), Wave { gen: 0, peak: vec![], rms: vec![] }.gen());
+        assert_eq!(Wave::default(), Wave::default()); // y el igual sigue siendo por contenido
     }
 
     #[test]

@@ -31,7 +31,7 @@ use ui::test_ui;
 /// `--test-frame <archivo> <t_s> <salida.ppm>`
 /// `--test-session <archivo>` (ver `test_session`)
 /// `--test-layout` (ver `test_layout`)
-/// `--test-editor-bench [<clips> [<largo_s>]]` (ver `bench`)
+/// `--test-editor-bench [<clips> [<largo_s>]]` (ver `bench`; usa un `APPDATA` temporal propio y no toca el real)
 /// `--test-canvas <archivo>` (ver `test_canvas`)
 /// `--test-copy <archivo> <carpeta>` (como un importado soltado en una carpeta)
 /// `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...` (videos soltados en la línea de tiempo)
@@ -40,6 +40,22 @@ use ui::test_ui;
 /// `--editor` con `CLIPPY_TEST_POINTER` (ver `test_pointer`) mueve el mouse y aprieta solo.
 fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
+}
+
+/// Deja `APPDATA` apuntando a una carpeta temporal propia de este proceso para `--test-editor-bench` y la
+/// devuelve. Se llama en `main` antes de `log::keep_crashes` (que en release abre el log) y otra vez al
+/// empezar el banco, así nunca se escribe en el `%APPDATA%` real (logs, config ni session.json del usuario).
+/// Si ya apunta a esa carpeta no la borra (el log puede estar abierto); si no, la crea vacía.
+pub(crate) fn isolate_editor_bench_appdata() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("clippy-editor-bench-{}", std::process::id()));
+    if std::env::var_os("APPDATA").map(PathBuf::from).as_deref() != Some(dir.as_path()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("APPDATA", &dir);
+    } else {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    dir
 }
 
 /// Con CLIPPY_FRAME="cuartos,espejo,izq,arriba,der,abajo,encaje,offset_x,offset_y,escala_x,escala_y" (ej.

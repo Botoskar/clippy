@@ -135,7 +135,7 @@ struct EditorApp {
     /// Cámara de la segunda pantalla (el `.cam.mp4` del clip principal), si hay y se muestra algo.
     cam: Option<Overlay>,
     /// Si alguna pieza de video tiene su `.cam.mp4` al lado (ver `has_cam`): se calcula una vez y se
-    /// olvida cuando cambia la línea o la carpeta de clips.
+    /// olvida cuando cambia la línea o se pide un escaneo (vigilante de la carpeta de clips incluido).
     has_cam_cache: Option<bool>,
     /// Reproductor del `.cam.mp4` (su archivo) y el gen del último cuadro publicado.
     cam_voice: Option<(PathBuf, player::Player)>,

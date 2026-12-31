@@ -6,6 +6,9 @@
 //! con la primera pieza elegida (como al entrar a editar). Los metadatos y las formas de onda se cargan en
 //! memoria de antemano para medir sólo el costo de la interfaz y no el de los hilos de fondo. `CLIPPY_BENCH_ZOOM`
 //! fija el zoom de la línea (por defecto 1 = entra entera).
+//!
+//! Usa un `APPDATA` temporal propio (`%TEMP%\clippy-editor-bench-<pid>`, ver `isolate_editor_bench_appdata`):
+//! no lee ni escribe el `%APPDATA%` real del usuario (config, sesión ni log) aunque se lo corra sin variables.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -129,6 +132,18 @@ fn make_app(ctx: &egui::Context, clips: &[PathBuf], n: usize, len: i64) -> Edito
 }
 
 pub(super) fn test_editor_bench(args: &[String]) -> i32 {
+    // Antes de cualquier app_dir()/config/EditorApp::new: APPDATA temporal propio, nunca el real.
+    let appdata = super::isolate_editor_bench_appdata();
+    println!("BENCH APPDATA temporal: {}", appdata.display());
+    let code = run_editor_bench(args, &appdata);
+    let _ = std::fs::remove_dir_all(&appdata);
+    if appdata.exists() {
+        println!("BENCH aviso: quedó la carpeta temporal {} (algún archivo sigue abierto)", appdata.display());
+    }
+    code
+}
+
+fn run_editor_bench(args: &[String], appdata: &Path) -> i32 {
     let n: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(100);
     let len_s: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
     let len = (len_s * 1e7) as i64;
@@ -139,9 +154,13 @@ pub(super) fn test_editor_bench(args: &[String]) -> i32 {
         println!("ERROR sin clips en {dir}");
         return 1;
     }
-    let empty = std::env::temp_dir().join("clippy-bench-vacio");
+    let empty = appdata.join("videos-bench");
     let _ = std::fs::create_dir_all(&empty);
     let cfg_dir = crate::log::app_dir();
+    if !cfg_dir.starts_with(appdata) {
+        println!("ERROR APPDATA no quedó aislado en la carpeta temporal: {}", cfg_dir.display());
+        return 1;
+    }
     let _ = std::fs::create_dir_all(&cfg_dir);
     let _ = std::fs::write(cfg_dir.join("config.json"), serde_json::json!({ "output_dir": empty }).to_string());
     let ctx = egui::Context::default();

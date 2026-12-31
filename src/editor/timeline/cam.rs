@@ -13,7 +13,9 @@ impl EditorApp {
     /// Si alguna pieza de video normal tiene su `.cam.mp4` al lado: de cualquiera puede salir la cámara,
     /// no solo de la primera. Se recuerda: preguntarlo recorre la línea y consulta el disco por cada pieza
     /// (en un HDD son decenas de ms), y el panel lo pregunta en cada cuadro mientras hay un clip elegido.
-    /// Se olvida al cambiar la línea (`after_edit`) y cuando el vigilante avisa que cambió la carpeta de clips.
+    /// Se olvida al cambiar la línea (`after_edit`) y cuando el vigilante avisa que cambió la carpeta de clips
+    /// (`request_scan`). Un `.cam.mp4` que aparezca o desaparezca en una carpeta importada fuera del vigilante
+    /// se refleja recién en el próximo `after_edit` o `request_scan` (por ejemplo, al editar o refrescar).
     pub(in crate::editor) fn has_cam(&mut self) -> bool {
         if let Some(v) = self.has_cam_cache {
             return v;

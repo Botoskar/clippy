@@ -59,12 +59,22 @@ pub fn initial_view(has_open_file: bool, session_has_content: bool) -> View {
 
 impl EditorApp {
     pub(super) fn poll_recorder(&mut self) {
-        if self.watcher.take_changed() {
+        let ev = self.watcher.take_event();
+        if !ev.app && !ev.clips {
+            return;
+        }
+        // Los avisos de la app (logs, config, bandeja) solo releen config/UI/estado: no reescanean
+        // la biblioteca. El scan queda para cambios en la carpeta de clips (o si la config cambió
+        // la carpeta de salida).
+        let prev_dir = self.cfg.output_dir.clone();
+        if ev.app {
             self.reload_config();
             self.reload_ui();
-            self.request_scan();
             self.main_running = find_tray().is_some();
             self.recorder = status::load();
+        }
+        if ev.clips || self.cfg.output_dir != prev_dir {
+            self.request_scan();
         }
     }
 

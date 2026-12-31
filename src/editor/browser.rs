@@ -753,7 +753,9 @@ impl EditorApp {
                 if let GridCell::Asset(ai) = &cells[ci] {
                     visible_paths.insert(assets[*ai].path.as_path());
                     self.loader.want_cover(&assets[*ai].path, (assets[*ai].size, assets[*ai].modified));
-                    self.loader.want_strip(&assets[*ai].path);
+                    // La tarjeta sólo muestra portada, forma de onda y duración: la tira de miniaturas
+                    // queda para el inspector y la línea de tiempo.
+                    self.loader.want_wave(&assets[*ai].path);
                 }
             }
             self.loader.prune_covers(&visible_paths);

@@ -128,6 +128,8 @@ fn sidebar_label(label: &str, count: usize) -> String {
 fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
     let on_tl = on_timeline_paths(app);
     let (c_all, c_ed, c_imp, c_fav) = library::lib_filter_counts(&app.catalog, &on_tl, &app.favorites);
+    // Contadores por carpeta de la vista cacheada (si no, serían O(catálogo) por carpeta y por cuadro).
+    let folder_counts = app.catalog_view().folder_counts.clone();
     // El pie queda siempre visible y con aire abajo; el resto de la columna se desplaza arriba.
     // Se reserva el alto exacto del pie (incluido un margen inferior limpio de 12 px) y se anula el
     // espaciado automático de la columna para que el botón y el texto libre no empujen el contenido
@@ -157,7 +159,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>)
                 ui.add_space(4.0);
                 let folders = app.browser.folders.clone();
                 for f in folders {
-                    let n = library::assets_in_folder(&app.catalog, &f.path);
+                    let n = folder_counts.get(&f.path).copied().unwrap_or(0);
                     folder_sidebar_row(ui, app, &f, n, actions);
                 }
             });

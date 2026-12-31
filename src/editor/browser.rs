@@ -109,12 +109,90 @@ pub(super) struct Browser {
     /// Desde cuándo está lo arrastrado sobre «Volver» (pasado T_DWELL se abre la biblioteca).
     dwell: Option<f64>,
     copies: Vec<Copying>,
-    /// Filtro de la vista Biblioteca (`scan_all`).
+    /// Filtro de la vista Biblioteca (`scan_library`).
     pub(super) query: String,
     /// Pedir foco en el campo de búsqueda (Ctrl+F).
     pub(super) find_focus: bool,
     pub(super) lib_filter: library::LibFilter,
     pub(super) lib_sort: library::LibSort,
+}
+
+/// Clave de invalidez de la vista derivada del catálogo.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct CatalogKey {
+    /// Búsqueda (ya recortada; vacía = todas).
+    query: String,
+    filter: library::LibFilter,
+    sort: library::LibSort,
+    /// Versión del catálogo: sube en cada escaneo (altas, bajas, cambios de carpeta o de importados).
+    catalog_gen: u64,
+    /// Versión de los favoritos.
+    favorites_gen: u64,
+    /// Resumen de la línea de tiempo (solo el conjunto de rutas), para el filtro «Editados».
+    timeline_hash: u64,
+    /// Día local actual (año/mes/día empaquetado): los encabezados «Hoy»/«Ayer» cambian al cruzar medianoche.
+    local_day: i64,
+}
+
+/// Día local de ahora, empaquetado como `año*10000 + mes*100 + día` (una llamada por cuadro: si cambia el día
+/// local, la vista cacheada se recalcula y los encabezados «Hoy»/«Ayer» vuelven a quedar bien).
+fn local_day_key() -> i64 {
+    pack_local_day(library::local_day(std::time::SystemTime::now(), library::local_offset_secs()))
+}
+
+fn pack_local_day((y, m, d): (i32, u32, u32)) -> i64 {
+    i64::from(y) * 10_000 + i64::from(m) * 100 + i64::from(d)
+}
+
+/// Hash del conjunto de rutas de la línea de tiempo (para el filtro «Editados»): el orden y los tramos no
+/// importan, y dos copias de la misma ruta dan el mismo hash. Se ordena y se sacan duplicados para que el
+/// hash sea estable.
+fn timeline_hash_of(paths: &[&std::path::Path]) -> u64 {
+    let mut sorted: Vec<&std::path::Path> = paths.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut h = DefaultHasher::new();
+    sorted.len().hash(&mut h);
+    for p in sorted {
+        p.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Lo que la vista Biblioteca usa del catálogo, precalculado y cacheado hasta que cambie su clave.
+#[derive(Clone)]
+pub(super) struct CatalogView {
+    key: CatalogKey,
+    /// Celdas de la grilla (con encabezados de día si el orden agrupa por día).
+    pub(super) cells: std::sync::Arc<Vec<GridCell>>,
+    /// Rutas en el orden visible (elegir lo seleccionado, recortar la selección).
+    pub(super) pick_order: std::sync::Arc<Vec<PathBuf>>,
+    /// Clips por carpeta (contadores de la barra lateral, sin releer el catálogo por carpeta).
+    pub(super) folder_counts: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
+}
+
+impl CatalogView {
+    /// Construye la vista desde el catálogo y su clave (lo que hacía `EditorApp` en cada cuadro).
+    fn build(
+        catalog: &[Asset],
+        key: &CatalogKey,
+        on_timeline: &HashSet<PathBuf>,
+        favorites: &HashSet<PathBuf>,
+    ) -> Self {
+        let mut idx = library::filter_indices(catalog, &key.query);
+        idx = library::filter_section(catalog, idx, &key.filter, on_timeline, favorites);
+        library::sort_indices(catalog, &mut idx, key.sort);
+        let cells = std::sync::Arc::new(library::build_catalog_cells(catalog, &idx, key.sort));
+        let pick_order = std::sync::Arc::new(idx.iter().map(|&i| catalog[i].path.clone()).collect::<Vec<_>>());
+        let mut folder_counts = std::collections::HashMap::new();
+        for a in catalog {
+            if let Some(p) = a.path.parent() {
+                *folder_counts.entry(p.to_path_buf()).or_insert(0) += 1;
+            }
+        }
+        let folder_counts = std::sync::Arc::new(folder_counts);
+        CatalogView { key: key.clone(), cells, pick_order, folder_counts }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -355,14 +433,131 @@ enum Do {
     Dialog(Dialog),
 }
 
+/// Resultado de un escaneo corrido en un hilo de fondo (solo el del arranque).
+pub(super) struct ScanResult {
+    folders: Vec<Folder>,
+    assets: Vec<Asset>,
+    catalog: Vec<Asset>,
+    outbox: Vec<Asset>,
+    disk: Option<crate::ui_kit::window::DiskSpace>,
+}
+
+/// El escaneo del arranque, en vuelo: con qué se pidió y de dónde llega el resultado.
+pub(super) struct ScanJob {
+    dir: Option<PathBuf>,
+    root: PathBuf,
+    export_dir: PathBuf,
+    imported: Vec<PathBuf>,
+    /// Generación de pedidos al nacer: si `request_scan` corrió mientras volaba, el resultado ya está viejo.
+    gen: u64,
+    rx: mpsc::Receiver<ScanResult>,
+}
+
 impl EditorApp {
     /// Pide releer la biblioteca (como mucho una vez cada 500 ms; ver `poll_scan`).
     pub(super) fn request_scan(&mut self) {
         self.scan_due = true;
+        self.scan_gen += 1;
+    }
+
+    /// Corre el primer escaneo en un hilo de fondo, para que no frene el primer cuadro. Si no hay hilo, como siempre.
+    pub(super) fn start_async_scan(&mut self) {
+        self.imported.retain(|p| p.exists());
+        let dir = self.browser.dir.clone();
+        let root = self.cfg.output_dir.clone();
+        let export_dir = self.export_output_dir();
+        let imported = self.imported.clone();
+        let jimported = imported.clone();
+        let gen = self.scan_gen;
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let (jdir, jroot, jexport) = (dir.clone(), root.clone(), export_dir.clone());
+        match std::thread::Builder::new().name("clippy-scan".into()).spawn(move || {
+            let (folders, assets, catalog) = library::scan_library(&jroot, jdir.as_deref(), &jimported);
+            let outbox = library::scan_exports(&jexport, &jroot);
+            let disk = crate::ui_kit::window::disk_space(&jroot);
+            let _ = tx.send(ScanResult { folders, assets, catalog, outbox, disk });
+            // Despierta la UI para que aplique el resultado en el cuadro siguiente (si dormía sin eventos).
+            ctx.request_repaint();
+        }) {
+            Ok(_worker) => self.scan_job = Some(ScanJob { dir, root, export_dir, imported, gen, rx }),
+            Err(_) => self.scan(),
+        }
+    }
+
+    /// Aplica el resultado de un escaneo a la vista.
+    fn apply_scan_result(&mut self, res: ScanResult) {
+        self.browser.folders = res.folders;
+        self.assets = res.assets;
+        self.catalog = res.catalog;
+        self.outbox_assets = res.outbox;
+        self.disk_space = res.disk;
+        self.last_scan = Some(Instant::now());
+        self.prune_scan_selection();
+    }
+
+    /// Aplica el escaneo de fondo si ya terminó y sigue vigente; si quedó desactualizado o el hilo murió
+    /// sin avisar, lo reemplaza por un escaneo sincrónico (en el arranque: como siempre).
+    fn finish_async_scan(&mut self) {
+        let Some(job) = self.scan_job.as_ref() else { return };
+        match job.rx.try_recv() {
+            Ok(res) => {
+                let job = self.scan_job.take().unwrap();
+                let vigente = self.browser.dir == job.dir
+                    && self.cfg.output_dir == job.root
+                    && self.export_output_dir() == job.export_dir
+                    && self.imported == job.imported
+                    && self.scan_gen == job.gen;
+                if vigente {
+                    self.apply_scan_result(res);
+                    self.scan_due = false; // no hubo pedidos durante el vuelo: no hace falta releer
+                } else {
+                    self.scan_due = true; // cambió algo mientras volaba: el poll normal re-lee
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // En vuelo: que la UI no se duerma mientras esperamos (por si acaso; el hilo repinta al terminar).
+                self.ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // El hilo murió sin enviar: sin el escaneo, la biblioteca nunca cargaría.
+                self.scan_job = None;
+                self.scan_gen += 1;
+                self.scan();
+            }
+        }
+    }
+
+    /// Espera el escaneo del arranque (harness de tests: la biblioteca queda como con el scan sincrónico).
+    /// Si el resultado quedó desactualizado se descarta y queda pedido el re-escaneo (corre sincrónico acá).
+    #[cfg(feature = "devtools")]
+    pub(crate) fn wait_scan(&mut self) {
+        while let Some(job) = self.scan_job.take() {
+            if let Ok(res) = job.rx.recv() {
+                let vigente = self.browser.dir == job.dir
+                    && self.cfg.output_dir == job.root
+                    && self.export_output_dir() == job.export_dir
+                    && self.imported == job.imported
+                    && self.scan_gen == job.gen;
+                if vigente {
+                    self.apply_scan_result(res);
+                    self.scan_due = false;
+                } else {
+                    self.scan_due = true;
+                }
+            }
+        }
+        if self.scan_due {
+            self.scan();
+        }
     }
 
     /// Corre un escaneo pendiente si ya pasó el intervalo mínimo.
     pub(super) fn poll_scan(&mut self) {
+        self.finish_async_scan();
+        if self.scan_job.is_some() {
+            return; // ya hay un escaneo en vuelo: cuando aterrice se aplica (o se vuelve a pedir)
+        }
         if !self.scan_due {
             return;
         }
@@ -382,7 +577,7 @@ impl EditorApp {
         }
     }
 
-    /// Vuelve a leer la carpeta que se ve y el catálogo completo (`scan_all`).
+    /// Vuelve a leer la carpeta que se ve y el catálogo completo (`scan_library`).
     pub(super) fn scan(&mut self) {
         self.last_scan = Some(Instant::now());
         self.scan_due = false;
@@ -395,19 +590,25 @@ impl EditorApp {
             self.open_dir(None);
             return;
         }
-        let (folders, assets) = library::scan(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
+        let (folders, assets, catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
         self.browser.folders = folders;
         self.assets = assets;
-        self.catalog = library::scan_all(&self.cfg.output_dir, &self.imported);
+        self.catalog = catalog;
         let export_dir = self.export_output_dir();
         self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
         self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
-        let shown_panel: HashSet<&Path> = self.assets.iter().map(|a| a.path.as_path()).collect();
-        let shown_catalog: HashSet<PathBuf> = self.filtered_catalog_paths().into_iter().collect();
+        self.catalog_gen += 1;
+        self.prune_scan_selection();
+    }
+
+    /// Saca de la selección lo que ya no se ve en el panel o la biblioteca.
+    fn prune_scan_selection(&mut self) {
+        let shown_panel: HashSet<PathBuf> = self.assets.iter().map(|a| a.path.clone()).collect();
+        let shown_catalog: HashSet<PathBuf> = self.catalog_view().pick_order.iter().cloned().collect();
         if self.view == View::Library {
             self.browser.sel.retain(|p| shown_catalog.contains(p));
         } else {
-            self.browser.sel.retain(|p| shown_panel.contains(p.as_path()));
+            self.browser.sel.retain(|p| shown_panel.contains(p));
         }
     }
 
@@ -415,23 +616,35 @@ impl EditorApp {
         self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.clone())).collect()
     }
 
-    pub(super) fn filtered_catalog_indices(&self) -> Vec<usize> {
-        let mut idx = library::filter_indices(&self.catalog, &self.browser.query);
-        idx = library::filter_section(&self.catalog, idx, &self.browser.lib_filter, &self.timeline_paths(), &self.favorites);
-        library::sort_indices(&self.catalog, &mut idx, self.browser.lib_sort);
-        idx
+    fn timeline_hash(&self) -> u64 {
+        let paths: Vec<&std::path::Path> =
+            self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.as_path())).collect();
+        timeline_hash_of(&paths)
     }
 
-    fn filtered_catalog_paths(&self) -> Vec<PathBuf> {
-        self.filtered_catalog_indices().into_iter().map(|i| self.catalog[i].path.clone()).collect()
-    }
-
-    fn catalog_pick_order(&self) -> Vec<PathBuf> {
-        self.filtered_catalog_paths()
+    /// La vista derivada del catálogo (filter → filtro de sección → orden → agrupación), cacheada: se recalcula
+    /// solo si cambió la búsqueda, el filtro, el orden, el catálogo (escaneo/altas/bajas), los favoritos, la
+    /// línea de tiempo o el día local (los encabezados «Hoy»/«Ayer»). Sin cambios, cada cuadro reusa lo ya
+    /// calculado.
+    pub(super) fn catalog_view(&mut self) -> &CatalogView {
+        let key = CatalogKey {
+            query: self.browser.query.trim().to_owned(),
+            filter: self.browser.lib_filter.clone(),
+            sort: self.browser.lib_sort,
+            catalog_gen: self.catalog_gen,
+            favorites_gen: self.favorites_gen,
+            timeline_hash: self.timeline_hash(),
+            local_day: local_day_key(),
+        };
+        if self.catalog_view.as_ref().is_none_or(|v| v.key != key) {
+            let view = CatalogView::build(&self.catalog, &key, &self.timeline_paths(), &self.favorites);
+            self.catalog_view = Some(view);
+        }
+        self.catalog_view.as_ref().unwrap()
     }
 
     pub(super) fn prune_catalog_selection(&mut self) {
-        let visible: HashSet<_> = self.filtered_catalog_paths().into_iter().collect();
+        let visible: HashSet<_> = self.catalog_view().pick_order.iter().cloned().collect();
         self.browser.sel.retain(|p| visible.contains(p));
         if self.browser.anchor.as_ref().is_some_and(|a| !visible.contains(a)) {
             self.browser.anchor = None;
@@ -461,9 +674,9 @@ impl EditorApp {
     }
 
     pub(super) fn draw_catalog_grid(&mut self, ui: &mut egui::Ui, todo: &mut Vec<LibraryDo>) {
-        let idx = self.filtered_catalog_indices();
+        let cells = self.catalog_view().cells.clone();
         let mut local: Vec<Do> = Vec::new();
-        if idx.is_empty() {
+        if cells.is_empty() {
             ui.add_space(24.0);
             if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
                 ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
@@ -471,7 +684,6 @@ impl EditorApp {
                 ui.label(RichText::new(tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde.")).color(text()));
             }
         } else {
-            let cells = library::build_catalog_cells(&self.catalog, &idx, self.browser.lib_sort);
             let grid_w = (ui.available_width() - GRID_RIGHT_INSET).max(120.0);
             let columns = library::grid_columns(grid_w, 160.0, GAP);
             let mut h = DefaultHasher::new();
@@ -481,7 +693,7 @@ impl EditorApp {
             if let library::LibFilter::Folder(p) = &self.browser.lib_filter {
                 p.hash(&mut h);
             }
-            self.library_grid(ui, &mut local, LibGridSource::Catalog, &cells, columns, ("lib_catalog", h.finish()));
+            self.library_grid(ui, &mut local, LibGridSource::Catalog, &cells[..], columns, ("lib_catalog", h.finish()));
         }
         for d in local {
             todo.push(match d {
@@ -508,13 +720,17 @@ impl EditorApp {
     }
 
     /// Lo elegido, en el orden visible de la lista.
-    pub(super) fn selected_assets(&self) -> Vec<PathBuf> {
-        let order = if self.view == View::Library {
-            self.catalog_pick_order()
-        } else {
-            self.assets.iter().map(|a| a.path.clone()).collect()
-        };
-        order.into_iter().filter(|p| self.browser.sel.contains(p)).collect()
+    pub(super) fn selected_assets(&mut self) -> Vec<PathBuf> {
+        if self.browser.sel.is_empty() {
+            return Vec::new();
+        }
+        if self.view != View::Library {
+            let sel = &self.browser.sel;
+            return self.assets.iter().map(|a| a.path.clone()).filter(|p| sel.contains(p)).collect();
+        }
+        let order = self.catalog_view().pick_order.clone();
+        let sel = &self.browser.sel;
+        order.iter().filter(|p| sel.contains(*p)).cloned().collect()
     }
 
     /// Suma clips al final de la línea de tiempo y pasa a Editar (no vacía lo que ya había).
@@ -753,7 +969,9 @@ impl EditorApp {
                 if let GridCell::Asset(ai) = &cells[ci] {
                     visible_paths.insert(assets[*ai].path.as_path());
                     self.loader.want_cover(&assets[*ai].path, (assets[*ai].size, assets[*ai].modified));
-                    self.loader.want_strip(&assets[*ai].path);
+                    // La tarjeta sólo muestra portada, forma de onda y duración: la tira de miniaturas
+                    // queda para el inspector y la línea de tiempo.
+                    self.loader.want_wave(&assets[*ai].path);
                 }
             }
             self.loader.prune_covers(&visible_paths);
@@ -1045,7 +1263,7 @@ impl EditorApp {
     /// Elegir todo con lo último tocado en la biblioteca: todos los videos de la carpeta que se ve.
     pub(super) fn select_all_library(&mut self) {
         self.browser.sel = if self.view == View::Library {
-            self.catalog_pick_order().into_iter().collect()
+            self.catalog_view().pick_order.iter().cloned().collect()
         } else {
             self.assets.iter().map(|a| a.path.clone()).collect()
         };
@@ -1515,4 +1733,166 @@ fn confirm(ctx: &egui::Context, title: &str, lines: &[String], ok: &str, action:
             });
         });
     })
+}
+
+#[cfg(test)]
+mod catalog_view_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn asset(i: usize, dir: &str) -> Asset {
+        Asset {
+            path: PathBuf::from(format!("{dir}/clip_{i:03}.mp4")),
+            title: format!("Clip {i:03} de prueba"),
+            size: 1_000,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64 * 600),
+            imported: false,
+        }
+    }
+
+    fn paths(v: &CatalogView) -> Vec<String> {
+        v.pick_order.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    }
+
+    fn key(query: &str, filter: library::LibFilter, sort: library::LibSort, cat: u64, fav: u64, tl: u64) -> CatalogKey {
+        key_day(query, filter, sort, cat, fav, tl, 20_261_230)
+    }
+
+    fn key_day(
+        query: &str,
+        filter: library::LibFilter,
+        sort: library::LibSort,
+        cat: u64,
+        fav: u64,
+        tl: u64,
+        day: i64,
+    ) -> CatalogKey {
+        CatalogKey {
+            query: query.into(),
+            filter,
+            sort,
+            catalog_gen: cat,
+            favorites_gen: fav,
+            timeline_hash: tl,
+            local_day: day,
+        }
+    }
+
+    fn catalog() -> Vec<Asset> {
+        vec![asset(0, "C:/c"), asset(1, "C:/c"), asset(2, "C:/c/dia2")]
+    }
+
+    #[test]
+    fn filtra_ordena_y_cuenta_carpetas() {
+        let cat = catalog();
+        let tl = HashSet::new();
+        let fav = HashSet::new();
+        let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
+        let v = CatalogView::build(&cat, &k, &tl, &fav);
+        // Orden por título: 000, 001, 002.
+        assert_eq!(paths(&v), vec!["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"]);
+        // Título sin mayúsculas: la búsqueda no distingue.
+        let k = key("CLIP 001", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
+        let v = CatalogView::build(&cat, &k, &tl, &fav);
+        assert_eq!(paths(&v), vec!["clip_001.mp4"]);
+        // Contadores por carpeta, sin releer el catálogo por carpeta.
+        assert_eq!(v.folder_counts[&PathBuf::from("C:/c")], 2);
+        assert_eq!(v.folder_counts[&PathBuf::from("C:/c/dia2")], 1);
+        // Con espacios de más, la búsqueda es la misma recortada.
+        let k1 = key("clip 001", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
+        let k2 = key("  clip 001  ", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
+        let con_espacios = CatalogView::build(&cat, &k2, &tl, &fav);
+        assert_eq!(CatalogView::build(&cat, &k1, &tl, &fav).pick_order, con_espacios.pick_order);
+    }
+
+    #[test]
+    fn filtra_por_favoritos_editados_y_carpeta() {
+        let cat = catalog();
+        let tl = HashSet::from([PathBuf::from("C:/c/clip_001.mp4")]);
+        let fav = HashSet::from([PathBuf::from("C:/c/dia2/clip_002.mp4")]);
+        let k = key("", library::LibFilter::Edited, library::LibSort::TitleAsc, 1, 0, 0);
+        assert_eq!(paths(&CatalogView::build(&cat, &k, &tl, &fav)), vec!["clip_001.mp4"]);
+        let k = key("", library::LibFilter::Favorites, library::LibSort::TitleAsc, 1, 0, 0);
+        assert_eq!(paths(&CatalogView::build(&cat, &k, &tl, &fav)), vec!["clip_002.mp4"]);
+        let k = key("", library::LibFilter::Folder(PathBuf::from("C:/c")), library::LibSort::TitleAsc, 1, 0, 0);
+        assert_eq!(paths(&CatalogView::build(&cat, &k, &tl, &fav)), vec!["clip_000.mp4", "clip_001.mp4"]);
+        // La línea de tiempo cambió (otro hash): la clave se invalida.
+        let tl2 = HashSet::from([PathBuf::from("C:/c/clip_000.mp4")]);
+        let k2 = key("", library::LibFilter::Edited, library::LibSort::TitleAsc, 1, 0, 7);
+        let v = CatalogView::build(&cat, &k2, &tl2, &fav);
+        assert_eq!(paths(&v), vec!["clip_000.mp4"]);
+    }
+
+    #[test]
+    fn agrupa_por_dia_con_orden_de_fecha() {
+        let cat = catalog();
+        let tl = HashSet::new();
+        let fav = HashSet::new();
+        let k = key("", library::LibFilter::All, library::LibSort::ModifiedDesc, 1, 0, 0);
+        let v = CatalogView::build(&cat, &k, &tl, &fav);
+        // De más nuevo a más viejo, con encabezados de día.
+        assert_eq!(paths(&v), vec!["clip_002.mp4", "clip_001.mp4", "clip_000.mp4"]);
+        assert!(v.cells.iter().any(|c| matches!(c, GridCell::DayHeader(_))));
+        // Encabezados aparte, la cantidad de slots es la del catálogo.
+        assert_eq!(library::visible_asset_slots(&v.cells).len(), 3);
+    }
+
+    #[test]
+    fn la_clave_invalida_por_cada_campo() {
+        let base = key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1);
+        assert_eq!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key("x", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key("", library::LibFilter::Favorites, library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleDesc, 1, 1, 1));
+        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 1, 1));
+        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 2, 1));
+        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 2));
+        // La carpeta del filtro también entra en la clave.
+        assert_ne!(
+            base,
+            key("", library::LibFilter::Folder(PathBuf::from("C:/c")), library::LibSort::TitleAsc, 1, 1, 1)
+        );
+        // Cambia el día local (cruzó medianoche o la zona): los encabezados «Hoy»/«Ayer» quedan viejos.
+        assert_ne!(base, key_day("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1, 20_261_231));
+    }
+
+    #[test]
+    fn el_hash_de_la_linea_cambia_al_agregar_o_quitar_rutas() {
+        let a = std::path::Path::new("C:/c/clip_000.mp4");
+        let b = std::path::Path::new("C:/c/clip_001.mp4");
+        let vacio = timeline_hash_of(&[]);
+        let con_a = timeline_hash_of(&[a]);
+        // Agregar una ruta cambia el hash; quitarla (o duplicarla, mismo conjunto) vuelve al anterior.
+        assert_ne!(vacio, con_a);
+        assert_eq!(con_a, timeline_hash_of(&[a, a]));
+        assert_ne!(con_a, timeline_hash_of(&[a, b]));
+        // El orden no importa: el mismo conjunto da el mismo hash.
+        assert_eq!(timeline_hash_of(&[a, b]), timeline_hash_of(&[b, a]));
+    }
+
+    #[test]
+    fn el_dia_local_empaqueta_distinto_ante_cambio_de_dia() {
+        assert_eq!(pack_local_day((2026, 12, 30)), 20_261_230);
+        // Medianoche: pasa de un día al siguiente (y de año, al 1 de enero).
+        assert_ne!(pack_local_day((2026, 12, 30)), pack_local_day((2026, 12, 31)));
+        assert_ne!(pack_local_day((2026, 12, 31)), pack_local_day((2027, 1, 1)));
+        // El día de ahora es coherente con el empaquetado (después de 1970-01-01).
+        assert!(local_day_key() > 19_700_101);
+    }
+
+    #[test]
+    fn baja_del_catalogo_invalida_por_version() {
+        let cat = catalog();
+        let tl = HashSet::new();
+        let fav = HashSet::new();
+        let k1 = key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
+        let v1 = CatalogView::build(&cat, &k1, &tl, &fav);
+        assert_eq!(paths(&v1).len(), 3);
+        // Se borra un clip y el escaneo sube la versión: la vista nueva lo deja afuera.
+        let cat2: Vec<Asset> = cat.into_iter().filter(|a| !a.path.ends_with("clip_000.mp4")).collect();
+        let k2 = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 0, 0);
+        let v2 = CatalogView::build(&cat2, &k2, &tl, &fav);
+        assert_eq!(paths(&v2), vec!["clip_001.mp4", "clip_002.mp4"]);
+        assert_ne!(v1.key, v2.key);
+    }
 }

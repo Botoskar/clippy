@@ -299,6 +299,10 @@ impl Capture {
     fn open(&mut self) -> Result<()> {
         self.dup = None;
         self.wgc = None;
+        // El cuadro de la sesión anterior (si hubo) ya no sirve: la vista directa se suelta con la captura.
+        if let Some(t) = &mut self.to_sdr {
+            t.forget_frame();
+        }
         // El filtro de marcas viejas arranca de cero con cada apertura: la marca de cada backend no se
         // compara con la del otro.
         self.last_present = 0;
@@ -417,6 +421,9 @@ impl Capture {
                 // Se vuelve al monitor de antes; `poll` reabre su duplicación.
                 let failed = std::mem::replace(&mut self.out, prev);
                 self.dup = None;
+                if let Some(t) = &mut self.to_sdr {
+                    t.forget_frame();
+                }
                 self.retry_at = 0;
                 if let Some(why) = self.removed() {
                     log(&format!(
@@ -537,6 +544,9 @@ impl Capture {
         // La marca del cuadro va siempre creciendo: un cuadro repetido no se copia.
         if self.wgc.as_ref().is_some_and(Wgc::closed) {
             self.wgc = None;
+            if let Some(t) = &mut self.to_sdr {
+                t.forget_frame();
+            }
             self.retry_at = now;
         }
         let got_wgc = self.wgc.as_mut().map(|w| w.poll());
@@ -555,6 +565,9 @@ impl Capture {
                 Err(e) => {
                     log(&format!("captura de Windows: {e}"));
                     self.wgc = None;
+                    if let Some(t) = &mut self.to_sdr {
+                        t.forget_frame();
+                    }
                     self.retry_at = now;
                 }
             }
@@ -611,6 +624,9 @@ impl Capture {
                     log(&format!("duplicación de {}: {e}", self.out.name));
                 }
                 self.dup = None;
+                if let Some(t) = &mut self.to_sdr {
+                    t.forget_frame();
+                }
                 self.retry_at = now;
             }
         }

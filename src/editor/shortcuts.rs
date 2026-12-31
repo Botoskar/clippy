@@ -409,6 +409,7 @@ impl Editor {
             draw_group(&mut cols[1], g[1], self);
             draw_group(&mut cols[1], g[3], self);
         });
+        ui.spacing_mut().item_spacing.x = gap;
         if let Some(n) = &self.note {
             ui.label(RichText::new(n).size(12.5).color(muted()));
         }

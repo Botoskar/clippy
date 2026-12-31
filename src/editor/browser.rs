@@ -21,7 +21,7 @@ use crate::ui_kit::window::open_folder;
 use super::library::{self, Asset, Folder, GridCell};
 use super::shortcuts::{self, Act};
 use super::shell::View;
-use super::EditorApp;
+use super::{EditorApp, Track};
 
 /// Alto del título y los datos debajo de la miniatura de una tarjeta.
 const CARD_TEXT_H: f32 = 42.0;
@@ -193,6 +193,25 @@ impl CatalogView {
         let folder_counts = std::sync::Arc::new(folder_counts);
         CatalogView { key: key.clone(), cells, pick_order, folder_counts }
     }
+
+    /// La vista guardada si su clave sigue siendo `key`; si no, la rehace.
+    fn cached(cache: &mut Option<Self>, key: CatalogKey, build: impl FnOnce(&CatalogKey) -> Self) -> &Self {
+        if cache.as_ref().is_none_or(|v| v.key != key) {
+            *cache = Some(build(&key));
+        }
+        cache.as_ref().unwrap()
+    }
+}
+
+/// Cambia el catálogo y sube su versión: sin eso, la vista guardada seguiría siendo la de antes del escaneo (la
+/// biblioteca abría vacía).
+fn replace_catalog(catalog: &mut Vec<Asset>, gen: &mut u64, scanned: Vec<Asset>) {
+    *catalog = scanned;
+    *gen += 1;
+}
+
+fn timeline_paths_of(tracks: &[Track]) -> HashSet<PathBuf> {
+    tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.clone())).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +229,6 @@ pub(super) enum Dialog {
     Name { name: String, files: Vec<PathBuf>, rename: Option<PathBuf>, error: Option<String> },
 }
 
-/// "1 video", "3 videos".
 fn no_videos() -> &'static str {
     tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")
 }
@@ -223,6 +241,7 @@ fn no_videos_hint() -> &'static str {
     )
 }
 
+/// "1 video", "3 videos".
 fn videos(n: usize) -> String {
     let c = fmt_count(n);
     match n {
@@ -505,11 +524,9 @@ impl EditorApp {
     fn apply_scan_result(&mut self, res: ScanResult) {
         self.browser.folders = res.folders;
         self.assets = res.assets;
-        self.catalog = res.catalog;
+        replace_catalog(&mut self.catalog, &mut self.catalog_gen, res.catalog);
         self.outbox_assets = res.outbox;
         self.disk_space = res.disk;
-        // Sin esto la vista cacheada seguía siendo la de antes del escaneo: la biblioteca abría vacía.
-        self.catalog_gen += 1;
         self.last_scan = Some(Instant::now());
         self.prune_scan_selection();
     }
@@ -611,11 +628,10 @@ impl EditorApp {
         let (folders, assets, catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
         self.browser.folders = folders;
         self.assets = assets;
-        self.catalog = catalog;
+        replace_catalog(&mut self.catalog, &mut self.catalog_gen, catalog);
         let export_dir = self.export_output_dir();
         self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
         self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
-        self.catalog_gen += 1;
         self.prune_scan_selection();
     }
 
@@ -628,10 +644,6 @@ impl EditorApp {
         } else {
             self.browser.sel.retain(|p| shown_panel.contains(p));
         }
-    }
-
-    fn timeline_paths(&self) -> HashSet<PathBuf> {
-        self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.clone())).collect()
     }
 
     fn timeline_hash(&self) -> u64 {
@@ -654,11 +666,9 @@ impl EditorApp {
             timeline_hash: self.timeline_hash(),
             local_day: local_day_key(),
         };
-        if self.catalog_view.as_ref().is_none_or(|v| v.key != key) {
-            let view = CatalogView::build(&self.catalog, &key, &self.timeline_paths(), &self.favorites);
-            self.catalog_view = Some(view);
-        }
-        self.catalog_view.as_ref().unwrap()
+        CatalogView::cached(&mut self.catalog_view, key, |key| {
+            CatalogView::build(&self.catalog, key, &timeline_paths_of(&self.tracks), &self.favorites)
+        })
     }
 
     pub(super) fn prune_catalog_selection(&mut self) {
@@ -1818,6 +1828,24 @@ mod catalog_view_tests {
         let k2 = key("  clip 001  ", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
         let con_espacios = CatalogView::build(&cat, &k2, &tl, &fav);
         assert_eq!(CatalogView::build(&cat, &k1, &tl, &fav).pick_order, con_espacios.pick_order);
+    }
+
+    /// La biblioteca se dibuja vacía mientras el escaneo del arranque vuela: al llegar, tiene que mostrar los clips.
+    #[test]
+    fn el_escaneo_reemplaza_la_vista_vacia() {
+        fn view<'a>(cache: &'a mut Option<CatalogView>, catalog: &[Asset], gen: u64) -> &'a CatalogView {
+            let k = key("", library::LibFilter::All, library::LibSort::ModifiedDesc, gen, 0, 0);
+            CatalogView::cached(cache, k, |k| CatalogView::build(catalog, k, &HashSet::new(), &HashSet::new()))
+        }
+        let (mut assets, mut gen, mut cache) = (Vec::new(), 0, None);
+        assert!(view(&mut cache, &assets, gen).cells.is_empty());
+        replace_catalog(&mut assets, &mut gen, catalog());
+        let v = view(&mut cache, &assets, gen);
+        assert_eq!(library::visible_asset_slots(&v.cells).len(), 3);
+        assert_eq!(v.pick_order.len(), 3);
+        // Y al revés: si un escaneo posterior no encuentra nada, la vista queda vacía.
+        replace_catalog(&mut assets, &mut gen, Vec::new());
+        assert!(view(&mut cache, &assets, gen).cells.is_empty());
     }
 
     #[test]

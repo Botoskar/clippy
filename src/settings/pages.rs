@@ -50,12 +50,12 @@ impl SettingsApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.nav_top(ui));
     }
 
-    /// Lo de arriba de la barra lateral: logo, estado de la grabación y secciones.
     /// Ventana baja: la barra lateral se compacta para que se vean todas las secciones.
     fn nav_low(ui: &egui::Ui) -> bool {
         ui.ctx().screen_rect().height() < 680.0
     }
 
+    /// Lo de arriba de la barra lateral: logo, estado de la grabación y secciones.
     fn nav_top(&mut self, ui: &mut egui::Ui) {
         let low = Self::nav_low(ui);
         // Fila fija de 40 px para que el logo de 26×26 quede centrado verticalmente contra el

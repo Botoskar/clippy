@@ -127,8 +127,13 @@ fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, count: usize) -> 
     let elided = name.elided;
     if ui.is_rect_visible(rect) {
         let mut shapes = Vec::new();
-        if selected || resp.hovered() {
+        if selected || resp.hovered() || resp.has_focus() {
             shapes.push(egui::Shape::rect_filled(rect, tok.corner_radius_sm, if selected { tok.accent } else { control_hover() }));
+        }
+        // Con el teclado, además un borde: el relleno solo no se distingue en la fila elegida.
+        if resp.has_focus() {
+            let ring = if selected { text() } else { tok.accent };
+            shapes.push(egui::Shape::rect_stroke(rect.shrink(1.0), tok.corner_radius_sm, Stroke::new(2.0_f32, ring)));
         }
         let y = |h: f32| rect.center().y - h / 2.0;
         shapes.push(egui::Shape::galley(Pos2::new(rect.right() - PAD - count.size().x, y(count.size().y)), count, sub));
@@ -430,18 +435,30 @@ fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions:
     if icon_button(ui, Glyph::Scissors, tr!("Recortar y editar", "Trim and edit", "Recortar e editar"), Kind::Secondary, full).clicked() {
         actions.push(LibraryDo::AddEdit(vec![path.clone()]));
     }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let half = Vec2::new((w - ui.spacing().item_spacing.x) / 2.0, 0.0);
-        if button_fit(ui, None, tr!("Copiar archivo", "Copy file", "Copiar arquivo"), Kind::Secondary, half).clicked() {
+    const PAIR_GAP: f32 = 8.0;
+    let half = Vec2::new((w - PAIR_GAP) / 2.0, 0.0);
+    let (copy, open) = (tr!("Copiar archivo", "Copy file", "Copiar arquivo"), tr!("Abrir carpeta", "Open folder", "Abrir pasta"));
+    let mut file_buttons = |ui: &mut egui::Ui, size: Vec2| {
+        if button_sized(ui, copy, Kind::Secondary, size).clicked() {
             actions.push(LibraryDo::Copy(vec![path.clone()]));
         }
         if let Some(parent) = path.parent() {
-            if button_fit(ui, None, tr!("Abrir carpeta", "Open folder", "Abrir pasta"), Kind::Secondary, half).clicked() {
+            if button_sized(ui, open, Kind::Secondary, size).clicked() {
                 open_folder(parent);
             }
         }
-    });
+    };
+    // Uno al lado del otro solo si los dos textos entran enteros; si no, uno debajo del otro.
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = half.x - 2.0 * ui.spacing().button_padding.x;
+    if [copy, open].iter().all(|t| !one_line(ui.painter(), t.to_string(), font.clone(), text_w).elided) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = PAIR_GAP;
+            file_buttons(ui, half);
+        });
+    } else {
+        file_buttons(ui, full);
+    }
     ui.add_space(8.0);
     ui.label(
         RichText::new(tr!("Límite para Discord", "Discord size limit", "Limite para o Discord"))

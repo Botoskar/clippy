@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,7 +22,11 @@ use crate::mf::{self, frames_at, Mf};
 
 /// Límites de la caché LRU local del hilo de video (por reproductor).
 const CACHE_MAX_FRAMES: usize = 32;
-const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Presupuesto de bytes compartido por todas las cachés de cuadros del proceso: el editor puede tener
+/// dos reproductores a la vez (principal + cámara) y sin presupuesto común retienen el doble.
+const CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Bytes de cuadros retenidos por todas las cachés (cada hilo de video suma y resta lo suyo).
+static CACHE_GLOBAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Si el destino está adelante dentro de este margen, se decodifica sin re-seek.
 const SAME_GOP_MAX_AHEAD: i64 = 6_000_000;
 
@@ -241,6 +245,7 @@ impl FrameCache {
     }
 
     fn clear(&mut self) {
+        CACHE_GLOBAL_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
         self.entries.clear();
         self.bytes = 0;
     }
@@ -263,13 +268,25 @@ impl FrameCache {
             return;
         }
         let bytes = img.pixels.len().saturating_mul(std::mem::size_of::<egui::Color32>());
-        while self.entries.len() >= CACHE_MAX_FRAMES || (self.bytes + bytes > CACHE_MAX_BYTES && !self.entries.is_empty()) {
+        // Si el presupuesto global está lleno y el hueco lo da otra caché, se desborda a lo sumo por
+        // un cuadro (la entrada propia entra igual, para no perder el cuadro actual).
+        while self.entries.len() >= CACHE_MAX_FRAMES
+            || (CACHE_GLOBAL_BYTES.load(Ordering::Relaxed) + bytes > CACHE_BUDGET_BYTES && !self.entries.is_empty())
+        {
             if let Some(old) = self.entries.pop_front() {
                 self.bytes = self.bytes.saturating_sub(old.bytes);
+                CACHE_GLOBAL_BYTES.fetch_sub(old.bytes, Ordering::Relaxed);
             }
         }
         self.bytes += bytes;
+        CACHE_GLOBAL_BYTES.fetch_add(bytes, Ordering::Relaxed);
         self.entries.push_back(CacheEntry { ts, end, img, bytes });
+    }
+}
+
+impl Drop for FrameCache {
+    fn drop(&mut self) {
+        CACHE_GLOBAL_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -1324,16 +1341,44 @@ mod tests {
         assert!(!span_covers(None, 10_000_000));
     }
 
+    /// Los tests que tocan el contador global de la caché se serializan: corre en paralelo con otros
+    /// y si otro test tiene una caché viva a mitad, la aserción del total global podría flakear.
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn frame_cache_clear_frees_entries_and_bytes() {
+        let _g = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cache = FrameCache::new();
         let img = Arc::new(egui::ColorImage::new([16, 16], egui::Color32::BLACK));
         cache.insert(0, 166_667, Arc::clone(&img));
         assert!(cache.bytes > 0);
         assert!(cache.get(10_000).is_some());
         cache.clear();
+        // clear() doble no resta doble del global (bytes ya está en 0).
+        cache.clear();
         assert_eq!(cache.bytes, 0);
         assert!(cache.get(10_000).is_none());
+    }
+
+    // Presupuesto compartido: dos cachés (principal + cámara) con frames del tamaño real de la vista
+    // previa (960x540) no superan juntas el cap global de bytes.
+    #[test]
+    fn shared_frame_cache_respects_global_budget() {
+        let _g = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = FrameCache::new();
+        let mut b = FrameCache::new();
+        let img = Arc::new(egui::ColorImage::new([960, 540], egui::Color32::BLACK));
+        for i in 0..64 {
+            a.insert(i as i64 * 166_667, 166_667, Arc::clone(&img));
+            b.insert(1_000_000_000 + i as i64 * 166_667, 166_667, Arc::clone(&img));
+        }
+        let frame = img.pixels.len() * 4;
+        // El total no pasa del cap (+ un cuadro de tolerancia) y el reparto es parejo.
+        assert!(a.bytes + b.bytes <= CACHE_BUDGET_BYTES + frame);
+        assert_eq!(a.bytes, b.bytes);
+        drop(a);
+        drop(b);
+        assert_eq!(CACHE_GLOBAL_BYTES.load(Ordering::Relaxed), 0);
     }
 
     #[test]

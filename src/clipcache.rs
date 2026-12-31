@@ -541,7 +541,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&d);
         d.push("e.mp4");
         std::fs::write(&d, b"x").unwrap();
-        save_with_cam(&d, &Wave { peak: vec![9], rms: vec![9] }, &[], Some(-123));
+        save_with_cam(&d, &wave_with_gen(vec![9], vec![9]), &[], Some(-123));
         assert_eq!(stored_cam_src(&d), Some(-123));
         let cache = cache_file(&d);
         let _ = std::fs::remove_file(&d);

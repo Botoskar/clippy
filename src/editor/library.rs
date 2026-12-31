@@ -734,27 +734,6 @@ fn export_meta_path(out: &Path) -> PathBuf {
     out.with_extension("clippy-meta.json")
 }
 
-/// Contadores para el sidebar de Biblioteca (todos / editados / importados / favoritos).
-pub fn lib_filter_counts(assets: &[Asset], on_timeline: &HashSet<PathBuf>, favorites: &HashSet<PathBuf>) -> (usize, usize, usize, usize) {
-    let mut all = 0usize;
-    let mut edited = 0usize;
-    let mut imported = 0usize;
-    let mut fav = 0usize;
-    for a in assets {
-        all += 1;
-        if a.imported {
-            imported += 1;
-        }
-        if on_timeline.contains(&a.path) {
-            edited += 1;
-        }
-        if favorites.contains(&a.path) {
-            fav += 1;
-        }
-    }
-    (all, edited, imported, fav)
-}
-
 /// El `.cam.mp4` de una segunda pantalla: "Clippy 4.cam.mp4" junto a "Clippy 4.mp4". No se lista solo en la
 /// biblioteca: es la cámara del clip principal.
 pub fn is_cam(p: &Path) -> bool {
@@ -1650,8 +1629,6 @@ mod tests {
         let mut fav = HashSet::new();
         fav.insert(PathBuf::from("i.mp4"));
         assert_eq!(filter_section(&assets, all.clone(), &LibFilter::Favorites, &tl, &fav), vec![1]);
-        let (a, e, i, f) = lib_filter_counts(&assets, &tl, &fav);
-        assert_eq!((a, e, i, f), (2, 1, 1, 1));
         assert_eq!(build_catalog_cells(&assets, &[0, 1], LibSort::TitleAsc).len(), 2);
         assert!(matches!(build_catalog_cells(&assets, &[0, 1], LibSort::ModifiedDesc).first(), Some(GridCell::DayHeader(_))));
     }

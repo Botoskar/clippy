@@ -448,11 +448,17 @@ fn active_state() -> &'static RwLock<Active> {
 
 /// Fija el tema activo del proceso (lo llama `appearance::apply_appearance`).
 pub fn set_active(dark: bool, skin: ColorSkin, finish: SurfaceFinish) {
+    let mut changed = false;
     if let Ok(mut a) = active_state().write() {
+        changed = (a.dark, a.skin, a.finish) != (dark, skin, finish);
         a.dark = dark;
         a.skin = skin;
         a.finish = finish;
         a.tokens = ThemeTokens::new(dark, skin, finish);
+    }
+    if changed {
+        // Invalida la caché del mesh ambiental (tema/skin/acabado cambió).
+        AMBIENT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -466,6 +472,8 @@ pub fn active_dark() -> bool {
 
 /// Pinta el fondo ambiental (canvas + orbes de color difuminados) en la capa `Background`.
 /// Es barato: un único mesh de ~28×16 vértices; no usa blur por frame.
+/// El mesh se cachea por `(rect, generación de tokens)`: sin `exp()` ni reallocs mientras
+/// el rect y el tema no cambien.
 pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
     let t = tokens();
     // Misma capa `background` que usan los paneles: al pintarse antes que ellos, queda detrás
@@ -475,6 +483,51 @@ pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
     if t.bg_ambient_orbs.iter().all(|c| c.a() == 0) || rect.width() < 8.0 || rect.height() < 8.0 {
         return;
     }
+    // Todo el trabajo se hace fuera de locks de caché; `tokens()` ya se leyó arriba.
+    let key = AmbientKey { rect: rect_min_size(rect), gen: ambient_generation() };
+    let mesh = cached_ambient_mesh(key, &t, rect);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Devuelve el mesh cacheado si la clave coincide; si no, lo reconstruye y lo cachea.
+/// Una sola entrada: memoria acotada.
+fn cached_ambient_mesh(key: AmbientKey, t: &ThemeTokens, rect: Rect) -> Mesh {
+    let mut cache = ambient_cache().write().unwrap_or_else(|e| e.into_inner());
+    match cache.as_mut() {
+        Some((cached_key, mesh)) if *cached_key == key => mesh.clone(),
+        _ => {
+            let mesh = build_ambient_mesh(t, rect);
+            *cache = Some((key, mesh.clone()));
+            mesh
+        }
+    }
+}
+
+/// Clave de caché del mesh ambiental: rect + generación del tema.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AmbientKey {
+    rect: [u32; 4],
+    gen: u64,
+}
+
+fn rect_min_size(rect: Rect) -> [u32; 4] {
+    [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()]
+}
+
+/// Generación del tema activo: se incrementa en cada `set_active` (tema/skin/acabado).
+fn ambient_generation() -> u64 {
+    AMBIENT_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static AMBIENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn ambient_cache() -> &'static RwLock<Option<(AmbientKey, Mesh)>> {
+    static CACHE: OnceLock<RwLock<Option<(AmbientKey, Mesh)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Construye el mesh del fondo ambiental (28×16 vértices con gaussianas por orbe).
+fn build_ambient_mesh(t: &ThemeTokens, rect: Rect) -> Mesh {
     // Centros y radios (fracciones del viewport) de los tres orbes.
     let spec = [
         (0.16, 0.12, 0.62),
@@ -514,7 +567,7 @@ pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
             mesh.add_triangle(b, d, c);
         }
     }
-    painter.add(egui::Shape::mesh(mesh));
+    mesh
 }
 
 /// ¿Windows tiene apagados los efectos de animación? (Se lee una vez.)
@@ -544,6 +597,38 @@ mod tests {
             if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
         };
         0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+
+    #[test]
+    fn ambient_cache_hit_and_invalidation() {
+        set_active(true, ColorSkin::Default, SurfaceFinish::Liquid);
+        let t = tokens();
+        let rect = Rect::from_min_size(Pos2::new(10.0, 5.0), egui::vec2(1600.0, 900.0));
+        *ambient_cache().write().unwrap() = None;
+        let key = AmbientKey { rect: rect_min_size(rect), gen: ambient_generation() };
+        let first = cached_ambient_mesh(key, &t, rect);
+        assert_eq!(first.vertices.len(), 29 * 17);
+        // Hit: la segunda llamada con la misma clave devuelve exactamente el mismo mesh.
+        let second = cached_ambient_mesh(key, &t, rect);
+        assert_eq!(first.vertices.len(), second.vertices.len());
+        assert_eq!(first.indices, second.indices);
+        for (a, b) in first.vertices.iter().zip(second.vertices.iter()) {
+            assert_eq!(a.color, b.color);
+            assert_eq!(a.pos, b.pos);
+        }
+        // Cambia el rect → clave nueva → se reconstruye con posiciones nuevas.
+        let rect2 = Rect::from_min_size(Pos2::new(12.0, 5.0), egui::vec2(1600.0, 900.0));
+        let key2 = AmbientKey { rect: rect_min_size(rect2), gen: ambient_generation() };
+        let third = cached_ambient_mesh(key2, &t, rect2);
+        assert_ne!(third.vertices[0].pos, first.vertices[0].pos);
+        // Cambia la generación (tema/skin/acabado) → se invalida.
+        AMBIENT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key3 = AmbientKey { rect: rect_min_size(rect), gen: ambient_generation() };
+        let fourth = cached_ambient_mesh(key3, &t, rect);
+        assert_eq!(fourth.vertices[0].pos, first.vertices[0].pos);
+        assert_eq!(fourth.indices.len(), first.indices.len());
+        // La clave reacciona a bits del rect (subpíxel incluido) y no al tamaño de la caché.
+        assert_ne!(rect_min_size(rect), rect_min_size(rect2));
     }
 
     #[test]

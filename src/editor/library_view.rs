@@ -63,19 +63,6 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(ROW_GAP);
-    if compact_header {
-        ui.allocate_ui_with_layout(Vec2::new(row_w, header_h), Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.set_width(row_w);
-            ui.add_space(SIDEBAR_W + COLUMN_GAP);
-            ui.allocate_ui_with_layout(Vec2::new(center_w, header_h), Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.set_width(center_w);
-                ui.spacing_mut().item_spacing.x = HEADER_CONTROL_GAP;
-                sort_import_controls(ui, app);
-            });
-        });
-        ui.add_space(ROW_GAP);
-    }
 
     let cols_h = ui.available_height().max(80.0);
     ui.horizontal_top(|ui| {
@@ -87,6 +74,12 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.add_space(COLUMN_GAP);
         ui.allocate_ui_with_layout(Vec2::new(center_w, cols_h), Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(center_w);
+            if compact_header {
+                ui.allocate_ui_with_layout(Vec2::new(center_w, header_h), Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = HEADER_CONTROL_GAP;
+                    sort_import_controls(ui, app);
+                });
+            }
             selection_bar(ui, app, &mut actions);
             egui::ScrollArea::vertical()
                 .id_salt("lib_center_scroll")
@@ -117,12 +110,33 @@ fn on_timeline_paths(app: &EditorApp) -> HashSet<PathBuf> {
         .collect()
 }
 
-fn sidebar_label(label: &str, count: usize) -> String {
-    if count == 0 {
-        label.to_string()
-    } else {
-        format!("{} ({})", label, fmt_count(count))
+/// Alto de una fila de la barra lateral y aire entre filas.
+const SIDEBAR_ROW: f32 = 32.0;
+const SIDEBAR_ROW_GAP: f32 = 2.0;
+
+/// Fila de la barra lateral, de todo el ancho: el nombre a la izquierda y cuántos hay a la derecha. La elegida lleva el
+/// acento, como en Ajustes.
+fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, count: usize) -> egui::Response {
+    const PAD: f32 = 12.0;
+    let tok = crate::ui::theme::tokens();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SIDEBAR_ROW), Sense::click());
+    let (fg, sub) = if selected { (tok.on_accent, tok.on_accent) } else { (text(), muted()) };
+    let count = one_line(ui.painter(), if count == 0 { String::new() } else { fmt_count(count) }, egui::FontId::proportional(12.5), f32::INFINITY);
+    let font = if selected { bold() } else { egui::FontFamily::Proportional };
+    let name = one_line(ui.painter(), label.to_owned(), egui::FontId::new(14.0, font), rect.width() - 3.0 * PAD - count.size().x);
+    let elided = name.elided;
+    if ui.is_rect_visible(rect) {
+        let mut shapes = Vec::new();
+        if selected || resp.hovered() {
+            shapes.push(egui::Shape::rect_filled(rect, tok.corner_radius_sm, if selected { tok.accent } else { control_hover() }));
+        }
+        let y = |h: f32| rect.center().y - h / 2.0;
+        shapes.push(egui::Shape::galley(Pos2::new(rect.right() - PAD - count.size().x, y(count.size().y)), count, sub));
+        shapes.push(egui::Shape::galley(Pos2::new(rect.left() + PAD, y(name.size().y)), name, fg));
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
     }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided { resp.on_hover_text(label) } else { resp }
 }
 
 fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
@@ -145,19 +159,20 @@ fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>)
             .max_height(list_h)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                ui.spacing_mut().item_spacing.y = SIDEBAR_ROW_GAP;
                 let all_l = tr!("Todos", "All", "Todos");
-                filter_item(ui, app, LibFilter::All, &sidebar_label(all_l, c_all));
+                filter_item(ui, app, LibFilter::All, all_l, c_all);
                 let ed_l = tr!("Editados", "Edited", "Editados");
-                filter_item(ui, app, LibFilter::Edited, &sidebar_label(ed_l, c_ed));
+                filter_item(ui, app, LibFilter::Edited, ed_l, c_ed);
                 let imp_l = tr!("Importados", "Imported", "Importados");
-                filter_item(ui, app, LibFilter::Imported, &sidebar_label(imp_l, c_imp));
+                filter_item(ui, app, LibFilter::Imported, imp_l, c_imp);
                 let fav_l = tr!("Favoritos", "Favorites", "Favoritos");
-                filter_item(ui, app, LibFilter::Favorites, &sidebar_label(fav_l, c_fav));
-                ui.add_space(6.0);
-                ui.label(RichText::new(tr!("Carpetas", "Folders", "Pastas")).size(12.5).color(muted()));
-                ui.add_space(4.0);
+                filter_item(ui, app, LibFilter::Favorites, fav_l, c_fav);
                 let folders = app.browser.folders.clone();
+                if !folders.is_empty() {
+                    ui.add_space(12.0);
+                    caption(ui, tr!("Carpetas", "Folders", "Pastas"));
+                }
                 for f in folders {
                     let n = folder_counts.get(&f.path).copied().unwrap_or(0);
                     folder_sidebar_row(ui, app, &f, n, actions);
@@ -182,7 +197,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>)
     });
 }
 
-fn filter_item(ui: &mut egui::Ui, app: &mut EditorApp, want: LibFilter, label: &str) {
+fn filter_item(ui: &mut egui::Ui, app: &mut EditorApp, want: LibFilter, label: &str, count: usize) {
     let selected = match (&app.browser.lib_filter, &want) {
         (LibFilter::All, LibFilter::All)
         | (LibFilter::Edited, LibFilter::Edited)
@@ -191,7 +206,7 @@ fn filter_item(ui: &mut egui::Ui, app: &mut EditorApp, want: LibFilter, label: &
         (LibFilter::Folder(a), LibFilter::Folder(b)) => a == b,
         _ => false,
     };
-    if ui.selectable_label(selected, label).clicked() {
+    if sidebar_row(ui, selected, label, count).clicked() {
         app.browser.lib_filter = want;
         app.browser.set_scroll = Some(0.0);
     }
@@ -200,18 +215,14 @@ fn filter_item(ui: &mut egui::Ui, app: &mut EditorApp, want: LibFilter, label: &
 fn folder_sidebar_row(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, count: usize, actions: &mut Vec<LibraryDo>) {
     let selected = matches!(&app.browser.lib_filter, LibFilter::Folder(p) if p == &f.path);
     let dragged = Dragged::get(ui.ctx());
-    let label = sidebar_label(&f.name, count);
-    let r = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 26.0), Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.selectable_label(selected, label)
-    });
-    if r.inner.clicked() {
+    let row = sidebar_row(ui, selected, &f.name, count);
+    if row.clicked() {
         app.browser.lib_filter = LibFilter::Folder(f.path.clone());
         app.browser.set_scroll = Some(0.0);
     }
-    let row = &r.response;
     let drop = dragged.is_some() && row.contains_pointer();
     if drop {
-        ui.painter().rect_stroke(row.rect.expand(1.0), 4.0, Stroke::new(1.5_f32, border()));
+        ui.painter().rect_stroke(row.rect.shrink(1.0), crate::ui::theme::tokens().corner_radius_sm, Stroke::new(2.0_f32, accent()));
         if let Some(d) = row.dnd_release_payload::<Dragged>() {
             if d.from.as_ref() != Some(&f.path) {
                 actions.push(LibraryDo::Move(d.paths.clone(), f.path.clone()));
@@ -317,13 +328,14 @@ fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions:
     let thumb_h = (w * 9.0 / 16.0).round();
     let (rect, _resp) = ui.allocate_exact_size(Vec2::new(w, thumb_h), Sense::hover());
     let thumb = rect;
-    ui.painter().rect_filled(thumb, 6.0, control());
+    let rad = crate::ui::theme::tokens().corner_radius_sm;
+    ui.painter().rect_filled(thumb, rad, control());
     app.loader.want_cover(&asset.path, (asset.size, asset.modified));
     app.loader.want_strip(&asset.path);
     let info = app.loader.info.lock().unwrap();
     let detail = info.get(&asset.path);
     if let Some(t) = detail.and_then(|i| i.cover.as_ref()) {
-        ui.painter().image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        ui.painter().add(cover_shape(t.id(), thumb, rad));
     }
     let wave_slot = detail.and_then(|i| i.wave.as_ref()).is_some() && detail.and_then(|i| i.probe.as_ref()).is_some();
     if wave_slot {
@@ -370,8 +382,8 @@ fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions:
         ui.add_space(8.0);
     }
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&asset.title).size(14.0).color(text()));
+    // La estrella va primero desde la derecha: el nombre usa lo que queda y se corta con «…».
+    ui.allocate_ui_with_layout(Vec2::new(w, 26.0), Layout::right_to_left(egui::Align::Center), |ui| {
         let fav = app.is_favorite(&asset.path);
         let star = if fav { "★" } else { "☆" };
         let tip = if fav {
@@ -380,66 +392,56 @@ fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions:
             tr!("Marcar favorito", "Mark favorite", "Marcar favorito")
         };
         if ui
-            .add(egui::Button::new(RichText::new(star).size(16.0).color(if fav { accent() } else { muted() })).frame(false))
+            .add(egui::Button::new(RichText::new(star).size(18.0).color(if fav { accent() } else { muted() })).frame(false))
             .on_hover_text(tip)
             .clicked()
         {
             app.toggle_favorite(&asset.path);
         }
+        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(&asset.title).family(bold()).size(15.0).color(text())).truncate()).on_hover_text(&asset.title);
+        });
     });
     ui.add_space(4.0);
-    let mut meta = fmt_bytes(asset.size as f64);
-    if asset.imported {
-        meta.push_str(tr!(" · importado", " · imported", " · importado"));
-    }
-    if let Ok(stamp) = asset.path.metadata().and_then(|m| m.modified()) {
-        let hm = format_stamp(stamp);
-        meta.push_str(" · ");
-        meta.push_str(&hm);
-    }
-    ui.label(RichText::new(meta).size(12.0).color(muted()));
+    let mut rows: Vec<(&str, String)> = Vec::new();
     if let Some(pr) = app.loader.probe(&asset.path) {
-        let dur = super::panels::fmt_len(pr.duration);
-        ui.label(RichText::new(trf!("Duración {dur}", "Duration {dur}", "Duração {dur}")).size(12.0).color(muted()));
-        let res = format!("{}×{}", pr.width, pr.height);
-        ui.label(
-            RichText::new(trf!("Resolución {res}", "Resolution {res}", "Resolução {res}"))
-                .size(12.0)
-                .color(muted()),
-        );
-        let fps = format!("{:.0}", pr.fps());
-        ui.label(
-            RichText::new(trf!("{fps} fps", "{fps} fps", "{fps} fps"))
-                .size(12.0)
-                .color(muted()),
-        );
-        let audio_l = if pr.audio.is_some() {
-            tr!("1 pista de audio", "1 audio track", "1 faixa de áudio")
-        } else {
-            tr!("Sin pista de audio", "No audio track", "Sem faixa de áudio")
-        };
-        ui.label(RichText::new(audio_l).size(12.0).color(muted()));
+        rows.push((tr!("Duración", "Duration", "Duração"), super::panels::fmt_len(pr.duration)));
+        rows.push((tr!("Resolución", "Resolution", "Resolução"), format!("{}×{} · {:.0} fps", pr.width, pr.height, pr.fps())));
+        let audio = if pr.audio.is_some() { tr!("1 pista", "1 track", "1 faixa") } else { tr!("Sin audio", "No audio", "Sem áudio") };
+        rows.push((tr!("Audio", "Audio", "Áudio"), audio.to_string()));
+    }
+    let mut size = fmt_bytes(asset.size as f64);
+    if asset.imported {
+        size.push_str(tr!(" · importado", " · imported", " · importado"));
+    }
+    rows.push((tr!("Tamaño", "Size", "Tamanho"), size));
+    if let Ok(stamp) = asset.path.metadata().and_then(|m| m.modified()) {
+        rows.push((tr!("Fecha", "Date", "Data"), format_stamp(stamp)));
+    }
+    for (label, value) in rows {
+        info_row(ui, w, label, &value);
     }
     ui.add_space(10.0);
     let path = asset.path.clone();
-    if icon_button(ui, Glyph::Plus, tr!("Agregar a la línea", "Add to timeline", "Adicionar à linha"), Kind::Secondary, Vec2::new(w, 0.0)).clicked()
-    {
+    let full = Vec2::new(w, 0.0);
+    if icon_button(ui, Glyph::Plus, tr!("Agregar a la línea", "Add to timeline", "Adicionar à linha"), Kind::Secondary, full).clicked() {
         actions.push(LibraryDo::Add(vec![path.clone()]));
     }
-    if ui
-        .button(tr!("Recortar y editar", "Trim and edit", "Recortar e editar"))
-        .clicked()
-    {
+    if icon_button(ui, Glyph::Scissors, tr!("Recortar y editar", "Trim and edit", "Recortar e editar"), Kind::Secondary, full).clicked() {
         actions.push(LibraryDo::AddEdit(vec![path.clone()]));
     }
-    if ui.button(tr!("Copiar archivo", "Copy file", "Copiar arquivo")).clicked() {
-        actions.push(LibraryDo::Copy(vec![path.clone()]));
-    }
-    if let Some(parent) = path.parent() {
-        if ui.button(tr!("Abrir carpeta", "Open folder", "Abrir pasta")).clicked() {
-            open_folder(parent);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let half = Vec2::new((w - ui.spacing().item_spacing.x) / 2.0, 0.0);
+        if button_fit(ui, None, tr!("Copiar archivo", "Copy file", "Copiar arquivo"), Kind::Secondary, half).clicked() {
+            actions.push(LibraryDo::Copy(vec![path.clone()]));
         }
-    }
+        if let Some(parent) = path.parent() {
+            if button_fit(ui, None, tr!("Abrir carpeta", "Open folder", "Abrir pasta"), Kind::Secondary, half).clicked() {
+                open_folder(parent);
+            }
+        }
+    });
     ui.add_space(8.0);
     ui.label(
         RichText::new(tr!("Límite para Discord", "Discord size limit", "Limite para o Discord"))
@@ -510,9 +512,19 @@ fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions:
             .color(danger()),
         );
     }
-    if wide_button(ui, tr!("Copiar para Discord", "Copy for Discord", "Copiar para o Discord"), Kind::Accent, 0.0).clicked() {
+    if button_sized(ui, tr!("Copiar para Discord", "Copy for Discord", "Copiar para o Discord"), Kind::Accent, full).clicked() {
         app.copy_for_discord(path.clone());
     }
+}
+
+/// Dato del clip: qué es a la izquierda y cuánto a la derecha.
+fn info_row(ui: &mut egui::Ui, w: f32, label: &str, value: &str) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+    let font = egui::FontId::proportional(12.5);
+    let p = ui.painter();
+    let label = p.text(r.left_center(), egui::Align2::LEFT_CENTER, label, font.clone(), muted());
+    let value = one_line(p, value.to_owned(), font, r.right() - label.right() - 12.0);
+    p.galley(Pos2::new(r.right() - value.size().x, r.center().y - value.size().y / 2.0), value, text());
 }
 
 fn draw_inspector_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, rect: Rect, duration_ns: i64) {

@@ -251,7 +251,7 @@ impl EditorApp {
             .fixed_pos(egui::pos2((screen.right() - OUTER_MARGIN - 336.0).max(screen.left() + 12.0), screen.top() + TOPBAR_HEIGHT + 4.0))
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(tok.panel_elevated_fill)
+                    .fill(tok.overlay_fill)
                     .stroke(egui::Stroke::new(tok.border_width, tok.panel_stroke_top))
                     .rounding(tok.corner_radius_lg)
                     .shadow(tok.shadow_elevation_2)
@@ -328,7 +328,7 @@ impl EditorApp {
             .pivot(egui::Align2::RIGHT_TOP)
             .show(&ctx, |ui| {
                 egui::Frame::none()
-                    .fill(tok.panel_elevated_fill)
+                    .fill(tok.overlay_fill)
                     .stroke(egui::Stroke::new(tok.border_width, tok.panel_stroke_top))
                     .rounding(tok.corner_radius_md)
                     .shadow(tok.shadow_elevation_2)

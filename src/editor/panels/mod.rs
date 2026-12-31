@@ -27,6 +27,9 @@ pub(super) const LANE_TIGHT: f32 = 10.0;
 /// Alto de la barra de herramientas de la línea de tiempo y aire hasta las pistas.
 const TOOLBAR_H: f32 = 40.0;
 const TOOLBAR_GAP: f32 = 6.0;
+/// Más angosta que esto, la barra deja afuera «Zoom» y 1x, 2x y 4x (quedan el deslizador y «Ajustar»), así entran
+/// reproducir y el tiempo.
+const TOOLBAR_FULL_W: f32 = 1040.0;
 /// Botón de reproducir de la barra y espacio hasta el tiempo.
 const PLAY: f32 = 36.0;
 const PLAY_GAP: f32 = 12.0;
@@ -185,12 +188,14 @@ impl EditorApp {
                 if button(ui, tr!("Ajustar", "Fit", "Ajustar"), Kind::Ghost).on_hover_text(Act::ZoomFit.label()).clicked() {
                     self.run_action(Act::ZoomFit);
                 }
+                let full = bar.width() >= TOOLBAR_FULL_W;
+                // Se dibuja de derecha a izquierda: en pantalla queda 1x, 2x, 4x.
                 for (label, z) in [
-                    (tr!("1x", "1x", "1x"), 1.0_f32),
-                    (tr!("2x", "2x", "2x"), 2.0_f32),
                     (tr!("4x", "4x", "4x"), 4.0_f32),
+                    (tr!("2x", "2x", "2x"), 2.0_f32),
+                    (tr!("1x", "1x", "1x"), 1.0_f32),
                 ] {
-                    if button(ui, label, Kind::Ghost).clicked() {
+                    if full && button(ui, label, Kind::Ghost).clicked() {
                         self.zoom_to = Some((z, None));
                     }
                 }
@@ -199,6 +204,7 @@ impl EditorApp {
                     self.run_action(Act::ZoomIn);
                 }
                 ui.spacing_mut().slider_width = 90.0;
+                ui.visuals_mut().selection.bg_fill = accent();
                 let mut zoom = self.zoom;
                 if ui.add(egui::Slider::new(&mut zoom, 1.0..=ZOOM_MAX).logarithmic(true).show_value(false)).changed() {
                     self.zoom_to = Some((zoom, None));
@@ -207,8 +213,10 @@ impl EditorApp {
                 if icon_only_button(ui, Glyph::Minus, Kind::Ghost, &tip).clicked() {
                     self.run_action(Act::ZoomOut);
                 }
-                ui.label(RichText::new("Zoom").size(13.0).color(muted()));
-                ui.add_space(8.0);
+                if full {
+                    ui.label(RichText::new("Zoom").size(13.0).color(muted()));
+                    ui.add_space(8.0);
+                }
                 let magnet = self.prefs.magnet;
                 let key = shortcuts::short(&self.prefs.keys, Act::Magnet);
                 let tip = if magnet {

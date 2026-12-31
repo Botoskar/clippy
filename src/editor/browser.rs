@@ -211,6 +211,18 @@ pub(super) enum Dialog {
 }
 
 /// "1 video", "3 videos".
+fn no_videos() -> &'static str {
+    tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")
+}
+
+fn no_videos_hint() -> &'static str {
+    tr!(
+        "Guardá un clip mientras jugás, tocá Importar o arrastrá videos a la ventana.",
+        "Save a clip while you play, click Import or drag videos into the window.",
+        "Salve um clipe enquanto joga, clique em Importar ou arraste vídeos para a janela."
+    )
+}
+
 fn videos(n: usize) -> String {
     let c = fmt_count(n);
     match n {
@@ -220,13 +232,13 @@ fn videos(n: usize) -> String {
 }
 
 /// Lo que entra en el renglón de abajo de una tarjeta: tamaño y de dónde viene.
-fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thumb: Rect, duration_ns: i64) {
+fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thumb: Rect, right: f32, duration_ns: i64) {
     if duration_ns <= 0 || thumb.width() < 8.0 {
         return;
     }
     let wave_rect = Rect::from_min_max(
-        Pos2::new(thumb.left() + 4.0, thumb.bottom() - 22.0),
-        Pos2::new(thumb.right() - 4.0, thumb.bottom() - 6.0),
+        Pos2::new(thumb.left() + 6.0, thumb.bottom() - 22.0),
+        Pos2::new(right, thumb.bottom() - 6.0),
     );
     painter.rect_filled(wave_rect, 3.0, BADGE.gamma_multiply(0.85));
     let mid = wave_rect.center().y;
@@ -265,7 +277,7 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         Shape::rect_filled(thumb, card_rad, if hover > 0.2 { control_hover() } else { control() }),
     ];
     match info.and_then(|i| i.cover.as_ref()) {
-        Some(t) => shapes.push(Shape::image(t.id(), thumb, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
+        Some(t) => shapes.push(cover_shape(t.id(), thumb, card_rad)),
         // Copiándose, encima va cuánto falta.
         None if copying.is_some() => {}
         None => {
@@ -285,7 +297,8 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         info.and_then(|i| i.wave.as_ref()).filter(|w| !w.is_empty()),
     );
     if used {
-        let c = thumb.min + egui::vec2(15.0, 15.0);
+        // Al lado de la estrella de favorito.
+        let c = thumb.min + egui::vec2(41.0, 16.0);
         shapes.push(Shape::circle_filled(c, 9.0, WHITE));
         shapes.push(Shape::line(vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5), c + egui::vec2(4.5, -3.5)], Stroke::new(2.0_f32, BLACK)));
     }
@@ -327,17 +340,20 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     }
     paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
     if let Some((pr, wave)) = wave_draw {
-        draw_card_wave(p, wave, thumb, pr.duration);
+        // Hasta la duración, sin quedar debajo de ella.
+        let right = dur_badge.map_or(thumb.right(), |r| r.left()) - 6.0;
+        draw_card_wave(p, wave, thumb, right, pr.duration);
     }
     if let (Some(r), Some(pr)) = (dur_badge, info.and_then(|i| i.probe.as_ref())) {
         let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
         p.rect_filled(r, tok.pill_radius.min(10.0), Color32::from_rgba_unmultiplied(0, 0, 0, 165));
         p.galley(r.min + egui::vec2(4.0, 2.0), g, WHITE);
     }
-    let star_c = thumb.min + egui::vec2(10.0, 10.0);
+    let star_c = thumb.min + egui::vec2(16.0, 16.0);
     let star_r = ui.interact(Rect::from_center_size(star_c, Vec2::splat(22.0)), resp.id.with("fav"), Sense::click());
+    p.circle_filled(star_c, 10.0, BADGE);
     let star_txt = if favorite { "★" } else { "☆" };
-    let star_col = if favorite { accent() } else { WHITE.gamma_multiply(0.75) };
+    let star_col = if favorite { accent() } else { WHITE };
     p.text(star_c, Align2::CENTER_CENTER, star_txt, FontId::proportional(14.0), star_col);
     let fav_click = star_r.clicked();
     // "+": sumarla a la línea de tiempo, con el mouse encima o elegida.
@@ -388,7 +404,7 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
     let p = ui.painter();
     let mut shapes = vec![Shape::rect_filled(thumb, 6.0, if drop { control_hover() } else { control() })];
     if drop {
-        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, WHITE)));
+        shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(2.0_f32, accent())));
     } else if ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none() {
         shapes.push(Shape::rect_stroke(thumb, 6.0, Stroke::new(1.0_f32, border())));
     }
@@ -492,6 +508,8 @@ impl EditorApp {
         self.catalog = res.catalog;
         self.outbox_assets = res.outbox;
         self.disk_space = res.disk;
+        // Sin esto la vista cacheada seguía siendo la de antes del escaneo: la biblioteca abría vacía.
+        self.catalog_gen += 1;
         self.last_scan = Some(Instant::now());
         self.prune_scan_selection();
     }
@@ -677,11 +695,13 @@ impl EditorApp {
         let cells = self.catalog_view().cells.clone();
         let mut local: Vec<Do> = Vec::new();
         if cells.is_empty() {
-            ui.add_space(24.0);
-            if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
-                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
+            if self.scan_job.is_some() {
+                // El primer escaneo sigue en marcha: todavía no se sabe si está vacía.
+            } else if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
+                empty_state(ui, Glyph::Film, no_videos(), no_videos_hint());
             } else {
-                ui.label(RichText::new(tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde.")).color(text()));
+                let hint = tr!("Probá con otra búsqueda u otra sección.", "Try another search or section.", "Tente outra busca ou seção.");
+                empty_state(ui, Glyph::Film, tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde."), hint);
             }
         } else {
             let grid_w = (ui.available_width() - GRID_RIGHT_INSET).max(120.0);
@@ -804,7 +824,7 @@ impl EditorApp {
                     }
                     // Soltar ahí crea una carpeta con lo arrastrado (pide el nombre, como «Mover a» → «Carpeta nueva…»).
                     if dragged.is_some() && r.contains_pointer() {
-                        ui.painter().rect_stroke(r.rect.expand(2.0), 8.0, Stroke::new(2.0_f32, WHITE));
+                        ui.painter().rect_stroke(r.rect.expand(2.0), 8.0, Stroke::new(2.0_f32, accent()));
                         self.browser.target = Some(Target::NewFolder);
                         if let Some(d) = r.dnd_release_payload::<Dragged>() {
                             todo.push(Do::Dialog(Dialog::Name { name: new_folder().into(), files: d.paths.clone(), rename: None, error: None }));
@@ -824,7 +844,7 @@ impl EditorApp {
                         let zone = back.rect.union(name.rect).expand(4.0);
                         let r = ui.interact(zone, ui.id().with("lib_back_drop"), Sense::hover());
                         if dragged.is_some() && r.contains_pointer() {
-                            ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, WHITE));
+                            ui.painter().rect_stroke(zone, 8.0, Stroke::new(2.0_f32, accent()));
                             self.browser.target = Some(Target::Dir(None));
                             let now = ui.input(|i| i.time);
                             let left = T_DWELL as f64 - (now - *self.browser.dwell.get_or_insert(now));
@@ -886,13 +906,8 @@ impl EditorApp {
                 );
                 ui.label(RichText::new(hint).color(muted()));
             } else {
-                ui.label(RichText::new(tr!("No hay videos todavía.", "No videos yet.", "Ainda não há vídeos.")).color(text()));
-                let hint = tr!(
-                    "Guardá un clip mientras jugás, tocá Importar o arrastrá videos a la ventana.",
-                    "Save a clip while you play, click Import or drag videos into the window.",
-                    "Salve um clipe enquanto joga, clique em Importar ou arraste vídeos para a janela."
-                );
-                ui.label(RichText::new(hint).color(muted()));
+                ui.label(RichText::new(no_videos()).color(text()));
+                ui.label(RichText::new(no_videos_hint()).color(muted()));
             }
         } else {
             let nf = if self.browser.dir.is_none() { self.browser.folders.len() } else { 0 };

@@ -138,9 +138,9 @@ pub(super) fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&libra
         painter.galley(badge.min + egui::vec2(5.0, 2.0), g, WHITE.gamma_multiply(alpha.max(0.6)));
     }
 
-    // Borde: blanco en lo elegido.
+    // Borde: lo elegido, resaltado.
     if selected {
-        painter.rect_stroke(r, PIECE_R, Stroke::new(2.0_f32, WHITE));
+        painter.rect_stroke(r, PIECE_R, Stroke::new(2.0_f32, piece_selected()));
     } else {
         painter.rect_stroke(r, PIECE_R, Stroke::new(1.0_f32, TRACK_EDGE));
     }

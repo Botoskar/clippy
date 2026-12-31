@@ -44,14 +44,20 @@ impl SettingsApp {
         // El pie (actualizar, abrir el editor, la carpeta, salir) queda siempre abajo y entero; lo de arriba se desplaza
         // si la ventana es baja, así nunca quedan uno encima del otro.
         egui::TopBottomPanel::bottom("nav_foot")
-            .frame(egui::Frame::none().inner_margin(Margin { top: ROW_GAP, ..Default::default() }))
+            .frame(egui::Frame::none().inner_margin(Margin { top: ROW_GAP, bottom: 1.0, ..Default::default() }))
             .show_separator_line(false)
             .show_inside(ui, |ui| self.nav_footer(ui));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.nav_top(ui));
     }
 
     /// Lo de arriba de la barra lateral: logo, estado de la grabación y secciones.
+    /// Ventana baja: la barra lateral se compacta para que se vean todas las secciones.
+    fn nav_low(ui: &egui::Ui) -> bool {
+        ui.ctx().screen_rect().height() < 680.0
+    }
+
     fn nav_top(&mut self, ui: &mut egui::Ui) {
+        let low = Self::nav_low(ui);
         // Fila fija de 40 px para que el logo de 26×26 quede centrado verticalmente contra el
         // bloque de dos líneas (ClipEz + Studio), sin corrimiento óptico.
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), Layout::left_to_right(Align::Center), |ui| {
@@ -63,16 +69,19 @@ impl SettingsApp {
                 ui.label(RichText::new("Studio").size(11.0).color(muted()));
             });
         });
-        ui.add_space(SECTION_GAP);
+        let section_gap = if low { SECTION_GAP / 2.0 } else { SECTION_GAP };
+        ui.add_space(section_gap);
 
         crate::ui::widgets::glass_card(ui, |ui| {
             ui.set_width(ui.available_width());
             let state = status::live(self.main_running, self.cfg.enabled, &self.recorder);
             if state == LiveState::Closed {
                 ui.label(RichText::new(status::live_title(state)).color(text()));
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods))).size(12.5).color(muted())).wrap());
-                ui.add_space(ROW_GAP);
+                if !low {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods))).size(12.5).color(muted())).wrap());
+                    ui.add_space(ROW_GAP);
+                }
                 if wide_button(ui, tr!("Iniciar grabadora", "Start recorder", "Iniciar gravador"), Kind::Primary, CONTROL_HEIGHT + 2.0).clicked() {
                     Mode::Tray { background: false }.launch();
                 }
@@ -96,7 +105,7 @@ impl SettingsApp {
                 ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(muted())).wrap());
             }
         });
-        ui.add_space(SECTION_GAP);
+        ui.add_space(section_gap);
 
         // Lista de secciones con indicador activo deslizante por spring.
         let entries = [
@@ -107,7 +116,7 @@ impl SettingsApp {
             (Page::DiscordShare, tr!("Compartir (Discord)", "Share (Discord)", "Compartilhar (Discord)")),
             (Page::Appearance, tr!("Apariencia y salud", "Appearance & health", "Aparência e saúde")),
         ];
-        let (row_h, gap) = (CONTROL_HEIGHT + 6.0, 4.0_f32);
+        let (row_h, gap) = if low { (CONTROL_HEIGHT - 4.0, 1.0) } else { (CONTROL_HEIGHT + 6.0, 3.0_f32) };
         let total_h = entries.len() as f32 * row_h + (entries.len().saturating_sub(1)) as f32 * gap;
         let (list_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), total_h), Sense::hover());
         let t = crate::ui::theme::tokens();
@@ -167,16 +176,28 @@ impl SettingsApp {
                     self.update_button(ui);
                     // Un solo botón principal: con la grabadora cerrada, lo principal es abrirla.
                     let editor = if self.main_running { Kind::Primary } else { Kind::Secondary };
-                    if icon_button(ui, Glyph::Film, tr!("Abrir editor", "Open editor", "Abrir editor"), editor, egui::vec2(w, 0.0)).clicked() {
+                    let (open, folder) = (tr!("Abrir editor", "Open editor", "Abrir editor"), tr!("Carpeta de clips", "Clips folder", "Pasta de clipes"));
+                    let (open, folder) = if Self::nav_low(ui) {
+                        ui.horizontal(|ui| {
+                            let open = icon_button(ui, Glyph::Film, open, editor, egui::vec2(w - ICON_BUTTON - ui.spacing().item_spacing.x, 0.0));
+                            (open, icon_only_button(ui, Glyph::Folder, Kind::Secondary, folder))
+                        })
+                        .inner
+                    } else {
+                        (icon_button(ui, Glyph::Film, open, editor, egui::vec2(w, 0.0)), icon_button(ui, Glyph::Folder, folder, Kind::Secondary, egui::vec2(w, 0.0)))
+                    };
+                    if open.clicked() {
                         Mode::Editor(None).launch();
                     }
-                    if icon_button(ui, Glyph::Folder, tr!("Carpeta de clips", "Clips folder", "Pasta de clipes"), Kind::Secondary, egui::vec2(w, 0.0)).clicked() {
+                    if folder.clicked() {
                         open_folder(&self.cfg.output_dir);
                     }
                 });
-                ui.add_space(ROW_GAP);
-                divider(ui);
-                ui.add_space(ROW_GAP);
+                if !Self::nav_low(ui) {
+                    ui.add_space(ROW_GAP);
+                    divider(ui);
+                    ui.add_space(ROW_GAP);
+                }
                 let w = ui.available_width();
                 if button_sized(ui, tr!("Salir de ClipEz", "Quit ClipEz", "Sair do ClipEz"), Kind::Danger, egui::vec2(w, 0.0))
                     .on_hover_text(tr!("Deja de grabar y cierra todo", "Stops recording and closes everything", "Para de gravar e fecha tudo"))

@@ -1,6 +1,6 @@
 //! Vista Salida: exportaciones recientes, peso y acciones (copiar, ver, carpeta, Discord manual).
 
-use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
+use eframe::egui::{self, Align, Layout, RichText, Sense, Vec2};
 
 use crate::i18n::{tr, trf};
 use crate::ui::theme::{CONTROL_HEIGHT, ROW_GAP, SECTION_GAP};
@@ -12,20 +12,16 @@ use super::library::{self, Asset};
 use super::EditorApp;
 
 const THUMB_W: f32 = 160.0;
+/// Alto del título y la fila de datos de una exportación.
+const META_H: f32 = 50.0;
 
 pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr!("Salida", "Outbox", "Saída")).family(bold()).size(20.0).color(text()));
-            ui.add_space(12.0);
-            let dir = app.export_output_dir();
-            let dir_txt = dir.display().to_string();
-            ui.add(
-                egui::Label::new(RichText::new(trf!("Carpeta: {}", "Folder: {}", "Pasta: {}", dir_txt)).size(12.5).color(muted()))
-                    .truncate(),
-            );
-        });
-        ui.add_space(6.0);
+        ui.add_space(ROW_GAP);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(tr!("Salida", "Outbox", "Saída")).family(bold()).size(22.0).color(text()));
+        let dir_txt = app.export_output_dir().display().to_string();
+        ui.add(egui::Label::new(RichText::new(trf!("Carpeta: {}", "Folder: {}", "Pasta: {}", dir_txt)).size(12.5).color(muted())).truncate());
         let cap = app.discord_copy_cap_bytes();
         let limit_mb = app.discord_copy_limit_mb;
         ui.label(
@@ -41,20 +37,16 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.add_space(SECTION_GAP);
 
         if app.outbox_assets.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.25);
-                ui.label(RichText::new(tr!("No hay exportaciones todavía.", "No exports yet.", "Ainda não há exportações.")).color(muted()));
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(tr!(
-                        "Cuando exportes un clip, va a aparecer acá.",
-                        "When you export a clip, it will show up here.",
-                        "Quando exportar um clipe, ele vai aparecer aqui."
-                    ))
-                    .color(muted())
-                    .size(12.5),
-                );
-            });
+            empty_state(
+                ui,
+                Glyph::Export,
+                tr!("No hay exportaciones todavía.", "No exports yet.", "Ainda não há exportações."),
+                tr!(
+                    "Cuando exportes un clip, va a aparecer acá.",
+                    "When you export a clip, it will show up here.",
+                    "Quando exportar um clipe, ele vai aparecer aqui."
+                ),
+            );
             return;
         }
 
@@ -116,7 +108,7 @@ fn export_thumb(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, thumb_h: 
     p.rect_filled(rect, rad, control());
     app.loader.want_cover(&asset.path, (asset.size, asset.modified));
     if let Some(t) = app.loader.info.lock().unwrap().get(&asset.path).and_then(|i| i.cover.as_ref()) {
-        p.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        p.add(cover_shape(t.id(), rect, rad));
     }
     p.rect_stroke(rect.shrink(0.5), rad, egui::Stroke::new(tok.border_width.max(1.0), tok.panel_stroke_bottom));
 }
@@ -124,6 +116,10 @@ fn export_thumb(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, thumb_h: 
 fn export_meta(ui: &mut egui::Ui, asset: &Asset, fits: bool, limit_mb: u32, tok: &crate::ui::theme::ThemeTokens) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
+        // La fila mide lo que su texto: con el alto de un botón, la etiqueta se estiraba.
+        ui.spacing_mut().interact_size.y = 0.0;
+        // Título y datos, centrados contra la miniatura.
+        ui.add_space(((ui.available_height() - META_H) / 2.0).max(0.0));
         ui.add(
             egui::Label::new(RichText::new(&asset.title).family(bold()).size(15.0).color(text()))
                 .truncate(),
@@ -204,6 +200,8 @@ fn export_row(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, cap: u64, l
             export_thumb(ui, app, asset, thumb_h, rad, &tok);
             let meta_w = (inner_w - THUMB_W - gap * 2.0 - actions_w).max(120.0);
             ui.allocate_ui_with_layout(egui::vec2(meta_w, thumb_h), Layout::left_to_right(Align::Center), |ui| {
+                // Todo el lugar que queda, así las acciones van contra el borde derecho.
+                ui.set_min_width(meta_w);
                 export_meta(ui, asset, fits, limit_mb, &tok);
             });
             ui.allocate_ui_with_layout(egui::vec2(actions_w, thumb_h), Layout::left_to_right(Align::Center), |ui| {

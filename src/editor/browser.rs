@@ -456,6 +456,9 @@ pub(super) struct ScanJob {
 impl EditorApp {
     /// Pide releer la biblioteca (como mucho una vez cada 500 ms; ver `poll_scan`).
     pub(super) fn request_scan(&mut self) {
+        // La carpeta pudo cambiar (un `.cam.mp4` que aparece o se va, un archivo movido): lo que se
+        // recordaba de la cámara en la línea se vuelve a mirar cuando haga falta.
+        self.has_cam_cache = None;
         self.scan_due = true;
         self.scan_gen += 1;
     }

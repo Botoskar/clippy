@@ -13,12 +13,14 @@ use super::timeline::{Piece, Track, TrackKind, TrackRole};
 use super::{EditorApp, HelpTab};
 use crate::mf::Mf;
 
+mod bench;
 mod canvas;
 mod layout;
 mod seek;
 mod session;
 mod ui;
 
+use bench::test_editor_bench;
 use canvas::test_canvas;
 use layout::test_layout;
 use seek::test_seek;
@@ -29,6 +31,7 @@ use ui::test_ui;
 /// `--test-frame <archivo> <t_s> <salida.ppm>`
 /// `--test-session <archivo>` (ver `test_session`)
 /// `--test-layout` (ver `test_layout`)
+/// `--test-editor-bench [<clips> [<largo_s>]]` (ver `bench`)
 /// `--test-canvas <archivo>` (ver `test_canvas`)
 /// `--test-copy <archivo> <carpeta>` (como un importado soltado en una carpeta)
 /// `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...` (videos soltados en la línea de tiempo)
@@ -213,6 +216,7 @@ pub fn test_cli(args: &[String]) -> i32 {
     let _mf = Mf::init();
     match args.first().map(|s| s.as_str()) {
         Some("--test-ui") => test_ui(&args[1..]),
+        Some("--test-editor-bench") => test_editor_bench(&args[1..]),
         Some("--test-layout") => test_layout(),
         Some("--test-canvas") => test_canvas(Path::new(&args[1])),
         Some("--test-seek") => test_seek(Path::new(&args[1])),

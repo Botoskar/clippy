@@ -1061,6 +1061,7 @@ impl EditorApp {
     /// Tras cualquier cambio: guardarlo en un rato, pausar, soltar reproductores que ya no se usan y ubicar el cursor.
     /// Las piezas quedan en su lugar de una (deshacer y el teclado no se animan).
     pub(in crate::editor) fn after_edit(&mut self, pos: i64) {
+        self.has_cam_cache = None;
         self.save_soon();
         self.settle = None;
         self.pause();

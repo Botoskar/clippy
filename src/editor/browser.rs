@@ -169,6 +169,8 @@ pub(super) struct CatalogView {
     pub(super) pick_order: std::sync::Arc<Vec<PathBuf>>,
     /// Clips por carpeta (contadores de la barra lateral, sin releer el catálogo por carpeta).
     pub(super) folder_counts: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
+    /// De la ruta al índice del catálogo: el inspector la consulta por cuadro sin recorrer todo.
+    pub(super) by_path: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
 }
 
 impl CatalogView {
@@ -191,7 +193,8 @@ impl CatalogView {
             }
         }
         let folder_counts = std::sync::Arc::new(folder_counts);
-        CatalogView { key: key.clone(), cells, pick_order, folder_counts }
+        let by_path = std::sync::Arc::new(idx.iter().map(|&i| (catalog[i].path.clone(), i)).collect());
+        CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path }
     }
 }
 
@@ -727,6 +730,11 @@ impl EditorApp {
         if self.view != View::Library {
             let sel = &self.browser.sel;
             return self.assets.iter().map(|a| a.path.clone()).filter(|p| sel.contains(p)).collect();
+        }
+        // Una sola elegida (el caso común, el del inspector) es O(1): está o no está en lo visible.
+        if self.browser.sel.len() == 1 {
+            let only = self.browser.sel.iter().next().unwrap().clone();
+            return self.catalog_view().by_path.contains_key(&only).then_some(vec![only]).unwrap_or_default();
         }
         let order = self.catalog_view().pick_order.clone();
         let sel = &self.browser.sel;

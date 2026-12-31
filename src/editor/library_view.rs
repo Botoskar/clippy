@@ -305,9 +305,18 @@ fn inspector(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo
         return;
     }
     let path = picked[0].clone();
-    let Some(asset) = app.catalog.iter().find(|a| a.path == path).cloned() else {
-        ui.label(RichText::new(tr!("El archivo ya no está.", "The file is gone.", "O arquivo não está mais.")).color(muted()));
-        return;
+    // El índice de la vista cacheada (O(1)) en vez de recorrer el catálogo y clonar el Asset por cuadro.
+    // Solo si quedó fuera de lo visible (el cuadro en que cambió la búsqueda/filtro, antes de podar la
+    // selección) se cae a la búsqueda de siempre.
+    let asset = match app.catalog_view().by_path.get(&path) {
+        Some(&idx) => app.catalog[idx].clone(),
+        None => match app.catalog.iter().find(|a| a.path == path) {
+            Some(a) => a.clone(),
+            None => {
+                ui.label(RichText::new(tr!("El archivo ya no está.", "The file is gone.", "O arquivo não está mais.")).color(muted()));
+                return;
+            }
+        },
     };
     inspector_one(ui, app, &asset, actions);
 }

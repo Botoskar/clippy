@@ -6,6 +6,7 @@ use eframe::egui::{self, RichText};
 use crate::i18n::{tr, trf};
 use crate::ui::theme::CONTROL_HEIGHT;
 use crate::ui_kit::theme::*;
+use super::export::ExportPlan;
 use super::library;
 use super::media::{self, Frame, Overlay, Sizing, SPEED_MAX, SPEED_MIN, SCALE_MAX, SCALE_MIN};
 use super::shortcuts::{self, Act};
@@ -14,6 +15,23 @@ use super::{EditorApp, HelpTab};
 
 /// Velocidades a un toque (en el panel y en el clic derecho).
 pub(super) const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+/// Copia del plan de exportación para guardar/entregar desde la caché del panel (`ExportPlan` no es `Clone`).
+fn clone_plan(p: &ExportPlan) -> ExportPlan {
+    ExportPlan {
+        width: p.width,
+        height: p.height,
+        fps: p.fps,
+        bitrate: p.bitrate,
+        constant: p.constant,
+        copy: p.copy,
+        bytes: p.bytes,
+        seconds: p.seconds,
+        original: p.original,
+        low_quality: p.low_quality,
+        size_wont_fit: p.size_wont_fit,
+    }
+}
 
 /// 0.5 -> "0.5×", 2 -> "2×", 1.25 -> "1.25×".
 pub(super) fn fmt_speed(s: f64) -> String {
@@ -446,7 +464,7 @@ impl EditorApp {
         ui.add_space(6.0);
         let cap = self.discord_copy_cap_bytes();
         let limit_mb = self.discord_copy_limit_mb;
-        let estimate = self.discord_copy_estimate();
+        let estimate = self.discord_estimate_cached();
         if let Some((plan, exact)) = &estimate {
             let est = if *exact {
                 fmt_bytes(plan.bytes)
@@ -613,10 +631,215 @@ impl EditorApp {
         }
     }
 
+    /// La estimación de «Copiar para Discord» que muestra el panel, recordada mientras no cambie nada de lo que
+    /// depende. Calcularla consulta el tamaño en disco de las piezas (ver `export_plan_for`): en un HDD son
+    /// decenas de ms y el panel la pide en cada cuadro.
+    /// La firma incluye `scan_gen` y los metadatos ya cargados: un cambio en la carpeta vigilada que pide
+    /// escaneo la invalida. Un archivo que cambie de tamaño en una carpeta importada fuera del vigilante se
+    /// refleja recién en el próximo cambio de estado o `request_scan` (edición, selección, refresco).
+    fn discord_estimate_cached(&mut self) -> Option<(ExportPlan, bool)> {
+        let sig = self.discord_estimate_sig();
+        if let Some((s, est)) = &self.discord_est_cache {
+            if *s == sig {
+                return est.as_ref().map(|(p, exact)| (clone_plan(p), *exact));
+            }
+        }
+        let est = self.discord_copy_estimate();
+        let copy = est.as_ref().map(|(p, exact)| (clone_plan(p), *exact));
+        self.discord_est_cache = Some((sig, copy));
+        est
+    }
+
+    /// Firma de todo lo que puede cambiar la estimación: el límite y las opciones de exportación, lo elegido,
+    /// la línea (piezas, proporción, cámara), los metadatos ya cargados de los archivos y los avisos de la
+    /// biblioteca (si cambia un archivo en la carpeta de clips, se vuelve a calcular el tamaño).
+    fn discord_estimate_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.discord_copy_limit_mb.hash(&mut h);
+        self.prefs.export_height.hash(&mut h);
+        self.prefs.export_fps.hash(&mut h);
+        self.prefs.export_size_mb.hash(&mut h);
+        self.selected.hash(&mut h);
+        self.ratio.hash(&mut h);
+        self.scan_gen.hash(&mut h);
+        if let Some(o) = &self.cam {
+            let bits = |v: f32| v.to_bits();
+            o.corner.hash(&mut h);
+            bits(o.size).hash(&mut h);
+            bits(o.offset[0]).hash(&mut h);
+            bits(o.offset[1]).hash(&mut h);
+            bits(o.scale[0]).hash(&mut h);
+            bits(o.scale[1]).hash(&mut h);
+            o.crop.map(bits).hash(&mut h);
+            o.visible.len().hash(&mut h);
+        }
+        let info = self.loader.info.lock().unwrap();
+        for t in &self.tracks {
+            t.id.hash(&mut h);
+            (t.kind as u8).hash(&mut h);
+            (t.role as u8).hash(&mut h);
+            t.hidden.hash(&mut h);
+            t.muted.hash(&mut h);
+            for p in &t.clips {
+                p.id.hash(&mut h);
+                p.path.hash(&mut h);
+                (p.start, p.len, p.src_in, p.fade_in, p.fade_out, p.link).hash(&mut h);
+                p.speed.to_bits().hash(&mut h);
+                p.gain.to_bits().hash(&mut h);
+                (p.muted, p.curves.0 as u8, p.curves.1 as u8, p.frame.turns, p.frame.flip, p.frame.sizing as u8).hash(&mut h);
+                p.frame.crop.map(f32::to_bits).hash(&mut h);
+                p.frame.offset.map(f32::to_bits).hash(&mut h);
+                p.frame.scale.map(f32::to_bits).hash(&mut h);
+                // Los metadatos que usa el plan (formato, duración, fotogramas clave) pueden llegar del hilo de
+                // fondo después del primer cálculo: entran en la firma para volver a calcular cuando llegan.
+                if let Some(i) = info.get(&p.path) {
+                    match &i.probe {
+                        Some(pr) => {
+                            pr.duration.hash(&mut h);
+                            (pr.width, pr.height, pr.frame_rate, pr.audio.is_some()).hash(&mut h);
+                            pr.seq.hash(&mut h);
+                            (pr.subtype.data1, pr.subtype.data2, pr.subtype.data3, pr.subtype.data4).hash(&mut h);
+                        }
+                        None => false.hash(&mut h),
+                    }
+                    match &i.keyframes {
+                        Some(k) => {
+                            true.hash(&mut h);
+                            (k.len(), k.first(), k.last()).hash(&mut h);
+                        }
+                        None => false.hash(&mut h),
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
     /// Forma del lienzo (ancho, alto): la proporción elegida o la del primer clip.
     pub(super) fn canvas_shape(&self) -> (f32, f32) {
         let first = self.edit().first_video().and_then(|c| self.loader.probe(&c.path)).map_or((1920, 1080), |p| (p.width, p.height));
         let (w, h) = media::canvas_size(first, self.ratio, 0);
         (w as f32, h as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::media::{Curve, Probe};
+    use crate::editor::timeline::{Piece, Track, TrackKind};
+
+    fn same_plan(a: &ExportPlan, b: &ExportPlan) -> bool {
+        a.width == b.width
+            && a.height == b.height
+            && a.fps == b.fps
+            && a.bitrate == b.bitrate
+            && a.constant == b.constant
+            && a.copy == b.copy
+            && a.bytes == b.bytes
+            && a.seconds == b.seconds
+            && a.original == b.original
+            && a.low_quality == b.low_quality
+            && a.size_wont_fit == b.size_wont_fit
+    }
+
+    #[test]
+    fn cached_discord_estimate_matches_direct_and_follows_changes() {
+        let dir = std::env::temp_dir().join(format!("clippy-est-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        // 21 MiB: no entra en el tope de 20 MiB de Discord, sí en el de 50 MiB.
+        std::fs::File::create(&path).unwrap().set_len(21 * 1024 * 1024).unwrap();
+        let len = 50_000_000i64;
+        let mut app = EditorApp::new(eframe::egui::Context::default(), None);
+        #[cfg(feature = "devtools")]
+        app.wait_scan();
+        app.tracks = vec![Track::new(1, TrackKind::Video), Track::new(2, TrackKind::Audio)];
+        let base = Piece {
+            id: 10,
+            path: path.clone(),
+            start: 0,
+            len,
+            src_in: 0,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 1,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Even, Curve::Even),
+            frame: Frame::default(),
+        };
+        app.tracks[0].clips.push(base.clone());
+        app.tracks[1].clips.push(Piece { id: 11, ..base });
+        app.selected.insert(10);
+        app.loader.info.lock().unwrap().entry(path.clone()).or_default().probe = Some(Probe {
+            duration: len,
+            width: 1920,
+            height: 1080,
+            frame_rate: (60, 1),
+            subtype: windows::core::GUID::zeroed(),
+            seq: Vec::new(),
+            audio: Some((windows::core::GUID::zeroed(), 48000, 2)),
+        });
+        let check = |app: &mut EditorApp| -> (ExportPlan, bool) {
+            let direct = app.discord_copy_estimate();
+            let cached = app.discord_estimate_cached();
+            match (direct, cached) {
+                (Some((a, ea)), Some((b, eb))) => {
+                    assert_eq!(ea, eb, "mismo veredicto");
+                    assert!(same_plan(&a, &b), "la caché dio distinto que el cálculo directo");
+                    (b, eb)
+                }
+                (None, None) => panic!("sin estimación en el caso de prueba"),
+                (a, b) => panic!("la caché dio distinto que el cálculo directo: {} vs {}", a.is_some(), b.is_some()),
+            }
+        };
+
+        // Con 20 MiB el archivo de 21 MiB no entra y se estima «Por tamaño» (renderizado).
+        app.discord_copy_limit_mb = 20;
+        let (p20, e20) = check(&mut app);
+        assert!(!e20);
+        assert_eq!(p20.copy, Some(false));
+        // Con 50 MiB entra intacto y se copia tal cual.
+        app.discord_copy_limit_mb = 50;
+        let (p50, e50) = check(&mut app);
+        assert!(e50);
+        assert_eq!(p50.copy, Some(true));
+        assert_eq!(p50.bytes as u64, 21 * 1024 * 1024);
+        assert!(!same_plan(&p20, &p50), "cambiar el límite tiene que cambiar el plan");
+        // Sin cambios, la caché sirve el mismo plan y no cambia la firma.
+        let sig = app.discord_est_cache.as_ref().unwrap().0;
+        let (p50b, _) = check(&mut app);
+        assert_eq!(sig, app.discord_est_cache.as_ref().unwrap().0);
+        assert!(same_plan(&p50, &p50b));
+
+        // Cambiar la selección (uno solo → toda la línea) recalcula y da otro plan.
+        app.selected.clear();
+        let (pm, _) = check(&mut app);
+        assert_eq!(pm.copy, None, "sin fotogramas clave todavía no se sabe si se copia");
+        assert!(!same_plan(&p50, &pm), "cambiar la selección tiene que cambiar el plan");
+
+        // Cambiar la proporción del lienzo cambia el tamaño/bitrate estimado.
+        app.ratio = Some((9, 16));
+        let (pr, _) = check(&mut app);
+        assert!(!same_plan(&pm, &pr), "cambiar la proporción tiene que cambiar el plan");
+        app.ratio = None;
+
+        // Llegan los fotogramas clave del fondo: el plan pasa de «no se sabe» a copiar.
+        app.loader.info.lock().unwrap().entry(path).or_default().keyframes = Some(vec![0]);
+        let (pk, _) = check(&mut app);
+        assert_eq!(pk.copy, Some(true));
+        assert!(!same_plan(&pm, &pk), "la llegada de keyframes tiene que cambiar el plan");
+
+        // Un aviso de escaneo (p. ej. del vigilante) cambia la firma: se vuelve a calcular.
+        let sig = app.discord_est_cache.as_ref().unwrap().0;
+        app.scan_gen += 1;
+        let (ps, _) = check(&mut app);
+        assert_ne!(sig, app.discord_est_cache.as_ref().unwrap().0);
+        assert!(same_plan(&pk, &ps));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

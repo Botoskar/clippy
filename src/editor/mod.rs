@@ -47,7 +47,7 @@ use prefs::Prefs;
 use player::Clock;
 use playback::{Layer, Voice};
 use timeline::{Snapshot, Track, TrackKind};
-use export::{ExportDialog, ExportJob};
+use export::{ExportDialog, ExportJob, ExportPlan};
 use panels::{Drag, Menu};
 use browser::{Browser, ScanJob};
 use media::Overlay;
@@ -134,6 +134,9 @@ struct EditorApp {
     ratio: Option<media::Ratio>,
     /// Cámara de la segunda pantalla (el `.cam.mp4` del clip principal), si hay y se muestra algo.
     cam: Option<Overlay>,
+    /// Si alguna pieza de video tiene su `.cam.mp4` al lado (ver `has_cam`): se calcula una vez y se
+    /// olvida cuando cambia la línea o se pide un escaneo (vigilante de la carpeta de clips incluido).
+    has_cam_cache: Option<bool>,
     /// Reproductor del `.cam.mp4` (su archivo) y el gen del último cuadro publicado.
     cam_voice: Option<(PathBuf, player::Player)>,
     /// Última búsqueda de la cámara: la pieza activa y el instante de su archivo.
@@ -201,6 +204,9 @@ struct EditorApp {
     /// Ventana de la tuerca abierta, y en qué pestaña.
     help: Option<HelpTab>,
     export_dlg: Option<ExportDialog>,
+    /// Última estimación de «Copiar para Discord» del panel con la firma de lo que dependía
+    /// (ver `discord_estimate_cached`): se recalcula sólo cuando algo de eso cambió.
+    discord_est_cache: Option<(u64, Option<(ExportPlan, bool)>)>,
     /// Cuándo guardar la edición en session.json (hay un cambio sin guardar).
     save_at: Option<Instant>,
     confirm_close: bool,
@@ -235,6 +241,17 @@ impl eframe::App for EditorApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
+    }
+}
+
+impl EditorApp {
+    /// Un cuadro completo de la ventana del editor (sin el `Frame` de eframe, para poder correrlo sin ventana).
+    pub(in crate::editor) fn update_ui(&mut self, ctx: &egui::Context) {
         maximize_once(ctx, &mut self.maximized, &Window::Editor.title());
         appearance::sync_system_theme(ctx, &self.ui, &mut self.system_theme_sig);
         self.poll_recorder();
@@ -386,10 +403,6 @@ impl eframe::App for EditorApp {
         self.close_guard(ctx);
         self.drop_files(ctx);
     }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_session();
-    }
 }
 
 impl EditorApp {
@@ -483,6 +496,7 @@ impl EditorApp {
             shown: Vec::new(),
             layers: Vec::new(),
             cam: None,
+            has_cam_cache: None,
             cam_voice: None,
             cam_seeked: None,
             cam_error: None,
@@ -513,6 +527,7 @@ impl EditorApp {
             maximized: false,
             help: None,
             export_dlg: None,
+            discord_est_cache: None,
             save_at: None,
             confirm_close: false,
             allow_close: false,

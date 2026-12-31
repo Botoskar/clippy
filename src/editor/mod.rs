@@ -23,7 +23,7 @@ mod timeline;
 #[cfg(feature = "devtools")]
 pub mod devtools;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -190,7 +190,7 @@ struct EditorApp {
     /// Lo que se tocó con el clic derecho en la línea de tiempo.
     menu: Menu,
     /// Recién soltado un clip en otro lugar: cuándo y cuántos px le faltan a cada pieza para llegar.
-    settle: Option<(f64, Vec<(u64, f32)>)>,
+    settle: Option<(f64, HashMap<u64, f32>)>,
 
     job: Option<ExportJob>,
     discord_job: Option<DiscordUploadJob>,

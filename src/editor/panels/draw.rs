@@ -73,6 +73,11 @@ fn rounded_image(painter: &egui::Painter, tex: egui::TextureId, tile: Rect, r: R
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, (a, b): (f32, f32), row: Rect, video: bool, pps: f32, selected: bool, alpha: f32, xfade: (i64, i64)) -> Vec<usize> {
     let r = Rect::from_x_y_ranges(body(painter.ctx(), (a, b)), row.y_range());
+    // Culling: una pieza que no se ve en el viewport no gasta fondo, miniaturas, onda, rótulo ni borde.
+    // Un margen chico cubre el subpíxel y los bordes de las agarraderas.
+    if !r.intersects(painter.clip_rect().expand(4.0)) {
+        return Vec::new();
+    }
     painter.rect_filled(r, PIECE_R, (if video { track_video() } else { track_audio() }).gamma_multiply(alpha));
     let mut missing = Vec::new();
     if video {
@@ -144,6 +149,10 @@ pub(super) fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&libra
 
 /// Agarraderas de los bordes de una pieza elegida, dentro de `r`.
 pub(super) fn draw_grips(painter: &egui::Painter, r: Rect) {
+    // Culling: si no se ven, no se dibujan.
+    if !r.intersects(painter.clip_rect().expand(4.0)) {
+        return;
+    }
     for x in [r.left() + 3.0, r.right() - 3.0] {
         let h = Rect::from_center_size(Pos2::new(x, r.center().y), egui::vec2(6.0, r.height()));
         painter.rect_filled(h, 3.0, WHITE);
@@ -166,6 +175,10 @@ pub(super) fn corner_squares((cin, cout): (f32, f32), r: Rect) -> [Rect; 2] {
 
 /// Agarraderas de las esquinas de arriba de una pieza (x de cada una), dentro de `r`.
 pub(super) fn draw_corners(painter: &egui::Painter, corners: (f32, f32), r: Rect) {
+    // Culling: si no se ven, no se dibujan.
+    if !r.intersects(painter.clip_rect().expand(4.0)) {
+        return;
+    }
     for h in corner_squares(corners, r) {
         painter.rect_filled(h, 2.0, WHITE);
         painter.rect_stroke(h, 2.0, Stroke::new(1.0_f32, BLACK));

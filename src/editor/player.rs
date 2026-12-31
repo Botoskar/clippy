@@ -26,6 +26,15 @@ const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Si el destino está adelante dentro de este margen, se decodifica sin re-seek.
 const SAME_GOP_MAX_AHEAD: i64 = 6_000_000;
 
+/// Coeficientes de la conversión BT.709 en 1/65536 (rango limitado): R = 1.164·Y + 1.793·V,
+/// G = 1.164·Y − 0.213·U − 0.533·V, B = 1.164·Y + 2.112·U. Única fuente de verdad: los usan
+/// el camino escalar, el AVX2 y las expectativas de los tests.
+const NV12_KY: i32 = 76289;
+const NV12_KRV: i32 = 117486;
+const NV12_KGU: i32 = -13977;
+const NV12_KGV: i32 = -34924;
+const NV12_KBU: i32 = 138439;
+
 /// Reloj de reproducción compartido (100 ns): si avanza, desde dónde y cuándo, y a qué velocidad (1 = normal).
 pub struct Clock(Mutex<(bool, Instant, i64, f64)>);
 
@@ -533,20 +542,29 @@ unsafe fn reported_or_default(r: &IMFSourceReader, default: u32) -> i32 {
 /// (`+ 1<<15` antes del `>>16`): Y=16 sale negro exacto (0) y el blanco Y=235 sale 255. La salida
 /// NV12 del decodificador se convierte acá, unas 8 veces más rápido que la conversión por software
 /// de Media Foundation. Un clip full-range (raro) se vería con un poco más de contraste.
-/// Requiere `pitch > 0` (top-down): NV12 en MF nunca llega con pitch negativo, y `configure` lo
-/// valida antes de aceptar NV12.
+///
+/// PRECONDICIONES (en `debug_assert`; el aviso de build las garantiza y `configure` valida NV12):
+/// `pitch > 0` (top-down) y `pitch >= w` (NV12 en MF nunca llega con pitch negativo ni menor al
+/// ancho), y `base` apunta a un plano NV12 contiguo de `pitch * h * 3/2` bytes (`out` debe tener
+/// al menos `w * h` píxeles, con `assert` barato por cuadro: si es corto, paniquea en vez de
+/// escribir fuera del slice).
+///
 /// Con AVX2 procesa 4 columnas de croma (8×2 píxeles) por iteración; sin AVX2, escalar. Ambos
 /// caminos producen píxeles bit a bit idénticos.
 fn nv12_to_rgb(base: *const u8, pitch: i32, w: usize, h: usize, out: &mut [egui::Color32]) {
+    assert!(out.len() >= w * h, "out corto: {}/{w}*{h}", out.len());
+    debug_assert!(pitch > 0, "pitch NV12 inválido ({pitch})");
+    debug_assert!(pitch >= w as i32, "pitch {pitch} < ancho {w}");
+    #[cfg(target_arch = "x86_64")]
     if w >= 8 && std::arch::is_x86_feature_detected!("avx2") {
         // SEGURIDAD: `base` apunta a un plano NV12 contiguo de `pitch * h * 3/2` bytes que
         // `to_image` ya obtuvo con Lock2D/Lock (el llamador valida pitch > 0). En el loop se lee
         // hasta `cx * 2 + 7 <= w - 1` en cada fila Y/UV y se escribe hasta
-        // `(cy * 2 * w + cx * 2 + 7) * 4 + 3 <= w * h * 4 - 1` de `out`.
+        // `(cy * 2 * w + cx * 2 + 7) * 4 + 3 <= w * h * 4 - 1` de `out` (assert de arriba).
         unsafe { nv12_to_rgb_avx2(base, pitch, w, h, out) };
-    } else {
-        nv12_to_rgb_scalar(base, pitch, w, h, out);
+        return;
     }
+    nv12_to_rgb_scalar(base, pitch, w, h, out);
 }
 
 /// Camino escalar de referencia: misma matemática, un bloque 2×2 por vez.
@@ -588,14 +606,14 @@ unsafe fn nv12_block(
     for cx in cols {
         let u = *uv_row.add(cx * 2) as i32 - 128;
         let v = *uv_row.add(cx * 2 + 1) as i32 - 128;
-        let rv = 117486 * v;
-        let gu = -13977 * u;
-        let gv = -34924 * v;
-        let bu = 138439 * u;
-        let ya = (*y_row0.add(cx * 2) as i32 - 16) * 76289;
-        let yb = (*y_row0.add(cx * 2 + 1) as i32 - 16) * 76289;
-        let yc = (*y_row1.add(cx * 2) as i32 - 16) * 76289;
-        let yd = (*y_row1.add(cx * 2 + 1) as i32 - 16) * 76289;
+        let rv = NV12_KRV * v;
+        let gu = NV12_KGU * u;
+        let gv = NV12_KGV * v;
+        let bu = NV12_KBU * u;
+        let ya = (*y_row0.add(cx * 2) as i32 - 16) * NV12_KY;
+        let yb = (*y_row0.add(cx * 2 + 1) as i32 - 16) * NV12_KY;
+        let yc = (*y_row1.add(cx * 2) as i32 - 16) * NV12_KY;
+        let yd = (*y_row1.add(cx * 2 + 1) as i32 - 16) * NV12_KY;
         // El 32768 (`1<<15`) antes del `>>16` redondea al más cercano: sin él, Y=235 con
         // croma neutra truncaba a 254 en vez del blanco 255.
         let rgb = |y: i32| {
@@ -617,17 +635,18 @@ unsafe fn nv12_block(
 /// saturación de `packs_epi32` + `packus_epi16` equivale al clamp 0..255 escalar: la salida es
 /// bit a bit idéntica al camino escalar (lo verifican los tests). Las columnas de croma que no
 /// completan un grupo de 4 quedan para `nv12_block`.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn nv12_to_rgb_avx2(base: *const u8, pitch: i32, w: usize, h: usize, out: &mut [egui::Color32]) {
     use std::arch::x86_64::*;
     let pitch = pitch as isize;
     let uv_base = base.offset(pitch * h as isize);
     let out_px = out.as_mut_ptr() as *mut u8; // cada Color32 son 4 bytes [r, g, b, a]
-    let ky = _mm256_set1_epi32(76289);
-    let krv = _mm256_set1_epi32(117486);
-    let kgu = _mm256_set1_epi32(-13977);
-    let kgv = _mm256_set1_epi32(-34924);
-    let kbu = _mm256_set1_epi32(138439);
+    let ky = _mm256_set1_epi32(NV12_KY);
+    let krv = _mm256_set1_epi32(NV12_KRV);
+    let kgu = _mm256_set1_epi32(NV12_KGU);
+    let kgv = _mm256_set1_epi32(NV12_KGV);
+    let kbu = _mm256_set1_epi32(NV12_KBU);
     let bias = _mm256_set1_epi32(32768);
     let sub16 = _mm256_set1_epi32(16);
     let sub128 = _mm256_set1_epi32(128);
@@ -1185,34 +1204,44 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn nv12_to_rgb_simd_matches_scalar_bitwise() {
         // El camino AVX2 (o el que elija el dispatch) tiene que dar exactamente los mismos
-        // píxeles que el escalar: tamaños con y sin cola (w/2 % 4), pitch con padding y datos
-        // aleatorios que cubren todo el rango de Y y croma.
+        // píxeles que el escalar: tamaños con y sin cola (w/2 % 4), pitch con padding, entrada
+        // desalineada (base con offset 1) y salida desalineada (slice con offset 1).
         if !std::arch::is_x86_feature_detected!("avx2") {
-            return; // sin AVX2 el dispatch ya es el escalar; nada que comparar
+            eprintln!("sin AVX2: el dispatch ya es el escalar, este test no cubre el camino SIMD");
+            return;
         }
-        let sizes = [(1920usize, 1080usize), (64, 10), (66, 22), (34, 12), (8, 2), (10, 4), (30, 6)];
+        // 12×4 y 20×6 dejan cola de croma w/2 % 4 == 2; los demás 0 o 3.
+        let sizes = [(1920usize, 1080usize), (64, 10), (66, 22), (34, 12), (20, 6), (12, 4), (8, 2), (10, 4), (30, 6)];
         for (w, h) in sizes {
             for padded in [w as i32, (w + 64) as i32] {
-                let mut buf = vec![0u8; padded as usize * h * 3 / 2];
-                for i in 0..buf.len() {
-                    buf[i] = (i as u64 * 2654435761 >> 33) as u8; // pseudo-aleatorio determinista
+                // Entrada desalineada: el mismo plano con 1 byte de offset delante.
+                let tight = padded as usize * h * 3 / 2;
+                let mut buf = vec![0u8; tight + 1];
+                for i in 0..tight {
+                    buf[i + 1] = (i as u64 * 2654435761 >> 33) as u8; // pseudo-aleatorio determinista
                 }
-                let mut simd = vec![egui::Color32::BLACK; w * h];
+                let base = unsafe { buf.as_ptr().add(1) };
+                // Salida desalineada: slice de Color32 que arranca 1 elemento después.
+                let mut out_pad = vec![egui::Color32::BLACK; w * h + 1];
                 let mut scalar = vec![egui::Color32::BLACK; w * h];
-                nv12_to_rgb(buf.as_ptr(), padded, w, h, &mut simd);
-                nv12_to_rgb_scalar(buf.as_ptr(), padded, w, h, &mut scalar);
-                assert_eq!(simd, scalar, "mismatch {w}x{h} pitch {padded}");
+                nv12_to_rgb(base, padded, w, h, &mut out_pad[1..]);
+                nv12_to_rgb_scalar(base, padded, w, h, &mut scalar);
+                assert_eq!(&out_pad[1..], &scalar[..], "mismatch {w}x{h} pitch {padded}");
             }
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn nv12_to_rgb_simd_extremes_match_scalar() {
-        // Extremos de luma y croma: Y=16/235/0/255, U y V en 0 y 255 (saturación con clamp).
+        // Extremos de luma y croma: Y=16/235/0/255 y todas las combinaciones de U/V en
+        // 0/128/244/255 (244 y 255 saturan por un lado, 0 por el otro, 128 es croma neutra).
         if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("sin AVX2: el dispatch ya es el escalar, este test no cubre el camino SIMD");
             return;
         }
         let (w, h) = (1920usize, 8usize);
@@ -1223,8 +1252,12 @@ mod tests {
                 *px = ys[(x + y) % ys.len()];
             }
         }
-        for (i, b) in buf[w * h..].iter_mut().enumerate() {
-            *b = if i % 2 == 0 { (i as u8) % 2 * 255 } else { 128 };
+        // Pares (u, v) que recorren las combinaciones de extremos de croma.
+        let uvs = [(0u8, 0u8), (0, 128), (0, 255), (128, 0), (128, 255), (244, 0), (244, 128), (244, 255), (255, 0), (255, 128), (255, 255)];
+        for (i, pair) in buf[w * h..].chunks_mut(2).enumerate() {
+            let (u, v) = uvs[i % uvs.len()];
+            pair[0] = u;
+            pair[1] = v;
         }
         let mut simd = vec![egui::Color32::BLACK; w * h];
         let mut scalar = vec![egui::Color32::BLACK; w * h];
@@ -1233,6 +1266,7 @@ mod tests {
         assert_eq!(simd, scalar);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "bench de tiempos: cargo test --release -- --ignored --nocapture nv12_bench"]
     fn nv12_bench_scalar_vs_simd() {
@@ -1246,21 +1280,30 @@ mod tests {
             for i in 0..buf.len() {
                 buf[i] = (i as u64 * 2654435761 >> 33) as u8;
             }
-            let mut out = vec![egui::Color32::BLACK; w * h];
-            for (name, f) in
-                [("escalar", 0u8), ("dispatch", 1)].map(|(name, k)| {
-                    (name, k)
-                })
-            {
-                let f = f;
-                let t0 = std::time::Instant::now();
+            // black_box por iteración sobre entrada y salida para que LLVM no elimine trabajo.
+            for (name, run) in [
+                ("escalar", 0u8),
+                ("dispatch", 1),
+            ] {
                 let reps = if h > 1080 { 30 } else { 100 };
-                for _ in 0..reps {
-                    if f == 0 {
-                        nv12_to_rgb_scalar(buf.as_ptr(), pitch, w, h, &mut out);
+                let mut out = vec![egui::Color32::BLACK; w * h];
+                // Warm-up: 3 iteraciones fuera del cronómetro (cachés y predicción tibias).
+                for _ in 0..3 {
+                    if run == 0 {
+                        nv12_to_rgb_scalar(std::hint::black_box(buf.as_ptr()), pitch, w, h, &mut out);
                     } else {
-                        nv12_to_rgb(buf.as_ptr(), pitch, w, h, &mut out);
+                        nv12_to_rgb(std::hint::black_box(buf.as_ptr()), pitch, w, h, &mut out);
                     }
+                    std::hint::black_box(&out);
+                }
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    if run == 0 {
+                        nv12_to_rgb_scalar(std::hint::black_box(buf.as_ptr()), pitch, w, h, &mut out);
+                    } else {
+                        nv12_to_rgb(std::hint::black_box(buf.as_ptr()), pitch, w, h, &mut out);
+                    }
+                    std::hint::black_box(&out);
                 }
                 std::hint::black_box(&out);
                 println!(

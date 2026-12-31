@@ -501,7 +501,7 @@ fn session(
     let feed_every = if fps >= 120 { FEED_EVERY_ALTA } else { FEED_EVERY };
     // Imágenes convertidas que se reservan en la placa. El encoder de la placa retiene algunas en su cola y necesita
     // margen; el de procesador copia cada una al recibirla, así que alcanza con las que esperan en la fila.
-    let pool = if enc.device() == Device::Cpu { 4 } else { 12 };
+    let pool = if enc.device() == Device::Cpu { 4 } else { 16 };
     *untested = Some((w, h));
     // Prueba (CLIPPY_TEST_ALIGN16): un encoder que, como Quick Sync, falla en el primer cuadro si el tamaño no
     // es múltiplo de 16.

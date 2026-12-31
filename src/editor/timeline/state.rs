@@ -346,6 +346,7 @@ mod tests {
     fn test_app() -> EditorApp {
         let mut app = EditorApp::new(egui::Context::default(), None);
         // Sin esto, el escaneo de fondo queda volando al terminar el test (y el catálogo cambia debajo).
+        #[cfg(feature = "devtools")]
         app.wait_scan();
         app
     }

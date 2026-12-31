@@ -104,6 +104,12 @@ struct EditorApp {
     assets: Vec<Asset>,
     /// Catálogo completo (`scan_library`) para la vista Biblioteca.
     catalog: Vec<Asset>,
+    /// Vista derivada del catálogo (filtro + orden + agrupación + contadores por carpeta), cacheada.
+    catalog_view: Option<browser::CatalogView>,
+    /// Versión del catálogo: sube en cada escaneo (invalida la vista cacheada).
+    catalog_gen: u64,
+    /// Versión de los favoritos (invalida la vista cacheada).
+    favorites_gen: u64,
     /// Exportaciones en la carpeta de salida (vista Salida).
     outbox_assets: Vec<Asset>,
     scan_due: bool,
@@ -424,6 +430,7 @@ impl EditorApp {
             self.favorites.insert(key);
         }
         library::save_favorites(&self.favorites);
+        self.favorites_gen += 1;
     }
 
     pub(super) fn is_favorite(&self, path: &std::path::Path) -> bool {
@@ -448,6 +455,9 @@ impl EditorApp {
             prefs: Prefs::load(),
             assets: Vec::new(),
             catalog: Vec::new(),
+            catalog_view: None,
+            catalog_gen: 0,
+            favorites_gen: 0,
             outbox_assets: Vec::new(),
             scan_due: false,
             last_scan: None,
@@ -522,10 +532,10 @@ impl EditorApp {
             prev_view: shell::View::Library,
         };
         app.start_async_scan();
-        // El watcher nace con el aviso de "cambió algo" (su primera mirada); se lo come: el scan de fondo
-        // ya deja la biblioteca como está, y el primer cuadro no tiene que releer nada. Un cambio real
+        // El watcher nace con el aviso inicial de "cambió algo" (su primera mirada); se lo come: el scan de
+        // fondo ya deja la biblioteca como está, y el primer cuadro no tiene que releer nada. Un cambio real
         // de acá en más llega como otro aviso (y hace que el resultado en vuelo se descarte y re-lea).
-        app.watcher.take_changed();
+        app.watcher.take_event();
         let notice = app.restore_session();
         #[cfg(feature = "devtools")]
         app.load_test_timeline();

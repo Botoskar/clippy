@@ -1,8 +1,5 @@
 //! Vista Biblioteca completa: sidebar de filtros, grilla central e inspector del clip elegido.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
-
 use eframe::egui::{self, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::i18n::{tr, trf};
@@ -110,13 +107,6 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.finish_library_actions(actions);
 }
 
-fn on_timeline_paths(app: &EditorApp) -> HashSet<PathBuf> {
-    app.tracks
-        .iter()
-        .flat_map(|t| t.clips.iter().map(|p| p.path.clone()))
-        .collect()
-}
-
 fn sidebar_label(label: &str, count: usize) -> String {
     if count == 0 {
         label.to_string()
@@ -126,8 +116,10 @@ fn sidebar_label(label: &str, count: usize) -> String {
 }
 
 fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
-    let on_tl = on_timeline_paths(app);
-    let (c_all, c_ed, c_imp, c_fav) = library::lib_filter_counts(&app.catalog, &on_tl, &app.favorites);
+    // Contadores del sidebar y por carpeta, ambos cacheados en la vista (se recalculan solo si cambia la
+    // clave: catálogo, favoritos, línea de tiempo, filtro, búsqueda u orden). Antes se recorría el catálogo
+    // entero y se clonaban TODAS las rutas de la línea de tiempo en cada cuadro.
+    let (c_all, c_ed, c_imp, c_fav) = app.catalog_view().filter_counts;
     // Contadores por carpeta de la vista cacheada (si no, serían O(catálogo) por carpeta y por cuadro).
     let folder_counts = app.catalog_view().folder_counts.clone();
     // El pie queda siempre visible y con aire abajo; el resto de la columna se desplaza arriba.

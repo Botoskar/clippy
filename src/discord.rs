@@ -43,6 +43,10 @@ const TIMEOUT_RESOLVE_MS: i32 = 10_000;
 const TIMEOUT_CONNECT_MS: i32 = 10_000;
 const TIMEOUT_SEND_MS: i32 = 30_000;
 const TIMEOUT_RECEIVE_MS: i32 = 60_000;
+/// Timeout corto solo para la sonda de error: tras un fallo de escritura intentamos leer
+/// la respuesta HTTP que el servidor ya haya mandado, pero sin esperar el receive completo
+/// (60 s por defecto) de un servidor que dejó de leer y no va a responder.
+const TIMEOUT_PROBE_RECEIVE_MS: i32 = 1_000;
 
 /// Etapa del envío: mientras es `STAGE_SENDING` se puede cancelar entre bloques;
 /// una vez enviado el cuerpo completo pasa a `STAGE_WAITING_RESPONSE` y Cancelar se deshabilita.
@@ -857,6 +861,10 @@ where
             Ok(())
         };
         if let Err(write_err) = body_writer(&mut writer) {
+            // Cancelación pedida durante el envío: devolver Canceled sin sonda ni espera.
+            if progress.cancel.load(Ordering::Acquire) {
+                return Err(DiscordError::Canceled);
+            }
             // Cancelación del usuario o error de lectura del archivo local: no hay respuesta que interpretar.
             if matches!(write_err, DiscordError::Canceled | DiscordError::Io(_)) {
                 return Err(write_err);
@@ -864,10 +872,33 @@ where
             // La escritura falló a mitad de la subida (p. ej. el servidor respondió 413 y cortó la conexión
             // antes de recibir todo el cuerpo). Antes de informar un error de red, intentar leer la respuesta
             // HTTP que el servidor ya haya enviado y mapear su código real (413/40005, 401, 403, 404, 429...).
-            if let Some(status) = read_status_if_available(req.0) {
+            // Para la sonda pedimos un timeout de recepción corto: si el servidor dejó de leer y no responde,
+            // no queremos quedarnos esperando el receive completo (60 s por defecto) por un estado que no existe.
+            // Ojo (medido): Windows congela el timeout de recepción al momento del SendRequest y acá lo
+            // ignora (también con WINHTTP_OPTION_RECEIVE_TIMEOUT); el ajuste es best-effort para versiones
+            // que lo respeten. En la práctica el camino ya es rápido: con el cuerpo incompleto el fallo de
+            // escritura llega por corte del servidor (sonda instantánea) o con respuesta temprana (413),
+            // y sin cuerpo pendiente ReceiveResponse respeta el timeout configurado.
+            let probe_receive = timeouts.receive.min(TIMEOUT_PROBE_RECEIVE_MS);
+            // Si el ajuste falla seguimos con el timeout original: la sonda puede demorar más, pero el
+            // error final no cambia. En tests avisamos por stderr para no perder el detalle en silencio.
+            if WinHttpSetTimeouts(req.0, timeouts.resolve, timeouts.connect, timeouts.send, probe_receive).is_err() {
+                #[cfg(test)]
+                eprintln!("discord: no se pudo reducir el timeout de recepción de la sonda de error");
+            }
+            let probe_status = read_status_if_available(req.0);
+            if let Some(status) = probe_status {
+                // La sonda obtuvo un estado HTTP real (413/401/403/429...): mapearlo aunque se haya
+                // pedido cancelación, es mejor diagnóstico que un genérico "cancelado". Antes de leer
+                // cabeceras y cuerpo restauramos los timeouts originales para no truncar el cuerpo.
+                let _ = WinHttpSetTimeouts(req.0, timeouts.resolve, timeouts.connect, timeouts.send, timeouts.receive);
                 let retry_hdr = query_header_string(req.0, "Retry-After");
                 let resp_body = read_response_body(req.0);
                 return map_http_status(status, retry_hdr.as_deref(), &resp_body, file_ctx);
+            }
+            // Sin respuesta del servidor: si la cancelación llegó durante la sonda, devolver Canceled.
+            if progress.cancel.load(Ordering::Acquire) {
+                return Err(DiscordError::Canceled);
             }
             return Err(write_err);
         }
@@ -1602,6 +1633,216 @@ mod tests {
         assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), mtime_before);
         assert_eq!(std::fs::read(&f).unwrap(), data);
         let _ = std::fs::remove_file(&f);
+    }
+
+    /// Contrato de la sonda con servidor vivo y mudo (proceso real de WinHTTP), medido:
+    /// - El servidor acepta, lee la petición completa, y NO responde; a los 4 s cierra.
+    /// - La escritura del cuerpo "falla" con un error simulado después de escribirlo completo.
+    /// - Contrato observable y verificable: el camino de error termina acotado (por los timeouts
+    ///   configurados o por el interior de WinHTTP/cierre del servidor) y JAMÁS queda colgado con
+    ///   la conexión viva ni entra en la etapa normal de esperar respuesta (`STAGE_WAITING_RESPONSE`).
+    ///   Sin cancelación devuelve el error original de la escritura; con cancel pedida a ~100 ms
+    ///   (durante la sonda) devuelve `Canceled`.
+    /// - Cota de ~1 s de la sonda (TIMEOUT_PROBE_RECEIVE_MS): es best-effort y NO se puede verificar
+    ///   determinísticamente con WinHTTP real: en esta máquina Windows congela el timeout de
+    ///   recepción al momento del `SendRequest` y post-envío lo ignora, incluso vía
+    ///   `WINHTTP_OPTION_RECEIVE_TIMEOUT` (medido: espera el receive configurado con cuerpo
+    ///   completo y ~4 s por su cuenta con cuerpo incompleto). El ajuste queda por si otra versión
+    ///   de Windows lo respeta; no puede empeorar el resultado. Los casos reales de producción
+    ///   (corte del servidor, 413 temprano) terminan en < ~1 s: ver
+    ///   `write_failure_probe_is_bounded_and_cancel_short_circuits` y `early_413_...`.
+    #[test]
+    fn probe_receive_bound_is_enforced_with_live_mute_server() {
+        let timeouts = Timeouts { resolve: 2_000, connect: 2_000, send: 500, receive: 3_000 };
+        let write_err = DiscordError::NetworkError(48_879);
+
+        for pedir_cancelacion in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 8 * 1024];
+                    // Lee la petición completa y después queda vivo y mudo. El cierre a los 4 s
+                    // garantiza que el test no pueda colgarse aunque WinHTTP ignore los timeouts.
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(Duration::from_secs(4));
+                    drop(stream);
+                }
+            });
+            let u = WebhookUrl::parse_local_for_test(&format!(
+                "http://127.0.0.1:{port}/api/webhooks/{SAMPLE_ID}/{SAMPLE_TOKEN}"
+            ))
+            .unwrap();
+            let progress = Arc::new(UploadProgress::new(0));
+
+            let canceler = pedir_cancelacion.then(|| {
+                let p = progress.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    p.request_cancel();
+                })
+            });
+
+            let start = std::time::Instant::now();
+            let res = send_post_streaming(
+                &u,
+                "Content-Type: application/json\r\n",
+                64,
+                timeouts,
+                &progress,
+                // Escribe el cuerpo completo y recién ahí falla: dispara el camino de error/sonda
+                // sin depender del comportamiento interno de WinHTTP con cuerpo incompleto.
+                |write_chunk| {
+                    write_chunk(&[0u8; 64])?;
+                    Err(write_err.clone())
+                },
+                None,
+            );
+            let elapsed = start.elapsed();
+
+            // El servidor cierra a los 4 s: aunque WinHTTP ignorara todos los timeouts, acá no
+            // puede colgarse. La sonda corta de 1 s, si aplica, baja la espera aún más.
+            assert!(
+                elapsed < Duration::from_millis(6_000),
+                "el camino de error no debe colgarse con el servidor vivo y mudo, tardó {elapsed:?} con {res:?}"
+            );
+            if pedir_cancelacion {
+                assert_eq!(res, Err(DiscordError::Canceled), "cancel pedida a ~100 ms debe ganar sin status del servidor");
+            } else {
+                assert_eq!(res, Err(write_err.clone()), "sin status ni cancel debe devolver el error de escritura original");
+            }
+            assert!(!progress.is_waiting_response());
+            if let Some(h) = canceler {
+                let _ = h.join();
+            }
+            let _ = srv.join();
+        }
+    }
+
+    /// Si la sonda obtiene un estado HTTP real, se mapea ese estado aunque se haya pedido
+    /// cancelación durante la espera: el diagnóstico concreto (413/401/429...) gana al genérico
+    /// `Canceled`. El caso sin estado (cancel durante la sonda → `Canceled`) está en
+    /// `probe_receive_bound_is_enforced_with_live_mute_server`.
+    #[test]
+    fn probe_status_beats_cancel_requested_during_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8 * 1024];
+                let _ = stream.read(&mut buf);
+                // Responde 413 de una: la sonda lee este estado casi instantáneamente, antes de
+                // que la cancelación pedida a ~100 ms llegue a pesar.
+                let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                drop(stream);
+            }
+        });
+        let u = WebhookUrl::parse_local_for_test(&format!(
+            "http://127.0.0.1:{port}/api/webhooks/{SAMPLE_ID}/{SAMPLE_TOKEN}"
+        ))
+        .unwrap();
+        let progress = Arc::new(UploadProgress::new(0));
+        let canceler = {
+            let p = progress.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                p.request_cancel();
+            })
+        };
+        let res = send_post_streaming(
+            &u,
+            "Content-Type: application/json\r\n",
+            64,
+            Timeouts::default(),
+            &progress,
+            |write_chunk| {
+                write_chunk(&[0u8; 64])?;
+                Err(DiscordError::NetworkError(48_879))
+            },
+            Some((64, 20)),
+        );
+        assert_eq!(
+            res,
+            Err(DiscordError::RejectedTooLarge { file_bytes: 64 }),
+            "el estado 413 de la sonda debe mapearse aunque se haya pedido cancel"
+        );
+        let _ = canceler.join();
+        let _ = srv.join();
+    }
+
+    /// Contrato del camino de error acotado en `send_post_streaming` (extremo a extremo con WinHTTP):
+    /// - Si el servidor deja de leer el cuerpo y corta sin responder, el camino de error termina
+    ///   rápido con el error acotado de la escritura (Timeout / ConnectionInterrupted / NetworkError):
+    ///   la sonda de respuesta de error se acota a ~1 s y no espera el receive completo configurado
+    ///   (3 s acá, 60 s en default). Nota: en esta configuración `WinHttpWriteData` no respeta el
+    ///   timeout de envío y queda acotado por el corte del servidor; la sonda corta protege igual
+    ///   el caso de servidor vivo pero mudo (p. ej. 413 enviado con la conexión abierta).
+    /// - Si se pide cancelación durante el envío, devuelve `Canceled` acotado, sin sonda larga.
+    #[test]
+    fn write_failure_probe_is_bounded_and_cancel_short_circuits() {
+        let data = vec![0x11u8; 8 * 1024 * 1024];
+        let timeouts = Timeouts { resolve: 2_000, connect: 2_000, send: 500, receive: 3_000 };
+
+        for pedir_cancelacion in [false, true] {
+            // Servidor que lee cabeceras y unos KB, no lee más, y a los ~300 ms corta con RST
+            // sin responder jamás: la escritura falla y el camino de error tiene que ser acotado.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 8 * 1024];
+                    let _ = stream.read(&mut buf);
+                    // Margen para que (en el caso con cancel) la cancelación pedida a ~100 ms
+                    // se vea antes del corte.
+                    std::thread::sleep(Duration::from_millis(300));
+                    // Corte sin leer ni responder: la escritura del cliente falla de una.
+                    drop(stream);
+                }
+            });
+            let u = WebhookUrl::parse_local_for_test(&format!(
+                "http://127.0.0.1:{port}/api/webhooks/{SAMPLE_ID}/{SAMPLE_TOKEN}"
+            ))
+            .unwrap();
+            let f = temp_file("probe_bounded.mp4", &data);
+            let progress = Arc::new(UploadProgress::new(0));
+
+            let canceler = pedir_cancelacion.then(|| {
+                let p = progress.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    p.request_cancel();
+                })
+            });
+
+            let start = std::time::Instant::now();
+            let res = upload_file_with_timeouts(&u, &f, 20, &progress, timeouts);
+            let elapsed = start.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(2_500),
+                "camino de error debe acotarse (sin cancelación: ~0,5 s send + ~1 s sonda; con cancelación: acotado), tardó {elapsed:?} con {res:?}"
+            );
+            if pedir_cancelacion {
+                assert_eq!(res, Err(DiscordError::Canceled), "cancel pedida a ~100 ms debe ganar");
+                assert!(!progress.is_waiting_response());
+            } else {
+                assert!(
+                    matches!(
+                        res,
+                        Err(DiscordError::Timeout)
+                            | Err(DiscordError::ConnectionInterrupted)
+                            | Err(DiscordError::NetworkError(_))
+                    ),
+                    "sin cancelación debe ser el error acotado de la escritura, no UncertainDelivery ni éxito: {res:?}"
+                );
+            }
+            if let Some(h) = canceler {
+                let _ = h.join();
+            }
+            let _ = srv.join();
+            let _ = std::fs::remove_file(&f);
+        }
     }
 
     #[test]

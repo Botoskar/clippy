@@ -143,7 +143,6 @@ impl FromIterator<(u8, u8)> for Wave {
 }
 
 fn to_hex(v: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(v.len() * 2);
     for &b in v {
         s.push(HEX[(b >> 4) as usize] as char);
@@ -152,8 +151,38 @@ fn to_hex(v: &[u8]) -> String {
     s
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Tabla de 256 entradas: valor 0..15 si el byte es un dígito hex, 255 si no (acepta mayúsculas).
+const HEX_LUT: [u8; 256] = {
+    let mut t = [255u8; 256];
+    let mut i = 0;
+    while i < 16 {
+        let c = HEX[i];
+        t[c as usize] = i as u8;
+        t[c.to_ascii_uppercase() as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Decodifica hex con la tabla: sin `substring` ni `from_str_radix` por byte (la onda puede tener
+/// decenas de miles de caracteres y se decodifica dos veces por caché).
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let (pairs, resto) = b.as_chunks::<2>();
+    if !resto.is_empty() {
+        return None;
+    }
+    for &[hi, lo] in pairs {
+        let (hi, lo) = (HEX_LUT[hi as usize], HEX_LUT[lo as usize]);
+        if hi == 255 || lo == 255 {
+            return None;
+        }
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 fn cache_dir() -> PathBuf {
@@ -265,7 +294,86 @@ pub fn save(p: &Path, wave: &Wave, keyframes: &[i64]) {
 /// `cam_src` ya guardado para `p`, aunque la onda esté vacía o el archivo haya cambiado de sello.
 fn stored_cam_src(p: &Path) -> Option<i64> {
     let text = std::fs::read_to_string(cache_file(p)).ok()?;
-    serde_json::from_str::<Cached>(&text).ok()?.cam_src
+    extract_cam_src(&text)
+}
+
+/// Busca el campo `"cam_src"` en el texto y parsea el entero con reglas JSON estrictas, sin
+/// decodificar el JSON entero (la caché puede medir más de 100 KB y `save()` solo necesita este
+/// campo). Saltea strings (para no confundir la clave con texto dentro de un valor) y exige que el
+/// valor corte en `,` o `}`, así un JSON truncado o con basura no conserva nada.
+fn extract_cam_src(text: &str) -> Option<i64> {
+    if !text.trim_start().starts_with('{') {
+        return None; // No parece JSON: como con `serde`, no hay nada que conservar.
+    }
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        if !text[i..].starts_with("\"cam_src\"") {
+            // Un string cualquiera: se saltea entero (con escapes) para no encontrar la clave adentro.
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1; // comilla de cierre
+            continue;
+        }
+        // Candidata: `:` tras whitespace.
+        let mut j = i + "\"cam_src\"".len();
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= b.len() || b[j] != b':' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if b[j..].starts_with(b"null") {
+            return None; // El campo está: sin valor que conservar.
+        }
+        // Número: signo `-` opcional (JSON no permite `+`), dígitos sin ceros a la izquierda.
+        let mut neg = false;
+        if j < b.len() && b[j] == b'-' {
+            neg = true;
+            j += 1;
+        }
+        let start = j;
+        let mut mag: u64 = 0;
+        while j < b.len() && b[j].is_ascii_digit() {
+            mag = mag.checked_mul(10)?.checked_add((b[j] - b'0') as u64)?;
+            j += 1;
+        }
+        if j == start || (b[start] == b'0' && j - start > 1) {
+            return None;
+        }
+        // Rango i64 completo: la magnitud pasa por u64 y abajo niega, para aceptar `i64::MIN`.
+        let v = if neg {
+            if mag > 9_223_372_036_854_775_808 {
+                return None;
+            }
+            0u64.wrapping_sub(mag) as i64
+        } else {
+            if mag > i64::MAX as u64 {
+                return None;
+            }
+            mag as i64
+        };
+        // Tras whitespace el valor debe cortar en `,` o `}`: detecta JSON truncado o con basura.
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= b.len() || (b[j] != b',' && b[j] != b'}') {
+            return None;
+        }
+        return Some(v);
+    }
+    None
 }
 
 /// Como `save`, con el corrimiento del `.cam.mp4` que acompaña (ver `cam_src`).
@@ -325,6 +433,77 @@ mod tests {
         assert_eq!(c.modified, 1);
         assert!(c.peak.is_empty() && c.rms.is_empty() && c.keyframes.is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        let vals: Vec<u8> = (0..=255).collect();
+        assert_eq!(from_hex(&to_hex(&vals)).unwrap(), vals);
+        assert_eq!(from_hex(""), Some(Vec::new()));
+        assert_eq!(to_hex(&[0x0f, 0xa5]), "0fa5");
+    }
+
+    #[test]
+    fn hex_invalid() {
+        for s in ["a", "abc", "zz", "0g", "0G0", "f f", "+0", "0.0", "12_3"] {
+            assert_eq!(from_hex(s), None, "caso {s}");
+        }
+    }
+
+    #[test]
+    fn hex_uppercase_como_antes() {
+        // `from_str_radix` aceptaba mayúsculas: se sigue aceptando.
+        assert_eq!(from_hex("FF0A"), Some(vec![0xff, 0x0a]));
+        assert_eq!(from_hex("ff0A"), Some(vec![0xff, 0x0a]));
+    }
+
+    #[test]
+    fn extract_cam_src_casos() {
+        let mut c = Cached {
+            v: CACHE_VERSION,
+            size: 1,
+            modified: 1,
+            peak: "ff".into(),
+            rms: "ff".into(),
+            keyframes: vec![1],
+            cam_src: Some(4_200_000),
+        };
+        assert_eq!(extract_cam_src(&serde_json::to_string(&c).unwrap()), Some(4_200_000));
+        c.cam_src = None;
+        assert_eq!(extract_cam_src(&serde_json::to_string(&c).unwrap()), None);
+        assert_eq!(extract_cam_src(""), None);
+        assert_eq!(extract_cam_src("no json"), None);
+        // Formato con espacios y valor negativo (JSON "bonito").
+        assert_eq!(extract_cam_src("{\n \"cam_src\": -7 , \"v\": 3 }"), Some(-7));
+        // Números mal cortados no cuentan.
+        assert_eq!(extract_cam_src("{\"cam_src\": 12x}"), None);
+        assert_eq!(extract_cam_src("{\"cam_src\": null}"), None);
+        assert_eq!(extract_cam_src("{\"cam_src\": }"), None);
+        // Reglas JSON estrictas.
+        assert_eq!(extract_cam_src("{\"cam_src\": +7}"), None); // `+` no es JSON
+        assert_eq!(extract_cam_src("{\"cam_src\": 01}"), None); // ceros a la izquierda
+        assert_eq!(extract_cam_src("{\"cam_src\": 12]}"), None);
+        assert_eq!(extract_cam_src("{\"cam_src\": 12:}"), None);
+        assert_eq!(extract_cam_src("{\"cam_src\": 123"), None); // JSON truncado
+        assert_eq!(extract_cam_src("{\"cam_src\" : 7}"), Some(7)); // espacios antes de `:`
+        assert_eq!(extract_cam_src("{\"cam_src\": -0}"), Some(0)); // `-0` es JSON válido
+        // Rango i64 completo y desbordes.
+        assert_eq!(extract_cam_src("{\"cam_src\": 9223372036854775807}"), Some(i64::MAX));
+        assert_eq!(extract_cam_src("{\"cam_src\": -9223372036854775808}"), Some(i64::MIN));
+        assert_eq!(extract_cam_src("{\"cam_src\": 9223372036854775808}"), None);
+        assert_eq!(extract_cam_src("{\"cam_src\": -9223372036854775809}"), None);
+        // La clave dentro de un string falso no cuenta: vale la real.
+        assert_eq!(extract_cam_src("{\"peak\":\"\\\"cam_src\\\":9\",\"cam_src\":5}"), Some(5));
+        // El JSON real que genera `serde_json::to_string` y el que escribe `save` siguen andando.
+        let mut d = std::env::temp_dir().join(format!("clippy-extract-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        d.push("e.mp4");
+        std::fs::write(&d, b"x").unwrap();
+        save_with_cam(&d, &Wave { peak: vec![9], rms: vec![9] }, &[], Some(-123));
+        assert_eq!(stored_cam_src(&d), Some(-123));
+        let cache = cache_file(&d);
+        let _ = std::fs::remove_file(&d);
+        let _ = std::fs::remove_file(&cache);
     }
 
     #[test]

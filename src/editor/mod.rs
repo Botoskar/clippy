@@ -49,7 +49,7 @@ use playback::{Layer, Voice};
 use timeline::{Snapshot, Track, TrackKind};
 use export::{ExportDialog, ExportJob};
 use panels::{Drag, Menu};
-use browser::Browser;
+use browser::{Browser, ScanJob};
 use media::Overlay;
 use preview::{CropEdit, FrameDrag, Fullscreen};
 
@@ -102,7 +102,7 @@ struct EditorApp {
     loader: Loader,
     /// Los videos de la carpeta que se ve en la biblioteca.
     assets: Vec<Asset>,
-    /// Catálogo completo (`scan_all`) para la vista Biblioteca.
+    /// Catálogo completo (`scan_library`) para la vista Biblioteca.
     catalog: Vec<Asset>,
     /// Vista derivada del catálogo (filtro + orden + agrupación + contadores por carpeta), cacheada.
     catalog_view: Option<browser::CatalogView>,
@@ -114,6 +114,9 @@ struct EditorApp {
     outbox_assets: Vec<Asset>,
     scan_due: bool,
     last_scan: Option<Instant>,
+    /// Pedidos de releer la biblioteca acumulados: si creció mientras un scan de fondo volaba, su resultado ya está viejo.
+    scan_gen: u64,
+    scan_job: Option<ScanJob>,
     imported: Vec<PathBuf>,
     favorites: std::collections::HashSet<PathBuf>,
     browser: Browser,
@@ -458,6 +461,8 @@ impl EditorApp {
             outbox_assets: Vec::new(),
             scan_due: false,
             last_scan: None,
+            scan_gen: 0,
+            scan_job: None,
             imported,
             favorites,
             browser: Browser::default(),
@@ -526,9 +531,10 @@ impl EditorApp {
             view_anim: crate::ui::motion::SpringState::with_preset(1.0, crate::ui::motion::SpringPreset::View),
             prev_view: shell::View::Library,
         };
-        app.scan();
-        // El watcher arranca con el aviso inicial prendido; ya vamos a escanear acá, así que lo
-        // descartamos para no reescanear la biblioteca dos veces al abrir.
+        app.start_async_scan();
+        // El watcher nace con el aviso inicial de "cambió algo" (su primera mirada); se lo come: el scan de
+        // fondo ya deja la biblioteca como está, y el primer cuadro no tiene que releer nada. Un cambio real
+        // de acá en más llega como otro aviso (y hace que el resultado en vuelo se descarte y re-lea).
         app.watcher.take_event();
         let notice = app.restore_session();
         #[cfg(feature = "devtools")]

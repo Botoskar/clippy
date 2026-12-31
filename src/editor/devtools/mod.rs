@@ -308,6 +308,7 @@ pub fn test_cli(args: &[String]) -> i32 {
             // `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...`, con la pista en el orden en que se ven (0 = la
             // de arriba). Anota cómo queda, y cómo queda después de un solo deshacer.
             let mut app = EditorApp::new(egui::Context::default(), None);
+            app.wait_scan();
             app.prefs.magnet = args[1] == "1";
             let rows = app.display_order();
             let over = rows.get(args[2].parse::<usize>().unwrap_or(0)).copied().unwrap_or(0);

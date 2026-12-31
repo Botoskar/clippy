@@ -3,7 +3,7 @@
 //! cuadros esperando al encoder). El video se guarda en GOPs con la memoria compactada; el audio se va comprimiendo a
 //! AAC en una pista aparte (y si algo falla, PCM mezclado al vuelo).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -1349,9 +1349,14 @@ fn save_clip(
 
 /// Reserva nombres de clip en vuelo para evitar colisiones cuando dos guardados eligen nombre antes de que el
 /// primero cree el archivo en disco. Al soltar ReservedPath (cuando el hilo escritor termina), libera la reserva.
+/// El próximo número por (carpeta, juego) queda cacheado después del primer escaneo: los guardados siguientes
+/// no vuelven a leer toda la carpeta (que en un HDD con miles de clips suma milisegundos al held de
+/// "grabación frenada"); sólo prueban candidatos con `exists()` y avanzan si aparece un archivo de afuera.
 #[derive(Clone, Default)]
 pub(super) struct StemReserver {
     in_flight: Arc<Mutex<HashSet<String>>>,
+    /// Por (carpeta, juego tal como llegó): el "WHO" calculado y el próximo número libre sugerido.
+    cached_next: Arc<Mutex<HashMap<String, (String, u32)>>>,
 }
 
 pub(super) struct ReservedPath {
@@ -1368,11 +1373,15 @@ impl ReservedPath {
 
 impl Drop for ReservedPath {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.in_flight.lock() {
-            set.remove(&self.key);
-        }
+        // Igual que en reserve: un mutex envenenado no deja la clave trabada para siempre.
+        let mut set = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
     }
 }
+
+/// Sin juego next_stem usa "ClipEz" (constante NO_GAME de library, privada ahí); la repetimos acá para que la
+/// clave de caché coincida. Si cambiara en library, el primer escaneo por clave lo resuelve igual.
+const NO_GAME_FALLBACK: &str = "ClipEz";
 
 fn path_key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
@@ -1380,17 +1389,38 @@ fn path_key(p: &Path) -> String {
 
 impl StemReserver {
     pub(super) fn reserve(&self, dir: &Path, game: Option<&str>) -> ReservedPath {
+        // Clave de caché: la carpeta y el juego normalizado igual que next_stem (clean_name + "ClipEz" si
+        // queda vacío, en minúsculas). Así "VALORANT", "valorant" y "VALORANT " comparten una sola entrada
+        // y pagan un único escaneo inicial.
+        let who_key = game
+            .map(clean_name)
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| NO_GAME_FALLBACK.into())
+            .to_lowercase();
+        let cache_key = format!("{}|{}", path_key(dir), who_key);
         let mut set = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        let base = next_stem(dir, game);
-        let (who, mut n) = base
-            .rsplit_once(' ')
-            .and_then(|(w, num)| num.parse::<u32>().ok().map(|n| (w.to_string(), n)))
-            .unwrap_or((base, 1));
+        let mut cache = self.cached_next.lock().unwrap_or_else(|e| e.into_inner());
+        // Primera reserva para esta clave: escanea la carpeta una vez (next_stem) y cachea el resultado.
+        let (who, mut n) = match cache.entry(cache_key.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let base = next_stem(dir, game);
+                let parsed = base
+                    .rsplit_once(' ')
+                    .and_then(|(w, num)| num.parse::<u32>().ok().map(|n| (w.to_string(), n)))
+                    .unwrap_or((base, 1));
+                entry.insert(parsed.clone());
+                parsed
+            }
+        };
         loop {
             let candidate = dir.join(format!("{who} {n}.mp4"));
             let key = path_key(&candidate);
             if !set.contains(&key) && !candidate.exists() {
                 set.insert(key.clone());
+                // El siguiente guardado arranca desde acá; si un archivo externo ocupa el número, el
+                // ciclo de abajo ya avanzó y la caché queda en el número libre que siguió.
+                cache.insert(cache_key, (who, n + 1));
                 return ReservedPath { path: candidate, key, in_flight: Arc::clone(&self.in_flight) };
             }
             n += 1;
@@ -1455,10 +1485,106 @@ mod tests {
         assert_eq!(r4.path().file_name().unwrap(), "VALORANT 4.mp4");
 
         drop(r3);
+        // Con la caché el próximo número ya avanzó a 5 (monotónica por sesión), así que el 3 liberado
+        // no se reutiliza hasta el próximo escaneo (primera reserva de una sesión nueva).
         let r3_again = reserver.reserve(&dir, Some("VALORANT"));
-        assert_eq!(r3_again.path().file_name().unwrap(), "VALORANT 3.mp4");
+        assert_eq!(r3_again.path().file_name().unwrap(), "VALORANT 5.mp4");
 
         drop((r4, r3_again));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stem_reserver_skips_external_file_colliding_with_cached_number() {
+        let dir = temp_dir("stem-external");
+        let reserver = StemReserver::default();
+
+        // Primera reserva: escanea (carpeta vacía) y cachea que el próximo es el 2.
+        let first = reserver.reserve(&dir, Some("VALORANT"));
+        assert_eq!(first.path().file_name().unwrap(), "VALORANT 1.mp4");
+
+        // Un archivo creado de afuera (otro programa, un guardado anterior) ocupa el número cacheado.
+        std::fs::write(dir.join("VALORANT 2.mp4"), b"external").unwrap();
+
+        drop(first);
+        // Debe saltar el 2 ocupado y actualizar la caché al siguiente libre.
+        let second = reserver.reserve(&dir, Some("VALORANT"));
+        assert_eq!(second.path().file_name().unwrap(), "VALORANT 3.mp4");
+
+        // La caché quedó en 4: el siguiente sigue la secuencia sin reescanear.
+        let third = reserver.reserve(&dir, Some("VALORANT"));
+        assert_eq!(third.path().file_name().unwrap(), "VALORANT 4.mp4");
+
+        drop((second, third));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stem_reserver_consecutive_reserves_keep_numbering_without_rescan() {
+        let dir = temp_dir("stem-consecutive");
+        // Archivos previos de otra sesión: el primer escaneo tiene que arrancar después del último.
+        for n in 1..=3 {
+            std::fs::write(dir.join(format!("VALORANT {n}.mp4")), b"old").unwrap();
+        }
+        let reserver = StemReserver::default();
+
+        let reserved: Vec<ReservedPath> = (0..10).map(|_| reserver.reserve(&dir, Some("VALORANT"))).collect();
+        for (i, r) in reserved.iter().enumerate() {
+            let expected = format!("VALORANT {}.mp4", i + 4);
+            assert_eq!(r.path().file_name().unwrap(), expected.as_str(), "reserva {i}");
+        }
+
+        // Todos siguen reservados en vuelo: ninguna reserva repite nombre.
+        let names: HashSet<_> = reserved.iter().map(|r| r.path().to_string_lossy().to_lowercase()).collect();
+        assert_eq!(names.len(), 10);
+
+        drop(reserved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stem_reserver_shares_cache_for_same_game_different_case() {
+        let dir = temp_dir("stem-case");
+        let reserver = StemReserver::default();
+
+        // "VALORANT", "valorant" y "VALORANT " son el mismo juego para next_stem: comparten caché y la
+        // secuencia no repite nombres entre reservas alternadas.
+        let games = ["VALORANT", "valorant", "VALORANT "];
+        let reserved: Vec<ReservedPath> = games.iter().cycle().take(6).map(|g| reserver.reserve(&dir, Some(g))).collect();
+        let names: HashSet<_> = reserved.iter().map(|r| r.path().to_string_lossy().to_lowercase()).collect();
+        assert_eq!(names.len(), 6);
+        for (i, r) in reserved.iter().enumerate() {
+            assert_eq!(r.path().file_name().unwrap(), format!("VALORANT {}.mp4", i + 1).as_str(), "reserva {i}");
+        }
+
+        drop(reserved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stem_reserver_concurrent_reserves_never_repeat_names() {
+        let dir = temp_dir("stem-concurrent");
+        let reserver = StemReserver::default();
+        let dir2 = dir.clone();
+        let dir3 = dir.clone();
+
+        // Dos hilos reservando contra la misma carpeta con el mismo StemReserver: 20 nombres cada uno,
+        // ninguno repetido. Cada hilo retiene sus reservas vivas hasta el final (como hace el flujo real
+        // mientras el hilo escritor no terminó): así in_flight garantiza unicidad sin archivos en disco.
+        let reserver1 = reserver.clone();
+        let reserver2 = reserver.clone();
+        let h1 = std::thread::spawn(move || {
+            (0..20).map(|_| reserver1.reserve(&dir2, Some("VALORANT"))).collect::<Vec<ReservedPath>>()
+        });
+        let h2 = std::thread::spawn(move || {
+            (0..20).map(|_| reserver2.reserve(&dir3, Some("VALORANT"))).collect::<Vec<ReservedPath>>()
+        });
+        let (a, b) = (h1.join().unwrap(), h2.join().unwrap());
+        let all = a.iter().chain(b.iter()).map(|r| r.path().to_string_lossy().to_lowercase()).collect::<HashSet<_>>();
+        assert_eq!(all.len(), 40, "nombres repetidos entre hilos");
+
+        drop((a, b));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

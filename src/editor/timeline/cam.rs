@@ -11,12 +11,22 @@ impl EditorApp {
     }
 
     /// Si alguna pieza de video normal tiene su `.cam.mp4` al lado: de cualquiera puede salir la cámara,
-    /// no solo de la primera.
-    pub(in crate::editor) fn has_cam(&self) -> bool {
-        self.tracks
+    /// no solo de la primera. Se recuerda: preguntarlo recorre la línea y consulta el disco por cada pieza
+    /// (en un HDD son decenas de ms), y el panel lo pregunta en cada cuadro mientras hay un clip elegido.
+    /// Se olvida al cambiar la línea (`after_edit`) y cuando el vigilante avisa que cambió la carpeta de clips
+    /// (`request_scan`). Un `.cam.mp4` que aparezca o desaparezca en una carpeta importada fuera del vigilante
+    /// se refleja recién en el próximo `after_edit` o `request_scan` (por ejemplo, al editar o refrescar).
+    pub(in crate::editor) fn has_cam(&mut self) -> bool {
+        if let Some(v) = self.has_cam_cache {
+            return v;
+        }
+        let v = self
+            .tracks
             .iter()
             .filter(|t| t.kind == TrackKind::Video && t.role == TrackRole::Normal)
-            .any(|t| t.clips.iter().any(|p| media::cam_path(&p.path).is_some()))
+            .any(|t| t.clips.iter().any(|p| media::cam_path(&p.path).is_some()));
+        self.has_cam_cache = Some(v);
+        v
     }
 
     /// La pista de cámara (índice), si ya está.
@@ -396,5 +406,51 @@ impl EditorApp {
         }
         let pos = self.pos();
         self.after_edit(pos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::timeline::{Track, MIN_LEN};
+
+    #[test]
+    fn has_cam_is_cached_and_forgotten_when_the_timeline_changes() {
+        let dir = std::env::temp_dir().join(format!("clippy-has-cam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("clip.mp4");
+        let cam = dir.join("clip.cam.mp4");
+        std::fs::write(&main, b"x").unwrap();
+        let mut app = EditorApp::new(eframe::egui::Context::default(), None);
+        #[cfg(feature = "devtools")]
+        app.wait_scan();
+        app.tracks = vec![Track::new(1, TrackKind::Video), Track::new(2, TrackKind::Audio)];
+        app.tracks[0].clips.push(Piece {
+            id: 10,
+            path: main,
+            start: 0,
+            len: MIN_LEN,
+            src_in: 0,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::Even, Curve::Even),
+            frame: Frame::default(),
+        });
+        assert!(!app.has_cam());
+        // Aparece el .cam al lado: sin cambios en la línea (ni aviso del vigilante) se recuerda lo anterior.
+        std::fs::write(&cam, b"x").unwrap();
+        assert!(!app.has_cam());
+        // Cualquier edición olvida lo recordado y vuelve a mirar el disco.
+        app.after_edit(0);
+        assert!(app.has_cam());
+        std::fs::remove_file(&cam).unwrap();
+        app.after_edit(0);
+        assert!(!app.has_cam());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

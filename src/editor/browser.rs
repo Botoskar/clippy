@@ -144,19 +144,32 @@ fn pack_local_day((y, m, d): (i32, u32, u32)) -> i64 {
     i64::from(y) * 10_000 + i64::from(m) * 100 + i64::from(d)
 }
 
-/// Hash del conjunto de rutas de la línea de tiempo (para el filtro «Editados»): el orden y los tramos no
-/// importan, y dos copias de la misma ruta dan el mismo hash. Se ordena y se sacan duplicados para que el
-/// hash sea estable.
-fn timeline_hash_of(paths: &[&std::path::Path]) -> u64 {
-    let mut sorted: Vec<&std::path::Path> = paths.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut h = DefaultHasher::new();
-    sorted.len().hash(&mut h);
-    for p in sorted {
+/// Mezcla un u64 (splitmix64) para que el XOR acumulador no cancele patrones triviales de hashes parecidos.
+fn mix64(x: u64) -> u64 {
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_8ce4_e579);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Hash del CONJUNTO de rutas de la línea de tiempo (para el filtro «Editados» y la clave de la vista): el
+/// orden no importa (suma envolvente de un hash mezclado por ruta: la suma conmuta), y duplicar una ruta
+/// cambia el hash para que la clave no confunda una línea de tiempo vacía con una que repite el mismo clip.
+/// Se corre por cuadro para la clave, así que NO arma ni ordena un `Vec`: O(rutas) sin alocas, nada de
+/// `sort_unstable` (antes: `Vec` + sort O(T log T) por cuadro).
+fn timeline_hash_of_iter<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> u64 {
+    let mut acc = 0u64;
+    for p in paths {
+        let mut h = DefaultHasher::new();
         p.hash(&mut h);
+        acc = acc.wrapping_add(mix64(h.finish()));
     }
-    h.finish()
+    acc
+}
+
+#[cfg(test)]
+fn timeline_hash_of(paths: &[&std::path::Path]) -> u64 {
+    timeline_hash_of_iter(paths.iter().copied())
 }
 
 /// Lo que la vista Biblioteca usa del catálogo, precalculado y cacheado hasta que cambie su clave.
@@ -169,6 +182,11 @@ pub(super) struct CatalogView {
     pub(super) pick_order: std::sync::Arc<Vec<PathBuf>>,
     /// Clips por carpeta (contadores de la barra lateral, sin releer el catálogo por carpeta).
     pub(super) folder_counts: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
+    /// De la ruta al índice del catálogo: el inspector la consulta por cuadro sin recorrer todo.
+    pub(super) by_path: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
+    /// Contadores del sidebar (todos, editados, importados, favoritos) sobre el catálogo entero, cacheados
+    /// con la misma clave: el sidebar NO recorre el catálogo por cuadro.
+    pub(super) filter_counts: (usize, usize, usize, usize),
 }
 
 impl CatalogView {
@@ -185,16 +203,30 @@ impl CatalogView {
         let cells = std::sync::Arc::new(library::build_catalog_cells(catalog, &idx, key.sort));
         let pick_order = std::sync::Arc::new(idx.iter().map(|&i| catalog[i].path.clone()).collect::<Vec<_>>());
         let mut folder_counts = std::collections::HashMap::new();
+        let mut filter_counts = (0usize, 0usize, 0usize, 0usize);
         for a in catalog {
             if let Some(p) = a.path.parent() {
                 *folder_counts.entry(p.to_path_buf()).or_insert(0) += 1;
             }
+            filter_counts.0 += 1;
+            if on_timeline.contains(&a.path) {
+                filter_counts.1 += 1;
+            }
+            if a.imported {
+                filter_counts.2 += 1;
+            }
+            if favorites.contains(&a.path) {
+                filter_counts.3 += 1;
+            }
         }
         let folder_counts = std::sync::Arc::new(folder_counts);
-        CatalogView { key: key.clone(), cells, pick_order, folder_counts }
+        let by_path = std::sync::Arc::new(idx.iter().map(|&i| (catalog[i].path.clone(), i)).collect());
+        CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path, filter_counts }
     }
 
-    /// La vista guardada si su clave sigue siendo `key`; si no, la rehace.
+    /// La vista guardada si su clave sigue siendo `key`; si no, la rehace. (En producción la vigencia
+    /// campo por campo la chequea `catalog_view_vigente`; esto queda para los tests de la clave.)
+    #[cfg(test)]
     fn cached(cache: &mut Option<Self>, key: CatalogKey, build: impl FnOnce(&CatalogKey) -> Self) -> &Self {
         if cache.as_ref().is_none_or(|v| v.key != key) {
             *cache = Some(build(&key));
@@ -491,6 +523,9 @@ pub(super) struct ScanJob {
 impl EditorApp {
     /// Pide releer la biblioteca (como mucho una vez cada 500 ms; ver `poll_scan`).
     pub(super) fn request_scan(&mut self) {
+        // La carpeta pudo cambiar (un `.cam.mp4` que aparece o se va, un archivo movido): lo que se
+        // recordaba de la cámara en la línea se vuelve a mirar cuando haga falta.
+        self.has_cam_cache = None;
         self.scan_due = true;
         self.scan_gen += 1;
     }
@@ -647,17 +682,27 @@ impl EditorApp {
     }
 
     fn timeline_hash(&self) -> u64 {
-        let paths: Vec<&std::path::Path> =
-            self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.as_path())).collect();
-        timeline_hash_of(&paths)
+        timeline_hash_of_iter(self.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.path.as_path())))
     }
 
-    /// La vista derivada del catálogo (filter → filtro de sección → orden → agrupación), cacheada: se recalcula
-    /// solo si cambió la búsqueda, el filtro, el orden, el catálogo (escaneo/altas/bajas), los favoritos, la
-    /// línea de tiempo o el día local (los encabezados «Hoy»/«Ayer»). Sin cambios, cada cuadro reusa lo ya
-    /// calculado.
-    pub(super) fn catalog_view(&mut self) -> &CatalogView {
-        let key = CatalogKey {
+    /// ¿La vista cacheada sigue vigente? Chequea campo por campo en orden de costo creciente y SIN aloca:
+    /// el query se compara como `&str` recortado contra el ya guardado (antes se hacía `trim().to_owned()`
+    /// por cuadro) y el hash de la línea de tiempo va al final porque es O(rutas) (antes era
+    /// `Vec` + `sort_unstable` O(T log T) por cuadro).
+    fn catalog_view_vigente(&self) -> bool {
+        let Some(v) = self.catalog_view.as_ref() else { return false };
+        let k = &v.key;
+        k.catalog_gen == self.catalog_gen
+            && k.favorites_gen == self.favorites_gen
+            && k.sort == self.browser.lib_sort
+            && k.filter == self.browser.lib_filter
+            && k.local_day == local_day_key()
+            && k.query == self.browser.query.trim()
+            && k.timeline_hash == self.timeline_hash()
+    }
+
+    fn catalog_view_actual(&self) -> CatalogKey {
+        CatalogKey {
             query: self.browser.query.trim().to_owned(),
             filter: self.browser.lib_filter.clone(),
             sort: self.browser.lib_sort,
@@ -665,10 +710,21 @@ impl EditorApp {
             favorites_gen: self.favorites_gen,
             timeline_hash: self.timeline_hash(),
             local_day: local_day_key(),
-        };
-        CatalogView::cached(&mut self.catalog_view, key, |key| {
-            CatalogView::build(&self.catalog, key, &timeline_paths_of(&self.tracks), &self.favorites)
-        })
+        }
+    }
+
+    /// La vista derivada del catálogo (filter → filtro de sección → orden → agrupación), cacheada: se recalcula
+    /// solo si cambió la búsqueda, el filtro, el orden, el catálogo (escaneo/altas/bajas), los favoritos, la
+    /// línea de tiempo o el día local (los encabezados «Hoy»/«Ayer»). Sin cambios, cada cuadro reusa lo ya
+    /// calculado sin recorrer el catálogo ni la línea de tiempo más allá del chequeo de vigencia, y el
+    /// `HashSet` de rutas de la línea de tiempo solo se arma cuando hay que reconstruir.
+    pub(super) fn catalog_view(&mut self) -> &CatalogView {
+        if !self.catalog_view_vigente() {
+            let key = self.catalog_view_actual();
+            let on_timeline = timeline_paths_of(&self.tracks);
+            self.catalog_view = Some(CatalogView::build(&self.catalog, &key, &on_timeline, &self.favorites));
+        }
+        self.catalog_view.as_ref().unwrap()
     }
 
     pub(super) fn prune_catalog_selection(&mut self) {
@@ -757,6 +813,11 @@ impl EditorApp {
         if self.view != View::Library {
             let sel = &self.browser.sel;
             return self.assets.iter().map(|a| a.path.clone()).filter(|p| sel.contains(p)).collect();
+        }
+        // Una sola elegida (el caso común, el del inspector) es O(1): está o no está en lo visible.
+        if self.browser.sel.len() == 1 {
+            let only = self.browser.sel.iter().next().unwrap().clone();
+            return self.catalog_view().by_path.contains_key(&only).then_some(vec![only]).unwrap_or_default();
         }
         let order = self.catalog_view().pick_order.clone();
         let sel = &self.browser.sel;
@@ -1900,17 +1961,49 @@ mod catalog_view_tests {
     }
 
     #[test]
+    fn los_contadores_del_sidebar_se_cachean_con_la_clave() {
+        // Todos, editados, importados, favoritos: salen de la vista cacheada, sin recorrer el catálogo por
+        // cuadro. Cambian solo cuando cambia su entrada en la clave.
+        let mut cat = catalog(); // 3 clips, 0 importados
+        let tl = HashSet::from([PathBuf::from("C:/c/clip_001.mp4")]);
+        let mut fav = HashSet::from([PathBuf::from("C:/c/dia2/clip_002.mp4")]);
+        let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 5);
+        let v = CatalogView::build(&cat, &k, &tl, &fav);
+        assert_eq!(v.filter_counts, (3, 1, 0, 1));
+        // Alta de un importado (catálogo cambió): suben «todos» e «importados».
+        let mut nuevo = asset(3, "C:/c");
+        nuevo.imported = true;
+        cat.push(nuevo);
+        let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 0, 5);
+        assert_eq!(CatalogView::build(&cat, &k, &tl, &fav).filter_counts, (4, 1, 1, 1));
+        // Favorito nuevo (favoritos cambió): sube «favoritos».
+        fav.insert(PathBuf::from("C:/c/clip_000.mp4"));
+        let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 1, 5);
+        assert_eq!(CatalogView::build(&cat, &k, &tl, &fav).filter_counts, (4, 1, 1, 2));
+        // La línea de tiempo cambió (otro hash): cambia «editados».
+        let tl2 = HashSet::from([PathBuf::from("C:/c/clip_003.mp4")]);
+        let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 1, 7);
+        assert_eq!(CatalogView::build(&cat, &k, &tl2, &fav).filter_counts, (4, 1, 1, 2));
+        let tl3 = HashSet::from([PathBuf::from("C:/c/clip_000.mp4"), PathBuf::from("C:/c/clip_001.mp4")]);
+        assert_eq!(CatalogView::build(&cat, &k, &tl3, &fav).filter_counts, (4, 2, 1, 2));
+    }
+
+    #[test]
     fn el_hash_de_la_linea_cambia_al_agregar_o_quitar_rutas() {
         let a = std::path::Path::new("C:/c/clip_000.mp4");
         let b = std::path::Path::new("C:/c/clip_001.mp4");
         let vacio = timeline_hash_of(&[]);
         let con_a = timeline_hash_of(&[a]);
-        // Agregar una ruta cambia el hash; quitarla (o duplicarla, mismo conjunto) vuelve al anterior.
+        // Agregar una ruta cambia el hash; quitarla vuelve al anterior.
         assert_ne!(vacio, con_a);
-        assert_eq!(con_a, timeline_hash_of(&[a, a]));
+        // Duplicar una ruta también cambia el hash (multiconjunto: la clave no confunde la línea vacía con
+        // una que repite el mismo clip). Antes se colapsaban con dedup; era más caro y dejaba la clave
+        // ciega a ese caso.
+        assert_ne!(con_a, timeline_hash_of(&[a, a]));
         assert_ne!(con_a, timeline_hash_of(&[a, b]));
         // El orden no importa: el mismo conjunto da el mismo hash.
         assert_eq!(timeline_hash_of(&[a, b]), timeline_hash_of(&[b, a]));
+        assert_eq!(timeline_hash_of(&[a, a, b]), timeline_hash_of(&[b, a, a]));
     }
 
     #[test]

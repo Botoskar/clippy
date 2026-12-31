@@ -23,6 +23,12 @@ use app::mode::Mode;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // El banco del editor usa su propio APPDATA temporal: hay que fijarlo antes de keep_crashes, que en
+    // release abre el log en app_dir() y si no tocaría la carpeta real del usuario.
+    #[cfg(feature = "devtools")]
+    if args.iter().any(|a| a == "--test-editor-bench") {
+        crate::editor::devtools::isolate_editor_bench_appdata();
+    }
     let mode = Mode::parse(&args);
     log::keep_crashes(mode.name());
     #[cfg(feature = "devtools")]

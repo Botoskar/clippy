@@ -1374,8 +1374,8 @@ fn xaste_texture(ctx: &egui::Context) -> egui::TextureHandle {
 }
 
 /// Una línea de texto (toma el color al dibujarla), cortada con "…" si pasa de `max_w`.
-pub fn one_line(painter: &egui::Painter, text: String, font: FontId, max_w: f32) -> Arc<Galley> {
-    let mut job = LayoutJob::simple_singleline(text, font, Color32::PLACEHOLDER);
+pub fn one_line(painter: &egui::Painter, text: impl Into<String>, font: FontId, max_w: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.into(), font, Color32::PLACEHOLDER);
     job.wrap = TextWrapping::truncate_at_width(max_w);
     painter.layout_job(job)
 }

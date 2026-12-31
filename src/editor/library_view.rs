@@ -1,8 +1,5 @@
 //! Vista Biblioteca completa: sidebar de filtros, grilla central e inspector del clip elegido.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
-
 use eframe::egui::{self, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::i18n::{tr, trf};
@@ -103,13 +100,6 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.finish_library_actions(actions);
 }
 
-fn on_timeline_paths(app: &EditorApp) -> HashSet<PathBuf> {
-    app.tracks
-        .iter()
-        .flat_map(|t| t.clips.iter().map(|p| p.path.clone()))
-        .collect()
-}
-
 /// Alto de una fila de la barra lateral y aire entre filas.
 const SIDEBAR_ROW: f32 = 32.0;
 const SIDEBAR_ROW_GAP: f32 = 2.0;
@@ -145,8 +135,10 @@ fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, count: usize) -> 
 }
 
 fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
-    let on_tl = on_timeline_paths(app);
-    let (c_all, c_ed, c_imp, c_fav) = library::lib_filter_counts(&app.catalog, &on_tl, &app.favorites);
+    // Contadores del sidebar y por carpeta, ambos cacheados en la vista (se recalculan solo si cambia la
+    // clave: catálogo, favoritos, línea de tiempo, filtro, búsqueda u orden). Antes se recorría el catálogo
+    // entero y se clonaban TODAS las rutas de la línea de tiempo en cada cuadro.
+    let (c_all, c_ed, c_imp, c_fav) = app.catalog_view().filter_counts;
     // Contadores por carpeta de la vista cacheada (si no, serían O(catálogo) por carpeta y por cuadro).
     let folder_counts = app.catalog_view().folder_counts.clone();
     // El pie queda siempre visible y con aire abajo; el resto de la columna se desplaza arriba.
@@ -321,9 +313,18 @@ fn inspector(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo
         return;
     }
     let path = picked[0].clone();
-    let Some(asset) = app.catalog.iter().find(|a| a.path == path).cloned() else {
-        ui.label(RichText::new(tr!("El archivo ya no está.", "The file is gone.", "O arquivo não está mais.")).color(muted()));
-        return;
+    // El índice de la vista cacheada (O(1)) en vez de recorrer el catálogo y clonar el Asset por cuadro.
+    // Solo si quedó fuera de lo visible (el cuadro en que cambió la búsqueda/filtro, antes de podar la
+    // selección) se cae a la búsqueda de siempre.
+    let asset = match app.catalog_view().by_path.get(&path) {
+        Some(&idx) => app.catalog[idx].clone(),
+        None => match app.catalog.iter().find(|a| a.path == path) {
+            Some(a) => a.clone(),
+            None => {
+                ui.label(RichText::new(tr!("El archivo ya no está.", "The file is gone.", "O arquivo não está mais.")).color(muted()));
+                return;
+            }
+        },
     };
     inspector_one(ui, app, &asset, actions);
 }

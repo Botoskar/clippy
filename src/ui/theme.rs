@@ -439,12 +439,22 @@ struct Active {
     skin: ColorSkin,
     finish: SurfaceFinish,
     tokens: ThemeTokens,
+    /// Generación del tema: se incrementa bajo ESTE write lock cuando cambia
+    /// `(dark, skin, finish)`. La caché del mesh ambiental usa `(tokens, gen)` leídos
+    /// juntos para que la clave siempre corresponda a los tokens leídos (sin TOCTOU).
+    gen: u64,
 }
 
 impl Default for Active {
     fn default() -> Self {
         let (dark, skin, finish) = (true, ColorSkin::Default, SurfaceFinish::Liquid);
-        Self { dark, skin, finish, tokens: ThemeTokens::new(dark, skin, finish) }
+        Self {
+            dark,
+            skin,
+            finish,
+            tokens: ThemeTokens::new(dark, skin, finish),
+            gen: 0,
+        }
     }
 }
 
@@ -456,15 +466,30 @@ fn active_state() -> &'static RwLock<Active> {
 /// Fija el tema activo del proceso (lo llama `appearance::apply_appearance`).
 pub fn set_active(dark: bool, skin: ColorSkin, finish: SurfaceFinish) {
     if let Ok(mut a) = active_state().write() {
-        a.dark = dark;
-        a.skin = skin;
-        a.finish = finish;
-        a.tokens = ThemeTokens::new(dark, skin, finish);
+        if (a.dark, a.skin, a.finish) != (dark, skin, finish) {
+            a.dark = dark;
+            a.skin = skin;
+            a.finish = finish;
+            a.tokens = ThemeTokens::new(dark, skin, finish);
+            // Invalida la caché del mesh ambiental, bajo el mismo lock que cambia los tokens.
+            a.gen = a.gen.wrapping_add(1);
+        }
     }
 }
 
 pub fn tokens() -> ThemeTokens {
     active_state().read().map(|a| a.tokens).unwrap_or_else(|e| e.into_inner().tokens)
+}
+
+/// Lee `(tokens, generación)` bajo un solo read guard: nunca tokens viejos con gen nueva.
+fn tokens_with_gen() -> (ThemeTokens, u64) {
+    active_state()
+        .read()
+        .map(|a| (a.tokens, a.gen))
+        .unwrap_or_else(|e| {
+            let a = e.into_inner();
+            (a.tokens, a.gen)
+        })
 }
 
 pub fn active_dark() -> bool {
@@ -473,8 +498,10 @@ pub fn active_dark() -> bool {
 
 /// Pinta el fondo ambiental (canvas + orbes de color difuminados) en la capa `Background`.
 /// Es barato: un único mesh de ~28×16 vértices; no usa blur por frame.
+/// El mesh se cachea por `(rect, generación de tokens)`: sin `exp()` ni reallocs mientras
+/// el rect y el tema no cambien.
 pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
-    let t = tokens();
+    let (t, gen) = tokens_with_gen();
     // Misma capa `background` que usan los paneles: al pintarse antes que ellos, queda detrás
     // y los rellenos translúcidos dejan ver los orbes.
     let painter = ctx.layer_painter(LayerId::background());
@@ -482,6 +509,55 @@ pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
     if t.bg_ambient_orbs.iter().all(|c| c.a() == 0) || rect.width() < 8.0 || rect.height() < 8.0 {
         return;
     }
+    let key = AmbientKey { rect: rect_min_size(rect), gen };
+    let mesh = cached_ambient_mesh(key, &t, rect);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Devuelve el mesh cacheado si la clave coincide; si no, lo reconstruye y lo cachea.
+/// Una sola entrada: memoria acotada. El path de hit usa `read()`, no `write()`.
+fn cached_ambient_mesh(key: AmbientKey, t: &ThemeTokens, rect: Rect) -> Mesh {
+    if let Ok(cache) = ambient_cache().read() {
+        if let Some((cached_key, mesh)) = cache.as_ref() {
+            if *cached_key == key {
+                return mesh.clone();
+            }
+        }
+    }
+    let mut cache = ambient_cache().write().unwrap_or_else(|e| e.into_inner());
+    match cache.as_mut() {
+        Some((cached_key, mesh)) if *cached_key == key => mesh.clone(),
+        _ => {
+            let mesh = build_ambient_mesh(t, rect);
+            *cache = Some((key, mesh.clone()));
+            mesh
+        }
+    }
+}
+
+/// Clave de caché del mesh ambiental: rect + generación del tema.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AmbientKey {
+    rect: [u32; 4],
+    gen: u64,
+}
+
+fn rect_min_size(rect: Rect) -> [u32; 4] {
+    [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()]
+}
+
+#[cfg(test)]
+static AMBIENT_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn ambient_cache() -> &'static RwLock<Option<(AmbientKey, Mesh)>> {
+    static CACHE: OnceLock<RwLock<Option<(AmbientKey, Mesh)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Construye el mesh del fondo ambiental (28×16 vértices con gaussianas por orbe).
+fn build_ambient_mesh(t: &ThemeTokens, rect: Rect) -> Mesh {
+    #[cfg(test)]
+    AMBIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Centros y radios (fracciones del viewport) de los tres orbes.
     let spec = [
         (0.16, 0.12, 0.62),
@@ -521,7 +597,7 @@ pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
             mesh.add_triangle(b, d, c);
         }
     }
-    painter.add(egui::Shape::mesh(mesh));
+    mesh
 }
 
 /// ¿Windows tiene apagados los efectos de animación? (Se lee una vez.)
@@ -551,6 +627,87 @@ mod tests {
             if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
         };
         0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+
+    /// Cuenta builds actuales del mesh ambiental (solo tests).
+    fn ambient_builds() -> u64 {
+        AMBIENT_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    /// Test puro: usa `ThemeTokens::new` y gens únicas, NO toca el tema global (`set_active`),
+    /// así no entra en carrera con otros tests que mutan `Active`.
+    fn ambient_cache_hit_and_invalidation() {
+        let t1 = ThemeTokens::new(true, ColorSkin::Default, SurfaceFinish::Liquid);
+        let t2 = ThemeTokens::new(true, ColorSkin::Ruby, SurfaceFinish::Liquid);
+        let rect = Rect::from_min_size(Pos2::new(10.0, 5.0), egui::vec2(1600.0, 900.0));
+        *ambient_cache().write().unwrap() = None;
+        // Gens únicas para no chocar con otros tests que comparten la caché global.
+        let (gen1, gen2, gen3) = (0xF100_0000, 0xF100_0001, 0xF100_0002);
+        let key1 = AmbientKey { rect: rect_min_size(rect), gen: gen1 };
+
+        // Miss: se construye una vez.
+        let builds_before = ambient_builds();
+        let first = cached_ambient_mesh(key1, &t1, rect);
+        assert_eq!(ambient_builds(), builds_before + 1);
+        assert_eq!(first.vertices.len(), 29 * 17);
+
+        // Hit: misma clave → NO se reconstruye y el mesh es idéntico.
+        let second = cached_ambient_mesh(key1, &t1, rect);
+        assert_eq!(ambient_builds(), builds_before + 1);
+        assert_eq!(first.indices, second.indices);
+        for (a, b) in first.vertices.iter().zip(second.vertices.iter()) {
+            assert_eq!(a.color, b.color);
+            assert_eq!(a.pos, b.pos);
+        }
+
+        // Cambio de tokens con la MISMA gen (no debería pasar en prod, pero la caché
+        // devuelve lo que hay bajo la clave): la clave manda sobre los tokens pasados.
+        let _stale = cached_ambient_mesh(key1, &t2, rect);
+        assert_eq!(ambient_builds(), builds_before + 1);
+
+        // Cambio de gen (tema/skin/acabado cambió) → se invalida y se reconstruye,
+        // y dos temas distintos producen colores distintos en el mesh.
+        let key2 = AmbientKey { rect: rect_min_size(rect), gen: gen2 };
+        let third = cached_ambient_mesh(key2, &t2, rect);
+        assert_eq!(ambient_builds(), builds_before + 2);
+        assert_eq!(third.vertices.len(), first.vertices.len());
+        assert!(first.vertices.iter().zip(third.vertices.iter()).any(|(a, b)| a.color != b.color));
+
+        // Cambio de rect → clave nueva → se reconstruye con posiciones nuevas.
+        let rect2 = Rect::from_min_size(Pos2::new(12.0, 5.0), egui::vec2(1600.0, 900.0));
+        let key3 = AmbientKey { rect: rect_min_size(rect2), gen: gen3 };
+        let fourth = cached_ambient_mesh(key3, &t1, rect2);
+        assert_eq!(ambient_builds(), builds_before + 3);
+        assert_ne!(fourth.vertices[0].pos, first.vertices[0].pos);
+        // La clave reacciona a bits del rect (subpíxel incluido).
+        assert_ne!(key1.rect, key3.rect);
+    }
+
+    #[test]
+    /// La generación vive dentro de `Active` y `tokens_with_gen` la lee bajo un solo
+    /// read guard. `set_active` con valores idénticos NO bumpea la gen (la caché sigue
+    /// viva); lo verifico sin cambiar el tema global en ningún momento.
+    fn tokens_with_gen_matches_tokens_and_set_active_same_values_keeps_gen() {
+        let (t, gen) = tokens_with_gen();
+        // Snapshot del estado activo; si otro test cambia el tema mientras corre este
+        // test, la aserción de gen se omite (no hay forma de garantir el window).
+        let snap = {
+            let a = active_state().read().unwrap();
+            (a.dark, a.skin, a.finish, a.gen)
+        };
+        set_active(snap.0, snap.1, snap.2);
+        let (t2, gen_after) = tokens_with_gen();
+        assert_eq!((t.dark, t.skin, t.finish), (t2.dark, t2.skin, t2.finish));
+        if (t2.dark, t2.skin, t2.finish) == (snap.0, snap.1, snap.2) {
+            assert_eq!(snap.3, gen_after, "set_active con valores idénticos no debe bumpear la gen");
+        }
+        // La gen leída bajo el guard coincide con la del estado activo (si el tema no
+        // cambió de nuevo en paralelo mientras corríamos).
+        let a = active_state().read().unwrap();
+        if (a.dark, a.skin, a.finish) == (t2.dark, t2.skin, t2.finish) {
+            assert_eq!(a.gen, gen_after);
+        }
     }
 
     #[test]

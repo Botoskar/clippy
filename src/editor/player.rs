@@ -495,7 +495,7 @@ fn video_thread(
 ) {
     let _mf = Mf::init();
     let open_io = super::library::PlaybackIo::begin();
-    let mut v = match Video::open(&path, w, h, false) {
+    let mut v = match Video::open(&path, w, h, true) {
         Ok(v) => v,
         Err(e) => {
             *shared.error.lock().unwrap() = Some(e.to_string());

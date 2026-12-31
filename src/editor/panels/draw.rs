@@ -1,6 +1,9 @@
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rangef, Rect, Shape, Stroke, Vec2};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{fmt_len, CORNER, CORNER_IN, CUT, PIECE_R};
+use crate::clipcache::Wave;
 use crate::editor::inspector::fmt_speed;
 use crate::i18n::tr;
 use crate::editor::library;
@@ -186,34 +189,323 @@ pub(super) fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&librar
             // por dentro. Escala en dB de -48 a 0: el audio bajo (lo normal en clips de juego) se ve, y como el
             // RMS queda varios dB debajo del pico, lo fuerte no se vuelve un bloque.
             let gain = p.gain.min(2.0);
-            let peak_col = wave().gamma_multiply(alpha * 0.45);
-            let rms_col = wave().gamma_multiply(alpha);
-            let px = 1.0 / painter.ctx().pixels_per_point();
-            let left = ar.left().max(clip.clip_rect().left());
-            let right = ar.right().min(clip.clip_rect().right());
-            let t_at = |x: f32| p.src_at(p.start + ((x - a) / pps * 1e7) as i64);
-            let size = |v: f32| {
-                let v = v * gain;
-                let db = if v > 0.0 { 20.0 * v.log10() } else { -100.0 };
-                (((db + 48.0) / 48.0).clamp(0.0, 1.0) * half).max(px / 2.0)
-            };
-            let mut mesh = egui::Mesh::default();
-            let mut x = (left / px).floor() * px;
-            while x < right {
-                let (peak, rms) = w.range(t_at(x), t_at(x + px));
-                // En las puntas, la barra no pasa de las esquinas redondeadas.
-                let room = mid - rounded_span(ar, x + px / 2.0).min;
-                let (hp, hr) = (size(peak).min(room), size(rms).min(room));
-                mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x, mid - hp), Pos2::new(x + px, mid + hp)), peak_col);
-                mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x, mid - hr), Pos2::new(x + px, mid + hr)), rms_col);
-                x += px;
-            }
-            clip.add(egui::Shape::mesh(mesh));
+            let ctx = painter.ctx();
+            let (ppp, now) = (ctx.pixels_per_point(), ctx.input(|i| i.time));
+            let key = WaveKey::of(p, w, ar, clip.clip_rect(), a, pps, alpha, ppp);
+            // La malla no cambia mientras no cambie su clave (rect de la pieza, recorte, zoom, ganancia, opacidad
+            // ni forma de onda): se arma una vez y se reutiliza. Si hay que rearmarla, se guarda. El mapa vive en
+            // `ctx.data_mut` (mutado en el lugar, sin clonar nada por pieza) y sus entradas viejas se van tirando.
+            // Adentro del closure no se consulta el contexto (el lock ya lo tiene el mapa): `now`, `ppp` y la
+            // clave se calculan afuera, y `wave_mesh` sólo usa esos valores ya traídos.
+            // Ojo: al paneo o zoom las claves son absolutas (el rect cambia con cada pixel), así que cada
+            // posición distinta rearma las ondas visibles: es lo esperado, la caché sirve para los cuadros en
+            // que nada se movió (pausado, o reproducción sin scroll).
+            let mesh = ctx.data_mut(|d| {
+                let cache = d.get_temp_mut_or_insert_with(egui::Id::new("clippy_wave_mesh_cache"), WaveMeshCache::default);
+                match cache.map.get_mut(&key) {
+                    Some((t, m)) => {
+                        *t = now; // último uso real: así el LRU tira lo que de verdad se dejó de ver
+                        m.clone()
+                    }
+                    None => {
+                        let m = Arc::new(wave_mesh(p, w, ar, clip.clip_rect(), a, pps, gain, alpha, mid, half, ppp));
+                        cache.map.insert(key, (now, m.clone()));
+                        cache.sweep(now);
+                        m
+                    }
+                }
+            });
+            clip.add(egui::Shape::mesh((*mesh).clone()));
         }
         Some(_) => {
             clip.hline(ar.x_range(), mid, Stroke::new(1.0_f32, muted()));
             note(tr!("Silenciado", "Muted", "Silenciado"));
         }
         None => note(tr!("Cargando audio…", "Loading audio…", "Carregando áudio…")),
+    }
+}
+
+/// Clave de la caché de ondas: todo lo que puede cambiar la malla dibujada (ver `draw_wave`).
+#[derive(Debug, Hash, PartialEq, Eq, Clone)]
+struct WaveKey {
+    /// Número de la forma de onda: cambia cuando se reemplaza (parcial, completa o leída de la caché).
+    gen: u64,
+    /// Rect de la pieza y recorte visible, en bits (los puntos fl Float no son claves de hash).
+    ar: [u32; 4],
+    clip: [u32; 4],
+    /// De dónde sale el audio en el archivo (ver `Piece::src_at`).
+    src_in: i64,
+    start: i64,
+    speed: u64,
+    /// Dónde empieza la pieza de verdad en pantalla: con ar y clip fijos igual puede correrse.
+    a: u32,
+    pps: u32,
+    gain: u32,
+    alpha: u32,
+    ppp: u32,
+}
+
+impl WaveKey {
+    #[allow(clippy::too_many_arguments)]
+    fn of(p: &Piece, w: &Wave, ar: Rect, clip: Rect, a: f32, pps: f32, alpha: f32, ppp: f32) -> Self {
+        let bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+        Self {
+            gen: w.gen(),
+            ar: bits(ar),
+            clip: bits(clip),
+            src_in: p.src_in,
+            start: p.start,
+            speed: p.speed.to_bits(),
+            a: a.to_bits(),
+            pps: pps.to_bits(),
+            gain: p.gain.min(2.0).to_bits(),
+            alpha: alpha.to_bits(),
+            ppp: ppp.to_bits(),
+        }
+    }
+}
+
+/// Caché de mallas de ondas por pieza (ver `draw_wave`), para no rearmarlas en cada cuadro.
+#[derive(Clone, Default)]
+struct WaveMeshCache {
+    /// Malla por clave, con la hora del último uso: las que ya no se ven se van tirando.
+    map: HashMap<WaveKey, (f64, Arc<egui::Mesh>)>,
+}
+
+/// Cuántos vértices de onda se guardan como mucho: una pantalla llena de piezas de audio pasa de largo por
+/// poco (cada pieza ancha ronda los 15 mil), y en memoria son menos de 10 MB. Al pasar, se tira primero lo
+/// que no se usó hace más de unos segundos y, si aun así sigue pasado, lo menos usado.
+const MAX_WAVE_MESH_VERTS: usize = 300_000;
+/// Cuántas mallas se guardan como mucho (una por pieza de audio que estuvo en pantalla): acota lo que ocupa
+/// el mapa aunque las mallas sean chicas (piezas angostas).
+const MAX_WAVE_MESHES: usize = 1024;
+
+impl WaveMeshCache {
+    /// Vértices sumados de las mallas guardadas.
+    fn verts(&self) -> usize {
+        self.map.values().map(|(_, m)| m.vertices.len()).sum()
+    }
+
+    /// Cuando se pasa de los límites, tira las que no se usaron hace más de unos segundos (dejan de verse hace
+    /// rato y ya no van a servir salvo que el usuario vuelva a ese lugar del zoom) y, si aun así sigue pasado,
+    /// una sola pasada ordenada por antigüedad va tirando las menos usadas hasta volver a entrar.
+    fn sweep(&mut self, now: f64) {
+        if self.map.len() <= MAX_WAVE_MESHES && self.verts() < MAX_WAVE_MESH_VERTS {
+            return;
+        }
+        self.map.retain(|_, (t, _)| now - *t < 5.0);
+        if self.map.len() > MAX_WAVE_MESHES || self.verts() > MAX_WAVE_MESH_VERTS {
+            let mut verts = self.verts();
+            let mut by_age: Vec<(WaveKey, f64)> = self.map.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+            by_age.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (k, _) in by_age {
+                if verts <= MAX_WAVE_MESH_VERTS && self.map.len() <= MAX_WAVE_MESHES {
+                    break;
+                }
+                let (_, m) = self.map.remove(&k).unwrap();
+                verts -= m.vertices.len();
+            }
+        }
+    }
+}
+
+/// La malla de onda de una pieza: lo mismo que el bucle de `draw_wave`, por separado para poder cachearla.
+#[allow(clippy::too_many_arguments)]
+fn wave_mesh(p: &Piece, w: &Wave, ar: Rect, clip: Rect, a: f32, pps: f32, gain: f32, alpha: f32, mid: f32, half: f32, ppp: f32) -> egui::Mesh {
+    let peak_col = wave().gamma_multiply(alpha * 0.45);
+    let rms_col = wave().gamma_multiply(alpha);
+    let px = 1.0 / ppp;
+    let t_at = |x: f32| p.src_at(p.start + ((x - a) / pps * 1e7) as i64);
+    let size = |v: f32| {
+        let v = v * gain;
+        let db = if v > 0.0 { 20.0 * v.log10() } else { -100.0 };
+        (((db + 48.0) / 48.0).clamp(0.0, 1.0) * half).max(px / 2.0)
+    };
+    let mut mesh = egui::Mesh::default();
+    let mut x = (clip.left().max(ar.left()) / px).floor() * px;
+    while x < clip.right().min(ar.right()) {
+        let (peak, rms) = w.range(t_at(x), t_at(x + px));
+        // En las puntas, la barra no pasa de las esquinas redondeadas.
+        let room = mid - rounded_span(ar, x + px / 2.0).min;
+        let (hp, hr) = (size(peak).min(room), size(rms).min(room));
+        mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x, mid - hp), Pos2::new(x + px, mid + hp)), peak_col);
+        mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x, mid - hr), Pos2::new(x + px, mid + hr)), rms_col);
+        x += px;
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::media::{Curve, Frame};
+    use crate::editor::library::Info;
+    use eframe::egui::{LayerId, Order, RawInput};
+
+    fn piece() -> Piece {
+        Piece {
+            id: 1,
+            path: "a.mp4".into(),
+            start: 5_000_0000,
+            len: 60_000_0000,
+            src_in: 2_000_0000,
+            speed: 1.0,
+            gain: 1.0,
+            muted: false,
+            link: 0,
+            fade_in: 0,
+            fade_out: 0,
+            curves: (Curve::default(), Curve::default()),
+            frame: Frame::default(),
+        }
+    }
+
+    fn wave(n: usize) -> Wave {
+        (0..n).map(|k| ((k * 7 % 251) as u8, (k * 11 % 201) as u8)).collect()
+    }
+
+    fn painter(ctx: &egui::Context) -> egui::Painter {
+        egui::Painter::new(ctx.clone(), LayerId::new(Order::Middle, egui::Id::new("test")), Rect::from_min_size(Pos2::ZERO, egui::vec2(40_000.0, 10_000.0)))
+    }
+
+    /// Una onda de una hora a `WAVE_BUCKET`: suficiente para que la malla de una pantalla completa cueste.
+    const LONG_WAVE: usize = 720_000;
+
+    /// Mide lo que cuesta `draw_wave` por cuadro, armado siempre (como estaba) contra servido de caché: una
+    /// pieza de audio de una pantalla completa con una hora de onda visible. Correr a mano con release
+    /// (`cargo test --release -- --ignored --nocapture panels::draw`): en debug tarda mucho.
+    #[test]
+    #[ignore]
+    fn wave_mesh_cache_speeds_up_draw_wave() {
+        let ctx = egui::Context::default();
+        let (ar, a, pps, alpha) = (Rect::from_min_size(Pos2::new(40.0, 10.0), egui::vec2(1_920.0, 60.0)), 40.0, 60.0, 1.0);
+        let pie = piece();
+        let mut info = Info::default();
+        let draw = |info: &Info| {
+            let p = painter(&ctx);
+            ctx.begin_pass(RawInput::default());
+            draw_wave(&p, &pie, Some(info), ar, a, pps, alpha);
+            let _ = ctx.end_pass();
+        };
+        let mut run = |n: usize, fresh_each: bool| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                // Si se rearma siempre (como estaba), cada cuadro una onda nueva (otro número); si no, la misma.
+                info.wave = Some(if fresh_each { wave(LONG_WAVE) } else { info.wave.clone().unwrap() });
+                draw(&info);
+            }
+            t.elapsed().as_secs_f64() * 1000.0 / n as f64
+        };
+        let before = run(5, true);
+        let after = run(20, false);
+        println!("draw_wave por cuadro: rearmado {before:.2} ms, caché {after:.2} ms");
+        assert!((before / after).max(1.0) > 1.0);
+    }
+
+    /// La malla servida de caché tiene que ser igual a la recién armada (misma cantidad de barras, mismos
+    /// índices y mismos vértices), y una onda nueva (otro número, con el mismo contenido) tiene que rearma.
+    #[test]
+    fn wave_cache_serves_the_same_mesh() {
+        let ctx = egui::Context::default();
+        let (ar, a, pps, alpha) = (Rect::from_min_size(Pos2::new(40.0, 10.0), egui::vec2(320.0, 60.0)), 40.0, 60.0, 1.0);
+        let pie = piece();
+        let info = |w: &Wave| {
+            let mut i = Info::default();
+            i.wave = Some(w.clone());
+            i
+        };
+        let w = wave(4_000);
+        let draw = |info: &Info| {
+            let p = painter(&ctx);
+            ctx.begin_pass(RawInput::default());
+            draw_wave(&p, &pie, Some(info), ar, a, pps, alpha);
+            ctx.end_pass()
+        };
+        draw(&info(&w)); // rearma y guarda
+        let out = draw(&info(&w)); // sirve de caché
+        let meshes: Vec<&egui::Mesh> = out.shapes.iter().flat_map(|s| if let Shape::Mesh(m) = &s.shape { Some(m) } else { None }).collect();
+        assert_eq!(meshes.len(), 1);
+        assert!(!meshes[0].vertices.is_empty());
+        let p = painter(&ctx);
+        ctx.begin_pass(RawInput::default());
+        let built = wave_mesh(&pie, &w, ar, ar.shrink(1.0).intersect(p.clip_rect()), a, pps, pie.gain.min(2.0), alpha, ar.center().y, (ar.height() / 2.0 - 4.0).max(1.0), ctx.pixels_per_point());
+        let _ = ctx.end_pass();
+        assert_eq!(meshes[0].indices, built.indices);
+        assert_eq!(meshes[0].vertices.len(), built.vertices.len());
+        for (c, b) in meshes[0].vertices.iter().zip(&built.vertices) {
+            assert_eq!(c.pos.x.total_cmp(&b.pos.x), std::cmp::Ordering::Equal);
+            assert_eq!(c.pos.y.total_cmp(&b.pos.y), std::cmp::Ordering::Equal);
+            assert_eq!(c.color, b.color);
+        }
+        // Una onda reconstruida (mismo contenido, otro número) invalida la caché: su clave es otra y rearma.
+        let rebuilt: Wave = (0..4_000).map(|k| ((k * 7 % 251) as u8, (k * 11 % 201) as u8)).collect();
+        assert_eq!(rebuilt, w); // mismo contenido
+        assert_ne!(WaveKey::of(&pie, &rebuilt, ar, ar, a, pps, alpha, 1.0), WaveKey::of(&pie, &w, ar, ar, a, pps, alpha, 1.0));
+    }
+
+    /// El límite por vértices: con muchas mallas guardadas, `sweep` deja el total dentro del tope.
+    #[test]
+    fn wave_mesh_cache_sweep_bounds_memory() {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(RawInput::default());
+        let mut c = WaveMeshCache::default();
+        for k in 0..40i32 {
+            let mut m = egui::Mesh::default();
+            m.vertices.resize(30_000, egui::epaint::Vertex { pos: Pos2::ZERO, uv: Pos2::ZERO, color: Color32::WHITE });
+            let ar = Rect::from_min_max(Pos2::new(10.0 + k as f32, 0.0), Pos2::new(110.0 + k as f32, 60.0));
+            c.map.insert(WaveKey::of(&piece(), &wave(4), ar, ar, 10.0, 60.0, 1.0, 1.0), (0.0, Arc::new(m)));
+        }
+        assert!(c.verts() > MAX_WAVE_MESH_VERTS);
+        c.sweep(0.0);
+        assert!(c.verts() <= MAX_WAVE_MESH_VERTS);
+        let _ = ctx.end_pass();
+    }
+
+    /// El tope de entradas: aunque las mallas sean chicas y el total de vértices quede abajo, `sweep` no deja
+    /// que el mapa crezca sin límite.
+    #[test]
+    fn wave_mesh_cache_sweep_bounds_entry_count() {
+        let mut c = WaveMeshCache::default();
+        for k in 0..1500i32 {
+            let mut m = egui::Mesh::default();
+            m.vertices.resize(8, egui::epaint::Vertex { pos: Pos2::ZERO, uv: Pos2::ZERO, color: Color32::WHITE });
+            let ar = Rect::from_min_max(Pos2::new(10.0 + k as f32, 0.0), Pos2::new(110.0 + k as f32, 60.0));
+            c.map.insert(WaveKey::of(&piece(), &wave(4), ar, ar, 10.0, 60.0, 1.0, 1.0), (0.0, Arc::new(m)));
+        }
+        assert!(c.verts() < MAX_WAVE_MESH_VERTS);
+        c.sweep(0.0);
+        assert!(c.map.len() <= MAX_WAVE_MESHES);
+    }
+
+    /// La clave tiene que cambiar con cada cosa que cambia la malla dibujada, y no con nada más.
+    #[test]
+    fn wave_key_changes_with_everything_that_changes_the_mesh() {
+        let (ar, clip, a, pps, alpha, ppp) = (Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(110.0, 60.0)), Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 600.0)), 10.0, 60.0, 1.0, 1.0);
+        let (p, w) = (piece(), wave(4));
+        let base = WaveKey::of(&p, &w, ar, clip, a, pps, alpha, ppp);
+        let same = WaveKey::of(&p, &w, ar, clip, a, pps, alpha, ppp);
+        assert_eq!(base, same);
+        let mut q = piece();
+        q.start += 1;
+        assert_ne!(WaveKey::of(&q, &w, ar, clip, a, pps, alpha, ppp), base);
+        let mut q = piece();
+        q.src_in += 1;
+        assert_ne!(WaveKey::of(&q, &w, ar, clip, a, pps, alpha, ppp), base);
+        let mut q = piece();
+        q.speed = 2.0;
+        assert_ne!(WaveKey::of(&q, &w, ar, clip, a, pps, alpha, ppp), base);
+        let mut q = piece();
+        q.gain = 1.25;
+        assert_ne!(WaveKey::of(&q, &w, ar, clip, a, pps, alpha, ppp), base);
+        let mut q = piece();
+        q.muted = true; // no cambia la clave: la muda no llega a dibujar la onda
+        assert_eq!(WaveKey::of(&q, &w, ar, clip, a, pps, alpha, ppp), base);
+        assert_ne!(WaveKey::of(&p, &wave(4), ar, clip, a, pps, alpha, ppp), base); // otra onda: otro número
+        assert_ne!(WaveKey::of(&p, &w, ar.translate(egui::vec2(1.0, 0.0)), clip, a, pps, alpha, ppp), base);
+        assert_ne!(WaveKey::of(&p, &w, ar, clip.translate(egui::vec2(0.5, 0.0)), a, pps, alpha, ppp), base);
+        assert_ne!(WaveKey::of(&p, &w, ar, clip, a + 1.0, pps, alpha, ppp), base);
+        assert_ne!(WaveKey::of(&p, &w, ar, clip, a, pps * 1.01, alpha, ppp), base);
+        assert_ne!(WaveKey::of(&p, &w, ar, clip, a, pps, alpha * 0.5, ppp), base);
+        assert_ne!(WaveKey::of(&p, &w, ar, clip, a, pps, alpha, ppp * 2.0), base);
     }
 }

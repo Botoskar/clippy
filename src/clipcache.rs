@@ -31,11 +31,39 @@ struct Cached {
 }
 
 /// Forma de onda como la guardan los editores: pico y volumen medio (RMS) de cada `WAVE_BUCKET`, 0..255.
-#[derive(Clone, Default)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+///
+/// `gen` es un número que cambia en cada forma de onda nueva (parcial, completa o leída de la caché): le sirve
+/// al editor para saber cuándo rearmar lo que dibuja. Dos ondas con el mismo contenido son iguales aunque
+/// difieran en `gen`.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Wave {
+    gen: u64,
     peak: Vec<u8>,
     rms: Vec<u8>,
+}
+
+/// Una vacía, con número propio: ni siquiera dos ondas vacías comparten número (cada una invalida su caché
+/// por separado). `gen` no vuelve a 0 en ninguna forma de onda nueva.
+impl Default for Wave {
+    fn default() -> Self {
+        wave_with_gen(Vec::new(), Vec::new())
+    }
+}
+
+/// Número de la próxima forma de onda nueva: uno distinto por cada onda que se arma.
+static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl PartialEq for Wave {
+    fn eq(&self, o: &Self) -> bool {
+        self.peak == o.peak && self.rms == o.rms
+    }
+}
+impl Eq for Wave {}
+
+/// Una forma de onda nueva (parcial, completa o leída de la caché), con número propio.
+fn wave_with_gen(peak: Vec<u8>, rms: Vec<u8>) -> Wave {
+    Wave { gen: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed), peak, rms }
 }
 
 impl Wave {
@@ -47,6 +75,11 @@ impl Wave {
     #[cfg(feature = "devtools")]
     pub fn len(&self) -> usize {
         self.peak.len()
+    }
+
+    /// El número que cambia cuando esta forma de onda se reemplaza por otra (para cachés de dibujo).
+    pub fn gen(&self) -> u64 {
+        self.gen
     }
 
     /// (pico, RMS) entre 0 y 1 de lo que suena entre `t0` y `t1` (100 ns): el pico más alto del tramo y
@@ -118,7 +151,7 @@ impl WaveBuilder {
 
     /// Copia de lo decodificado hasta ahora, para mostrar avance mientras se termina de leer.
     pub fn snapshot(&self) -> Wave {
-        Wave { peak: self.peak.clone(), rms: self.rms.clone() }
+        wave_with_gen(self.peak.clone(), self.rms.clone())
     }
 
     /// Saca los valores ya cerrados (la grabadora arma la forma de onda de a poco, mientras graba).
@@ -130,7 +163,7 @@ impl WaveBuilder {
         if self.n > 0 {
             self.flush();
         }
-        Wave { peak: self.peak, rms: self.rms }
+        Wave { gen: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed), peak: self.peak, rms: self.rms }
     }
 }
 
@@ -138,7 +171,7 @@ impl WaveBuilder {
 impl FromIterator<(u8, u8)> for Wave {
     fn from_iter<I: IntoIterator<Item = (u8, u8)>>(it: I) -> Self {
         let (peak, rms) = it.into_iter().unzip();
-        Wave { peak, rms }
+        wave_with_gen(peak, rms)
     }
 }
 
@@ -283,7 +316,7 @@ pub fn load(p: &Path) -> Option<(Wave, Vec<i64>, Option<i64>)> {
     if let Ok(file) = std::fs::File::options().write(true).open(&f) {
         let _ = file.set_modified(SystemTime::now());
     }
-    Some((Wave { peak, rms }, c.keyframes, c.cam_src))
+    Some((wave_with_gen(peak, rms), c.keyframes, c.cam_src))
 }
 
 pub fn save(p: &Path, wave: &Wave, keyframes: &[i64]) {
@@ -418,6 +451,15 @@ mod tests {
     }
 
     #[test]
+    fn wave_default_always_gets_a_fresh_gen() {
+        // Ninguna forma de onda nueva comparte número con otra (ni aun las vacías), para que las cachés de
+        // dibujo no sirvan una onda vieja.
+        assert_ne!(Wave::default().gen(), Wave::default().gen());
+        assert_ne!(Wave::default().gen(), Wave { gen: 0, peak: vec![], rms: vec![] }.gen());
+        assert_eq!(Wave::default(), Wave::default()); // y el igual sigue siendo por contenido
+    }
+
+    #[test]
     fn clear_all_strips_wave_but_keeps_cam_src() {
         let d = cache_dir();
         let path = write_cam_cache(&d, "keep_cam.json", Some(5_000_000));
@@ -499,7 +541,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&d);
         d.push("e.mp4");
         std::fs::write(&d, b"x").unwrap();
-        save_with_cam(&d, &Wave { peak: vec![9], rms: vec![9] }, &[], Some(-123));
+        save_with_cam(&d, &wave_with_gen(vec![9], vec![9]), &[], Some(-123));
         assert_eq!(stored_cam_src(&d), Some(-123));
         let cache = cache_file(&d);
         let _ = std::fs::remove_file(&d);
@@ -512,7 +554,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let media = dir.join("clip.cam.mp4");
         std::fs::write(&media, b"cam").unwrap();
-        let wave = Wave { peak: vec![1, 2], rms: vec![1, 2] };
+        let wave = Wave { gen: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed), peak: vec![1, 2], rms: vec![1, 2] };
         save_with_cam(&media, &wave, &[10], Some(42));
         save(&media, &wave, &[10, 20]);
         let kept = load(&media).and_then(|(_, _, c)| c);

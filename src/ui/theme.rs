@@ -18,7 +18,6 @@ pub const CONTROL_HEIGHT: f32 = 34.0;
 pub const SIDEBAR_WIDTH: f32 = 304.0;
 pub const TOPBAR_HEIGHT: f32 = 64.0;
 pub const OUTER_MARGIN: f32 = 14.0;
-pub const LABEL_WIDTH: f32 = 208.0;
 pub const COLUMN_GAP: f32 = 16.0;
 pub const CONTROL_WIDTH: f32 = 492.0;
 /// Ancho de columna de contenido en Ajustes: CARD_PADDING*2 + LABEL_WIDTH + COLUMN_GAP + CONTROL_WIDTH.
@@ -226,6 +225,8 @@ pub struct ThemeTokens {
     /// Fondo y texto del ítem activo de la navegación (en los acabados viejos, acento y `on_accent`).
     pub nav_active: Color32,
     pub nav_active_fg: Color32,
+    /// Ícono del ítem activo de la navegación (acento en Estudio; en los acabados viejos, el texto del activo).
+    pub nav_active_icon: Color32,
     /// Fondo y texto de la opción elegida de un control segmentado (en los acabados viejos, acento y `on_accent`).
     pub seg_active: Color32,
     pub seg_active_fg: Color32,
@@ -508,6 +509,7 @@ impl ThemeTokens {
         } else {
             (accent, on_accent)
         };
+        let nav_active_icon = if studio { accent } else { nav_active_fg };
         let (seg_active, seg_active_fg) = if studio {
             (rgb(if dark { (35, 37, 41) } else { (255, 255, 255) }), text_primary)
         } else {
@@ -545,6 +547,7 @@ impl ThemeTokens {
             panel_stroke_bottom,
             nav_active,
             nav_active_fg,
+            nav_active_icon,
             seg_active,
             seg_active_fg,
             toggle_off,

@@ -65,6 +65,8 @@ fn glass_card_impl(ui: &mut Ui, elevated: bool, padding: Margin, add: impl FnOnc
 const SEG_H: f32 = CONTROL_HEIGHT;
 const SEG_INSET: f32 = 3.0;
 const SEG_PAD: f32 = 16.0;
+/// Aire a los costados del texto en el segmentado que se ajusta al contenido.
+const SEG_PAD_HUG: f32 = 28.0;
 
 fn text_width(ui: &Ui, text: &str) -> f32 {
     ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(14.0), Color32::PLACEHOLDER).size().x
@@ -73,14 +75,30 @@ fn text_width(ui: &Ui, text: &str) -> f32 {
 /// Control segmentado con pill que se desliza con física de resorte entre opciones.
 /// Si las opciones no entran en una línea, cae a desplegable.
 pub fn animated_segmented_control<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
+    segmented_control(ui, v, opts, false)
+}
+
+/// Segmentado del ancho de su contenido (no llena la columna). Si no entra, cae a un desplegable.
+pub fn segmented_hug<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
+    segmented_control(ui, v, opts, true)
+}
+
+fn segmented_control<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, opts: &[(T, &str)], hug: bool) -> bool {
     let width = ui.available_width();
-    let need: Vec<f32> = opts.iter().map(|(_, l)| text_width(ui, l) + SEG_PAD).collect();
-    if need.iter().sum::<f32>() + 2.0 * SEG_INSET > width {
-        return crate::ui_kit::theme::dropdown(ui, v, opts);
+    let pad = if hug { SEG_PAD_HUG } else { SEG_PAD };
+    let need: Vec<f32> = opts.iter().map(|(_, l)| text_width(ui, l) + pad).collect();
+    let total_need = need.iter().sum::<f32>() + 2.0 * SEG_INSET;
+    if total_need > width {
+        return if hug {
+            crate::ui_kit::theme::dropdown_width(ui, v, opts, crate::ui_kit::theme::DROPDOWN_W)
+        } else {
+            crate::ui_kit::theme::dropdown(ui, v, opts)
+        };
     }
     let t = tok();
     let radius = if t.finish == SurfaceFinish::Brutalist { t.corner_radius_md.min(2.0) } else { (SEG_H * 0.5).min(t.pill_radius) };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, SEG_H), Sense::hover());
+    let w = if hug { total_need } else { width };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, SEG_H), Sense::hover());
     let inner = rect.shrink(SEG_INSET);
     let n = opts.len().max(1) as f32;
     let equal = inner.width() / n;
@@ -363,6 +381,13 @@ mod tests {
                 let mut seg = 1u32;
                 let changed = animated_segmented_control(ui, &mut seg, &[(1, "Uno"), (2, "Dos"), (3, "Tres")]);
                 assert!(!changed);
+                let _ = segmented_hug(ui, &mut seg, &[(1, "Uno"), (2, "Dos")]);
+                // Angosto: el segmentado que se ajusta al contenido cae a desplegable sin romper nada.
+                ui.scope(|ui| {
+                    ui.set_max_width(90.0);
+                    let mut hug = 1u32;
+                    let _ = segmented_hug(ui, &mut hug, &[(1, "Uno"), (2, "Dos")]);
+                });
                 let mut on = false;
                 let _ = animated_toggle(ui, &mut on);
                 let _ = glass_slider(ui, &mut 50u32, 0..=100, "%");

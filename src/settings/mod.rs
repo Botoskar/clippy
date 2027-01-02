@@ -20,10 +20,10 @@ use crate::ui_kit::watch::Watcher;
 use crate::ui_kit::window::{maximize_once, single_instance, window_options};
 mod news;
 mod pages;
+use pages::{SUBNAV_GAP, SUBNAV_SIDE_MIN, SUBNAV_W};
 
-use crate::ui::theme::{CONTENT_WIDTH, OUTER_MARGIN, ROW_GAP, SECTION_GAP, SIDEBAR_WIDTH};
+use crate::ui::theme::{CONTENT_WIDTH, OUTER_MARGIN, SECTION_GAP, SIDEBAR_WIDTH};
 
-const LABEL_W: f32 = crate::ui::theme::LABEL_WIDTH;
 /// Tamaño mínimo de la ventana: entra en lo que deja maximizada una pantalla de 1366×768 al 125 % (1093×543).
 const MIN_SIZE: [f32; 2] = [760.0, 520.0];
 /// Ayuda mientras se espera una tecla nueva (Inicio y Atajos).
@@ -207,6 +207,18 @@ impl SettingsApp {
         }
         s.poll_outside(&ctx);
         s
+    }
+
+    /// Dibuja la página elegida en medio de la subnavegación.
+    fn current_page(&mut self, ui: &mut egui::Ui) {
+        match self.page {
+            Page::Capture => self.capture_page(ui),
+            Page::Audio => self.audio_page(ui),
+            Page::TimingKeys => self.timing_keys_page(ui),
+            Page::Storage => self.storage_page(ui),
+            Page::DiscordShare => self.discord_share_page(ui),
+            Page::Appearance => self.appearance_page(ui),
+        }
     }
 
     fn apply(&mut self) {
@@ -601,22 +613,50 @@ impl eframe::App for SettingsApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().inner_margin(Margin::same(OUTER_MARGIN)))
             .show(ctx, |ui| {
-                ui.multiply_opacity(0.35 + 0.65 * page_p);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(ROW_GAP);
-                    centered(ui, CONTENT_WIDTH, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, ROW_GAP);
-                        match self.page {
-                            Page::Capture => self.capture_page(ui),
-                            Page::Audio => self.audio_page(ui),
-                            Page::TimingKeys => self.timing_keys_page(ui),
-                            Page::Storage => self.storage_page(ui),
-                            Page::DiscordShare => self.discord_share_page(ui),
-                            Page::Appearance => self.appearance_page(ui),
-                        }
+                let side_nav = ui.available_width() >= SUBNAV_SIDE_MIN;
+                if side_nav {
+                    // El bloque subnavegación + página se centra entero cuando sobra ancho (1920).
+                    let avail = ui.available_width();
+                    let content_w = CONTENT_WIDTH.min(avail - SUBNAV_W - SUBNAV_GAP).max(200.0);
+                    let pad = ((avail - (SUBNAV_W + SUBNAV_GAP + content_w)) / 2.0).max(0.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let h = ui.available_height();
+                        ui.add_space(pad);
+                        ui.allocate_ui_with_layout(egui::vec2(SUBNAV_W, h), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(SUBNAV_W);
+                            self.subnav_side(ui);
+                        });
+                        ui.add_space(SUBNAV_GAP);
+                        ui.allocate_ui_with_layout(egui::vec2(content_w, h), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(content_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("ajustes", self.page as u8))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.multiply_opacity(0.35 + 0.65 * page_p);
+                                    ui.set_width(content_w);
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                    self.current_page(ui);
+                                    ui.add_space(SECTION_GAP + OUTER_MARGIN + 10.0);
+                                });
+                        });
                     });
-                    ui.add_space(SECTION_GAP + OUTER_MARGIN);
-                });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("ajustes", self.page as u8))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.multiply_opacity(0.35 + 0.65 * page_p);
+                            self.subnav_tabs(ui);
+                            ui.add_space(14.0);
+                            centered(ui, CONTENT_WIDTH, |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                self.current_page(ui);
+                            });
+                            ui.add_space(SECTION_GAP + OUTER_MARGIN + 10.0);
+                        });
+                }
             });
 
         if self.cfg != self.prev {

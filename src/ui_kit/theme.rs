@@ -9,7 +9,7 @@ use eframe::egui::{self, Align, Color32, CursorIcon, FontFamily, FontId, Galley,
 use eframe::egui::emath::TSTransform;
 
 use crate::i18n::tr;
-use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP, SECTION_GAP};
+use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP};
 
 /// Colores semánticos del tema oscuro (Clippy solo usa este tema hasta la fase de tema claro).
 pub mod colors {
@@ -276,7 +276,7 @@ pub mod colors {
     }
 }
 #[allow(unused_imports)] // `live` y `warn` quedan listos para S2+ sin rediseño en S1.
-pub use colors::{accent, bg, border, card, control, control_hover, danger, icon, line, live, muted, on_strong, on_video, piece_selected, primary_hover, selection,
+pub use colors::{accent, bg, border, card, control, control_hover, danger, faint, icon, line, live, muted, on_strong, on_video, piece_selected, primary_hover, selection,
     strong, text, track_audio, track_lane, track_video, warn, wave,
 };
 
@@ -726,6 +726,14 @@ pub enum Glyph {
     /// Cuatro esquinas hacia afuera (pantalla completa) y hacia adentro (salir de pantalla completa).
     Fullscreen,
     ExitFullscreen,
+    /// Monitor (Captura: qué pantalla se graba).
+    Monitor,
+    /// Teclado (Tiempos y atajos).
+    Keyboard,
+    /// Paleta de pintor (Apariencia).
+    Palette,
+    /// Avión de papel (Discord: enviar clips).
+    Send,
 }
 
 /// Ancho del ícono y espacio hasta el texto.
@@ -841,6 +849,49 @@ fn glyph_shapes(g: Glyph, c: Pos2, col: Color32) -> Vec<Shape> {
                 .map(|(x, y)| Shape::line(vec![p(x, y * 0.35), p(x * k, y * k), p(x * 0.35, y)], st))
                 .collect()
         }
+        Glyph::Monitor => vec![
+            Shape::rect_stroke(Rect::from_min_max(p(-1.0, -0.85), p(1.0, 0.45)), 2.0, st),
+            Shape::line(vec![p(0.0, 0.45), p(0.0, 0.85)], st),
+            Shape::line_segment([p(-0.5, 0.85), p(0.5, 0.85)], st),
+        ],
+        Glyph::Keyboard => {
+            let mut v = vec![Shape::rect_stroke(Rect::from_min_max(p(-1.0, -0.62), p(1.0, 0.62)), 2.0, st)];
+            for x in [-0.55, 0.0, 0.55] {
+                v.push(Shape::line_segment([p(x - 0.14, -0.2), p(x + 0.14, -0.2)], st));
+            }
+            v.push(Shape::line_segment([p(-0.4, 0.28), p(0.4, 0.28)], st));
+            v
+        }
+        Glyph::Palette => {
+            let mut v = vec![
+                // Contorno de paleta con la muesca del pulgar abajo a la derecha.
+                Shape::closed_line(
+                    vec![
+                        p(0.95, 0.0),
+                        p(0.86, -0.56),
+                        p(0.45, -0.92),
+                        p(-0.2, -0.98),
+                        p(-0.72, -0.62),
+                        p(-0.98, 0.0),
+                        p(-0.82, 0.62),
+                        p(-0.32, 0.95),
+                        p(0.2, 0.82),
+                        p(0.12, 0.42),
+                        p(0.45, 0.42),
+                        p(0.72, 0.22),
+                    ],
+                    st,
+                ),
+            ];
+            for (x, y) in [(-0.42, -0.34), (-0.02, -0.55), (-0.5, 0.16)] {
+                v.push(Shape::circle_filled(p(x, y), 0.13 * s, col));
+            }
+            v
+        }
+        Glyph::Send => vec![
+            Shape::closed_line(vec![p(1.0, -0.9), p(0.34, 0.95), p(0.0, 0.25), p(-0.95, -0.1)], st),
+            Shape::line_segment([p(1.0, -0.9), p(0.0, 0.25)], st),
+        ],
     }
 }
 
@@ -1054,17 +1105,34 @@ pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]
     crate::ui::widgets::animated_segmented_control(ui, v, opts)
 }
 
+/// Segmentado del ancho de su contenido. Si las opciones no entran en el ancho disponible,
+/// cae a un desplegable angosto (`DROPDOWN_W`).
+pub fn seg_hug<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
+    crate::ui::widgets::segmented_hug(ui, v, opts)
+}
+
+/// Ancho de un desplegable de ajustes (la columna de control puede ser más ancha).
+pub const DROPDOWN_W: f32 = 250.0;
+
 /// Desplegable que llena el ancho, como el del micrófono: para listas largas, que cambian según la PC o que se eligen
 /// una vez. Si el texto elegido no entra se corta con "…" y se ve entero al pasar el mouse.
 pub fn dropdown<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)]) -> bool {
+    dropdown_width(ui, v, opts, f32::INFINITY)
+}
+
+/// Como `dropdown`, con un ancho máximo: el botón queda en `min(ancho libre, max_w)` y alineado a la derecha.
+pub fn dropdown_width<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &str)], max_w: f32) -> bool {
     let current = opts.iter().find(|(o, _)| o == v).map_or("", |(_, l)| *l);
     let mut changed = false;
     let id = ui.next_auto_id();
+    let width = ui.available_width().min(max_w);
     ui.scope(|ui| {
+        // Limita el ancho disponible para que el texto largo no estire el botón más allá de `width`.
+        ui.set_max_width(width);
         // Más aire entre el texto y la flecha para que los nombres largos no queden pegados.
         ui.spacing_mut().icon_spacing = 14.0;
         egui::ComboBox::from_id_salt(id)
-            .width(ui.available_width())
+            .width(width)
             .truncate()
             .selected_text(current)
             .show_ui(ui, |ui| {
@@ -1076,12 +1144,6 @@ pub fn dropdown<T: PartialEq + Copy>(ui: &mut egui::Ui, v: &mut T, opts: &[(T, &
             .on_hover_text(current);
     });
     changed
-}
-
-pub fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    caption(ui, title);
-    card_panel(ui, add);
-    ui.add_space(SECTION_GAP);
 }
 
 /// Tarjeta de ajustes con estilo glass (delega en `ui::widgets::glass_card`).
@@ -1133,61 +1195,104 @@ pub fn row(ui: &mut egui::Ui, label: &str, label_w: f32, add: impl FnOnce(&mut e
     );
 }
 
-/// Texto secundario debajo de una fila, alineado con la columna de controles.
-pub fn hint(ui: &mut egui::Ui, indent: f32, text: impl Into<String>) {
-    ui.horizontal(|ui| {
-        ui.add_space(indent);
-        hint_label(ui, text);
-    });
-}
-
-/// Texto secundario donde va (por ejemplo, al lado de un interruptor).
-pub fn hint_label(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.add(egui::Label::new(RichText::new(text.into()).size(12.5).color(muted())).wrap());
-}
-
-/// Ancho desde el que una fila de ajuste pone la explicación y el control lado a lado (si no, uno arriba del otro).
-const SETTING_SIDE_BY_SIDE: f32 = 600.0;
-
-/// Fila de ajuste: el nombre y qué hace a la izquierda, el control a la derecha. Si no hay ancho, el control va abajo.
-/// El control ocupa una columna fija: los selectores y deslizadores la llenan, los interruptores van a su derecha.
-// La usa la sección «Right now» y el nuevo layout de ajustes (Fase 5, con `pages.rs` de 0.4.11).
-#[allow(dead_code)]
-pub fn setting(ui: &mut egui::Ui, title: &str, about: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
-    let about = about.into();
-    let title_block = |ui: &mut egui::Ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(RichText::new(title).family(bold()).size(14.5).color(text()));
-        if !about.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&about).size(12.5).color(muted())).wrap());
-        }
-    };
+/// Encabezado de página de Ajustes: ícono en un cuadrado redondeado de 40 px, título y subtítulo.
+pub fn page_header(ui: &mut egui::Ui, icon: Glyph, title: &str, subtitle: &str) {
+    const ICON_BOX: f32 = 40.0;
+    const GAP: f32 = 14.0;
+    const TITLE_GAP: f32 = 4.0;
+    const TITLE_SIZE: f32 = 22.0;
+    const SUB_SIZE: f32 = 13.5;
     let total = ui.available_width();
-    if total < SETTING_SIDE_BY_SIDE {
-        ui.vertical(|ui| {
-            ui.set_width(total);
-            title_block(ui);
-            ui.add_space(4.0);
-            add(ui);
-        });
-        return;
+    let top = ui.available_rect_before_wrap().min;
+    let text_w = (total - ICON_BOX - GAP).max(80.0);
+    let title_font = FontId::new(TITLE_SIZE, bold());
+    let sub_font = FontId::proportional(SUB_SIZE);
+    let title_g = ui.painter().layout_job(LayoutJob::simple(title.to_owned(), title_font, Color32::PLACEHOLDER, text_w));
+    let sub_g = (!subtitle.is_empty()).then(|| ui.painter().layout_job(LayoutJob::simple(subtitle.to_owned(), sub_font, Color32::PLACEHOLDER, text_w)));
+    let text_h = title_g.size().y + sub_g.as_ref().map_or(0.0, |g| TITLE_GAP + g.size().y);
+    let h = ICON_BOX.max(text_h);
+    let t = crate::ui::theme::tokens();
+    let icon_rect = Rect::from_min_size(egui::pos2(top.x, top.y + (h - ICON_BOX) / 2.0), Vec2::splat(ICON_BOX));
+    let p = ui.painter();
+    p.rect_filled(icon_rect, t.corner_radius_md, t.card_fill);
+    p.rect_stroke(icon_rect.shrink(0.5), t.corner_radius_md, Stroke::new(t.border_width.min(1.0), t.panel_stroke_top));
+    p.extend(glyph(icon, icon_rect.center(), 18.0, accent()));
+    let text_x = top.x + ICON_BOX + GAP;
+    let text_y = top.y + (h - text_h) / 2.0;
+    let title_h = title_g.size().y;
+    p.galley(egui::pos2(text_x, text_y), title_g, text());
+    if let Some(g) = sub_g {
+        p.galley(egui::pos2(text_x, text_y + title_h + TITLE_GAP), g, muted());
     }
-    let control_w = (total * 0.48).min(440.0);
-    let gap = 28.0;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(egui::vec2(total - control_w - gap, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(total - control_w - gap);
-            ui.add_space(2.0);
-            title_block(ui);
-        });
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(egui::vec2(control_w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(control_w);
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-            add(ui);
-        });
-    });
+    ui.allocate_space(egui::vec2(total, h));
+}
+
+/// Fila de ajuste: título y descripción de una línea (qué cambia al tocarlo) a la izquierda, control a la derecha.
+/// Mínimo 44 px de alto; dibuja la línea fina que la separa de la fila anterior de la misma tarjeta.
+/// Si no hay ancho para los dos, el control pasa abajo. El control se agrega de derecha a izquierda
+/// (el primer widget queda pegado al borde derecho).
+pub fn setting_row(ui: &mut egui::Ui, title: &str, desc: &str, add: impl FnOnce(&mut egui::Ui)) {
+    const PAD_Y: f32 = 12.0;
+    const MIN_H: f32 = 44.0;
+    const GAP_X: f32 = 24.0;
+    const GAP_Y: f32 = 10.0;
+    const MIN_TEXT: f32 = 190.0;
+    const MAX_CTRL: f32 = 400.0;
+    const SIDE_BY_SIDE: f32 = 540.0;
+    const CTRL_BAND: f32 = 36.0;
+    const TITLE_SIZE: f32 = 14.5;
+    const DESC_SIZE: f32 = 12.5;
+    const TITLE_GAP: f32 = 3.0;
+
+    let total = ui.available_width();
+    let origin = ui.available_rect_before_wrap().min;
+    // La primera fila de la tarjeta no lleva línea arriba; las demás sí.
+    let first = origin.y <= ui.max_rect().top() + 0.5;
+    let sep = if first { 0.0 } else { 1.0 };
+    if !first {
+        ui.painter().hline(origin.x..=(origin.x + total), origin.y + 0.5, Stroke::new(1.0_f32, line()));
+    }
+    let top = origin.y + sep;
+    let wide = total >= SIDE_BY_SIDE;
+    let (text_w, ctrl_w) = if wide {
+        let ctrl_w = (total - MIN_TEXT - GAP_X).clamp(120.0, MAX_CTRL);
+        (total - ctrl_w - GAP_X, ctrl_w)
+    } else {
+        (total, total)
+    };
+    let title_g = ui.painter().layout_job(LayoutJob::simple(title.to_owned(), FontId::new(TITLE_SIZE, bold()), Color32::PLACEHOLDER, text_w));
+    let desc_g = (!desc.is_empty()).then(|| ui.painter().layout_job(LayoutJob::simple(desc.to_owned(), FontId::proportional(DESC_SIZE), Color32::PLACEHOLDER, text_w)));
+    let title_h = title_g.size().y;
+    let text_h = title_h + desc_g.as_ref().map_or(0.0, |g| TITLE_GAP + g.size().y);
+
+    let height = if wide {
+        let row_h = (text_h + 2.0 * PAD_Y).max(MIN_H);
+        let text_y = top + (row_h - text_h) / 2.0;
+        let p = ui.painter();
+        p.galley(egui::pos2(origin.x, text_y), title_g, text());
+        if let Some(g) = desc_g {
+            p.galley(egui::pos2(origin.x, text_y + title_h + TITLE_GAP), g, muted());
+        }
+        let ctrl_rect = Rect::from_min_size(egui::pos2(origin.x + total - ctrl_w, top), egui::vec2(ctrl_w, row_h));
+        let mut ctrl_ui = ui.new_child(egui::UiBuilder::new().max_rect(ctrl_rect).layout(Layout::right_to_left(Align::Center)));
+        ctrl_ui.spacing_mut().item_spacing.x = 8.0;
+        add(&mut ctrl_ui);
+        row_h
+    } else {
+        let text_y = top + PAD_Y;
+        let p = ui.painter();
+        p.galley(egui::pos2(origin.x, text_y), title_g, text());
+        if let Some(g) = desc_g {
+            p.galley(egui::pos2(origin.x, text_y + title_h + TITLE_GAP), g, muted());
+        }
+        let ctrl_top = text_y + text_h + GAP_Y;
+        let ctrl_rect = Rect::from_min_size(egui::pos2(origin.x, ctrl_top), egui::vec2(total, CTRL_BAND));
+        let mut ctrl_ui = ui.new_child(egui::UiBuilder::new().max_rect(ctrl_rect).layout(Layout::right_to_left(Align::Center)));
+        ctrl_ui.spacing_mut().item_spacing.x = 8.0;
+        add(&mut ctrl_ui);
+        PAD_Y + text_h + GAP_Y + CTRL_BAND + PAD_Y
+    };
+    ui.allocate_space(egui::vec2(total, sep + height));
 }
 
 /// Etiqueta chica tipo pill con tinte y borde nítido del color semántico.
@@ -1872,6 +1977,35 @@ mod tests {
         assert_eq!(fills, 2, "rellenos separados: fondo y tarjeta");
         assert_eq!(borders, 2, "los dos bordes finos quedaron como formas aparte");
         assert_eq!(hard, 1, "el borde opaco de 2 px (Brutalist) no se toca");
+    }
+
+    #[test]
+    fn setting_row_y_page_header_se_dibujan_en_ancho_y_angosto() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx, true);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                page_header(ui, Glyph::Monitor, "Captura", "Una descripción que puede ocupar dos líneas si hace falta.");
+                for w in [320.0_f32, 700.0_f32] {
+                    ui.scope(|ui| {
+                        ui.set_max_width(w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let y0 = ui.cursor().min.y;
+                        let mut on = false;
+                        setting_row(ui, "Iniciar con Windows", "Abre ClipEz al prender la PC y queda grabando.", |ui| {
+                            let _ = toggle(ui, &mut on);
+                        });
+                        assert!(ui.cursor().min.y - y0 >= 44.0, "alto mínimo de 44 px con ancho {w}");
+                        let y1 = ui.cursor().min.y;
+                        let mut pick = 0u32;
+                        setting_row(ui, "Calidad", "Más calidad se ve mejor y pesa más.", |ui| {
+                            let _ = seg_hug(ui, &mut pick, &[(0, "Media"), (1, "Alta"), (2, "Personalizada")]);
+                        });
+                        assert!(ui.cursor().min.y - y1 >= 44.0, "alto mínimo de 44 px con ancho {w}");
+                    });
+                }
+            });
+        });
     }
 
     fn hard_fill() -> Color32 {

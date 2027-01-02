@@ -236,7 +236,12 @@ impl EditorApp {
             .rect;
             let time = format!("{}  /  {}", fmt_time(pos), fmt_time(total));
             let gap = ui.spacing().item_spacing.x;
-            let tw = ui.painter().layout_no_wrap(time.clone(), FontId::proportional(15.0), text()).size().x;
+            // Los dígitos de Jakarta son proporcionales ("0" es el más ancho): medimos contra la plantilla de ceros
+            // del total a ambos lados para que el botón de reproducir y el tiempo no se corran al cambiar de dígito.
+            let font = FontId::proportional(15.0);
+            let width = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), text()).size().x;
+            let total_zeros = digit_template(&fmt_time(total));
+            let tw = width(&time).max(width(&format!("{total_zeros}  /  {total_zeros}")));
             let (lo, hi) = (left.right() + gap, right.left() - gap);
             // Sin lugar para el tiempo (solo en una ventana más angosta que la mínima), queda reproducir solo.
             let show_time = hi - lo >= PLAY + PLAY_GAP + tw;

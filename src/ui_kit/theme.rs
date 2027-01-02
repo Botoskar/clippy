@@ -483,10 +483,6 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
 /// Fuentes de la app: Plus Jakarta Sans incrustada (14 caras) y los respaldos de Windows para símbolos, emoji y CJK.
 fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::empty();
-    for face in JAKARTA_FACES {
-        let key = jakarta_key(face.weight, face.italic);
-        fonts.font_data.insert(key.into(), egui::FontData::from_static(face.bytes).tweak(jakarta_tweak()));
-    }
     let mut add = |file: &str, tweak: egui::FontTweak| {
         let data = windows_font(file)?;
         fonts.font_data.insert(file.into(), egui::FontData::from_static(data).tweak(tweak));
@@ -499,9 +495,20 @@ fn font_definitions() -> egui::FontDefinitions {
     // de Jakarta, y el corrimiento vertical que se le aplicaba a Segoe cuando era la fuente principal los desalinearía.
     let rest = ["seguisym.ttf", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"].map(|f| add(f, egui::FontTweak::default()));
     let fallbacks: Vec<String> = main.into_iter().chain(rest.into_iter().flatten()).collect();
+    add_jakarta_fonts(&mut fonts, &fallbacks);
+    fonts
+}
+
+/// Registra las 14 caras de Plus Jakarta Sans y las familias que usa la app (las nombradas por peso y las de egui),
+/// cada una seguida de `fallbacks`. Los tests que verifican los glifos de Jakarta lo llaman con `fallbacks` vacío.
+fn add_jakarta_fonts(fonts: &mut egui::FontDefinitions, fallbacks: &[String]) {
+    for face in JAKARTA_FACES {
+        let key = jakarta_key(face.weight, face.italic);
+        fonts.font_data.insert(key.into(), egui::FontData::from_static(face.bytes).tweak(jakarta_tweak()));
+    }
     let chain = |face: &str| std::iter::once(face.to_owned()).chain(fallbacks.iter().cloned()).collect::<Vec<_>>();
     // Cada peso tiene su propia familia nombrada (`jakarta-200` ... `jakarta-800` y `...i`), siempre con los
-    // respaldos de Windows detrás.
+    // respaldos de Windows detrás si los hay.
     for face in JAKARTA_FACES {
         fonts.families.insert(jakarta_weight(face.weight, face.italic), chain(jakarta_key(face.weight, face.italic)));
     }
@@ -511,7 +518,6 @@ fn font_definitions() -> egui::FontDefinitions {
     fonts.families.insert(FontFamily::Monospace, regular);
     fonts.families.insert(self::bold(), chain(jakarta_key(600, false)));
     fonts.families.insert(italic(), chain(jakarta_key(400, true)));
-    fonts
 }
 
 /// Plus Jakarta Sans no necesita el corrimiento vertical que se le aplicaba a Segoe UI: arranca con los valores
@@ -1171,6 +1177,12 @@ pub fn fmt_clock(s: u64) -> String {
     }
 }
 
+/// Reemplaza cada dígito ASCII por '0' (el más ancho en Plus Jakarta Sans) y conserva separadores y el resto:
+/// sirve para medir una plantilla de ancho estable mientras cambian los números de un tiempo.
+pub fn digit_template(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect()
+}
+
 /// Bytes -> "850 MB" o "2.05 GB"
 pub fn fmt_bytes(b: f64) -> String {
     if b >= 1e9 {
@@ -1578,11 +1590,19 @@ mod tests {
 
     #[test]
     fn jakarta_dibuja_los_acentos_en_todas_las_familias() {
+        // Solo caras de Jakarta, sin respaldos de Windows: si faltara un glifo en Jakarta, este test lo detecta.
+        let mut fonts = egui::FontDefinitions::empty();
+        add_jakarta_fonts(&mut fonts, &[]);
+        assert_eq!(fonts.families.len(), 18);
+        for chain in fonts.families.values() {
+            assert_eq!(chain.len(), 1, "este test no tiene que tener respaldos");
+        }
         let ctx = egui::Context::default();
-        ctx.set_fonts(font_definitions());
+        ctx.set_fonts(fonts);
         let _ = ctx.run(egui::RawInput::default(), |_| {});
         let mut families: Vec<FontFamily> = JAKARTA_FACES.iter().map(|f| jakarta_weight(f.weight, f.italic)).collect();
         families.extend([FontFamily::Proportional, FontFamily::Monospace, bold(), italic()]);
+        assert_eq!(families.len(), 18);
         ctx.fonts(|f| {
             for family in &families {
                 let id = FontId::new(16.0, family.clone());
@@ -1590,13 +1610,44 @@ mod tests {
                 let galley = f.layout_no_wrap(ACENTOS.to_owned(), id, Color32::WHITE);
                 assert!(galley.size().x > 0.0 && galley.size().y > 0.0);
             }
-            // Símbolos y CJK siguen saliendo por los respaldos de Windows cuando están instalados.
+        });
+    }
+
+    #[test]
+    fn respaldos_de_windows_siguen_para_simbolos_y_cjk() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions());
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx.fonts(|f| {
             if windows_font("seguisym.ttf").is_some() {
                 assert!(f.has_glyph(&FontId::new(16.0, FontFamily::Proportional), '→'));
             }
             if windows_font("msyh.ttc").is_some() {
                 assert!(f.has_glyph(&FontId::new(16.0, bold()), '中'));
             }
+        });
+    }
+
+    #[test]
+    fn plantilla_de_digitos_y_cero_mas_ancho() {
+        assert_eq!(digit_template("0:00.00"), "0:00.00");
+        assert_eq!(digit_template("11:11.11  /  2:05.09"), "00:00.00  /  0:00.00");
+        assert_eq!(digit_template("sin números 1:05"), "sin números 0:00");
+        let mut fonts = egui::FontDefinitions::empty();
+        add_jakarta_fonts(&mut fonts, &[]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx.fonts(|f| {
+            let id = FontId::new(15.0, FontFamily::Proportional);
+            let width = |s: &str| f.layout_no_wrap(s.to_owned(), id.clone(), Color32::WHITE).size().x;
+            let zero = width("0");
+            for d in '0'..='9' {
+                let w = width(&d.to_string());
+                assert!(zero + 0.01 >= w, "el dígito {d} ({w}) es más ancho que 0 ({zero})");
+            }
+            let time = "11:11.11  /  2:05.09";
+            assert!(width(&digit_template(time)) + 0.01 >= width(time));
         });
     }
 }

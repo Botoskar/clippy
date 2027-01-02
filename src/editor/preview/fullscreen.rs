@@ -102,6 +102,9 @@ impl EditorApp {
             .x
             .max(ui.painter().layout_no_wrap(zeros, font, on_video()).size().x);
         ui.allocate_ui_with_layout(egui::vec2(widest, 40.0), Layout::left_to_right(Align::Center), |ui| {
+            // `allocate_ui_with_layout` asigna el tamaño final del contenido: sin fijar el mínimo, el tiempo
+            // más corto achica la caja y corre la barra de tiempo.
+            ui.set_min_width(widest);
             ui.label(RichText::new(time).size(15.0).color(on_video()));
         });
         let mut exit = false;

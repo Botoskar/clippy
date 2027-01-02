@@ -29,6 +29,9 @@ pub struct Folder {
     pub name: String,
     /// Videos que tiene.
     pub count: usize,
+    /// Es una carpeta de juego (su nombre coincide con el de un juego conocido). En la fila Carpetas se
+    /// oculta: la representa el chip del juego, que además recibe lo que se le arrastra.
+    pub is_game: bool,
 }
 
 /// Tipo de un clip de la biblioteca (calculado: importado, exportado o clip común).
@@ -50,6 +53,8 @@ pub struct Asset {
     /// Juego del clip (nombre de la carpeta del grabador), si se reconoció.
     pub game: Option<String>,
     pub kind: ClipKind,
+    /// Sale de la carpeta de exportación: solo se lista con el filtro «Exportados» (no en «Todos» ni en el resto).
+    pub export_only: bool,
 }
 
 #[derive(Default)]
@@ -700,8 +705,7 @@ pub fn load_library_store() -> LibraryStore {
 }
 
 fn save_library_store(store: &LibraryStore) {
-    let _ = std::fs::create_dir_all(app_dir());
-    let _ = std::fs::write(library_file(), serde_json::to_string_pretty(store).unwrap_or_default());
+    let _ = crate::log::write_file("library.json", &serde_json::to_string_pretty(store).unwrap_or_default());
 }
 
 pub fn load_imported() -> Vec<PathBuf> {
@@ -830,6 +834,7 @@ fn asset_from_path(p: PathBuf, imported: bool, game: Option<String>) -> Option<A
             imported,
             game,
             kind,
+            export_only: false,
         }
     })
 }
@@ -862,8 +867,21 @@ fn is_date_time_suffix(rest: &str) -> bool {
     is_number_groups(d, 3) && is_number_groups(t, 3)
 }
 
-/// Nombre de clip de un juego según el grabador: "<juego> N" o "<juego>_fecha_hora".
+/// Saca el sufijo de copia que agrega Windows al duplicar un archivo: " (2)", " (3)"...
+fn strip_copy_suffix(s: &str) -> &str {
+    if let Some(open) = s.rfind(" (") {
+        if let Some(num) = s[open + 2..].strip_suffix(')') {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return &s[..open];
+            }
+        }
+    }
+    s
+}
+
+/// Nombre de clip de un juego según el grabador: "<juego> N" o "<juego>_fecha_hora" (con o sin sufijo de copia).
 fn stem_matches_game(stem: &str, game: &str) -> bool {
+    let stem = strip_copy_suffix(stem);
     let Some(rest) = strip_prefix_ci(stem, game) else {
         return false;
     };
@@ -890,6 +908,24 @@ fn infer_game(p: &Path, known: &[String]) -> Option<String> {
     known.iter().find(|g| stem_matches_game(stem, g)).cloned()
 }
 
+/// Nombres de carpeta que son juegos conocidos. Una carpeta lo sigue siendo aunque sus clips se hayan movido
+/// a otra parte: alcanza con que algún clip de la biblioteca (de cualquier carpeta, de la raíz o importado)
+/// tenga su prefijo del grabador, "<juego> N" o "<juego>_fecha_hora" (con o sin sufijo de copia " (2)").
+fn known_games(subs: &[(String, PathBuf, Vec<PathBuf>)], other_clips: &[PathBuf]) -> Vec<String> {
+    let mut known: Vec<String> = subs
+        .iter()
+        .filter(|(name, _, _)| {
+            !is_reserved_game_name(name)
+                && other_clips.iter().chain(subs.iter().flat_map(|s| s.2.iter())).any(|p| {
+                    p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| stem_matches_game(s, name))
+                })
+        })
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    sort_known_games(&mut known);
+    known
+}
+
 /// Un solo recorrido que reemplaza `scan` + `scan_all` (antes se leía todo dos veces): deja lo que se ve
 /// (`dir` None = la de los clips, con sus carpetas; `dir` Some = adentro de esa carpeta), y el catálogo
 /// completo (raíz, un nivel de subcarpetas e importados). Los más nuevos primero. Cada archivo se hace
@@ -902,7 +938,7 @@ pub fn scan_library(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (V
     // catálogo da el número de la carpeta).
     let mut root_videos: Vec<PathBuf> = Vec::new();
     let mut d_is_root_or_sub = dir == Some(root);
-    let mut subs: Vec<(String, PathBuf, Vec<PathBuf>, bool)> = Vec::new();
+    let mut subs: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let p = e.path();
         if is_video(&p) && !is_cam(&p) && !is_temp_clip_path(&p) {
@@ -914,19 +950,25 @@ pub fn scan_library(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (V
             }
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let videos: Vec<PathBuf> = videos_in(&p).collect();
-            let is_game = !is_reserved_game_name(&name)
-                && videos.iter().any(|v| v.file_stem().and_then(|s| s.to_str()).is_some_and(|s| stem_matches_game(s, &name)));
-            subs.push((name, p, videos, is_game));
+            subs.push((name, p, videos));
         }
     }
-    let mut known: Vec<String> = subs.iter().filter(|s| s.3).map(|s| s.0.clone()).collect();
-    sort_known_games(&mut known);
-    for (name, path, videos, is_game) in &subs {
+    let mut all_clips = root_videos.clone();
+    for p in imported {
+        if p.exists() {
+            all_clips.push(p.clone());
+        }
+    }
+    let known = known_games(&subs, &all_clips);
+    let is_game_folder = |name: &str| known.iter().any(|g| g.eq_ignore_ascii_case(name));
+    for (name, path, videos) in &subs {
+        let is_game = is_game_folder(name);
         for p in videos {
-            let game = if *is_game { Some(name.clone()) } else { infer_game(p, &known) };
+            // El prefijo del nombre (si es un juego conocido) manda sobre la carpeta.
+            let game = infer_game(p, &known).or_else(|| is_game.then(|| name.clone()));
             push_asset(&mut seen, &mut catalog, root, p.clone(), false, game);
         }
-        folders.push(Folder { name: name.clone(), count: videos.len(), path: path.clone() });
+        folders.push(Folder { name: name.clone(), count: videos.len(), path: path.clone(), is_game });
     }
     for p in root_videos {
         let game = infer_game(&p, &known);
@@ -1006,22 +1048,26 @@ fn push_asset(seen: &mut HashSet<PathBuf>, catalog: &mut Vec<Asset>, root: &Path
 pub fn scan(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folder>, Vec<Asset>) {
     let mut v: Vec<Asset> = Vec::new();
     let mut seen = HashSet::new();
-    // Juegos conocidos: carpetas de la raíz con al menos un clip con su patrón.
-    let mut known: Vec<String> = Vec::new();
+    // Juegos conocidos: carpetas de la raíz cuyo nombre aparece como prefijo de algún clip de la biblioteca
+    // (no hace falta que el clip siga adentro de la carpeta).
+    let mut subs: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut root_videos: Vec<PathBuf> = Vec::new();
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let p = e.path();
-        if !(e.file_type().is_ok_and(|t| t.is_dir()) && !skip_library_subdir(root, &p)) {
-            continue;
-        }
-        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if is_reserved_game_name(&name) {
-            continue;
-        }
-        if videos_in(&p).any(|v| v.file_stem().and_then(|s| s.to_str()).is_some_and(|s| stem_matches_game(s, &name))) {
-            known.push(name);
+        if e.file_type().is_ok_and(|t| t.is_dir()) && !skip_library_subdir(root, &p) {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            subs.push((name, p.clone(), videos_in(&p).collect()));
+        } else if is_video(&p) && !is_cam(&p) && !is_temp_clip_path(&p) {
+            root_videos.push(p);
         }
     }
-    sort_known_games(&mut known);
+    let mut all_clips = root_videos;
+    for p in imported {
+        if p.exists() {
+            all_clips.push(p.clone());
+        }
+    }
+    let known = known_games(&subs, &all_clips);
     let owner_game = dir.and_then(|d| {
         let name = d.file_name()?.to_string_lossy().into_owned();
         known.iter().find(|g| g.eq_ignore_ascii_case(&name)).cloned()
@@ -1036,7 +1082,8 @@ pub fn scan(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folde
         }
     };
     for p in videos_in(dir.unwrap_or(root)) {
-        let game = owner_game.clone().or_else(|| infer_game(&p, &known));
+        // El prefijo del nombre (si es un juego conocido) manda sobre la carpeta.
+        let game = infer_game(&p, &known).or_else(|| owner_game.clone());
         add(p, false, game);
     }
     if dir.is_none() {
@@ -1045,10 +1092,12 @@ pub fn scan(root: &Path, dir: Option<&Path>, imported: &[PathBuf]) -> (Vec<Folde
             add(p.clone(), true, game);
         }
     }
-    let rd = std::fs::read_dir(root).into_iter().flatten().flatten();
-    let mut folders: Vec<Folder> = rd
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !skip_library_subdir(root, &e.path()))
-        .map(|e| Folder { name: e.file_name().to_string_lossy().into_owned(), count: videos_in(&e.path()).count(), path: e.path() })
+    let mut folders: Vec<Folder> = subs
+        .into_iter()
+        .map(|(name, path, videos)| {
+            let is_game = known.iter().any(|g| g.eq_ignore_ascii_case(&name));
+            Folder { path, name, count: videos.len(), is_game }
+        })
         .collect();
     folders.sort_by_key(|f| f.name.to_lowercase());
     v.sort_by_key(|a| std::cmp::Reverse(a.modified));
@@ -1089,6 +1138,26 @@ pub fn scan_exports(export_dir: &Path, clips_root: &Path) -> Vec<Asset> {
     v
 }
 
+/// Suma al catálogo lo que da `scan_exports` (los exportados de la carpeta de salida) marcados como
+/// `export_only`: se ven solo con el filtro «Exportados», no en «Todos» ni en los otros filtros. No toca la
+/// vista Salida, que sigue usando `scan_exports` por su cuenta. Mantiene el orden de más nuevo a más viejo.
+pub fn add_exports_to_catalog(catalog: &mut Vec<Asset>, export_dir: &Path, clips_root: &Path) {
+    let mut seen: HashSet<PathBuf> = catalog.iter().map(|a| a.path.clone()).collect();
+    let mut added = false;
+    for mut a in scan_exports(export_dir, clips_root) {
+        if !seen.insert(a.path.clone()) {
+            continue;
+        }
+        a.kind = ClipKind::Exported;
+        a.export_only = true;
+        catalog.push(a);
+        added = true;
+    }
+    if added {
+        catalog.sort_by_key(|a| std::cmp::Reverse(a.modified));
+    }
+}
+
 /// Filtro por tipo (o en edición) de la fila 1 de la vista Biblioteca.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Hash)]
 pub enum LibFilter {
@@ -1104,11 +1173,12 @@ pub enum LibFilter {
 impl LibFilter {
     pub fn matches(&self, a: &Asset, on_timeline: &HashSet<PathBuf>) -> bool {
         match self {
-            LibFilter::All => true,
+            // Los de la carpeta de exportación solo aparecen con el filtro «Exportados».
+            LibFilter::All => !a.export_only,
             LibFilter::Clips => a.kind == ClipKind::Clip,
             LibFilter::Imported => a.kind == ClipKind::Imported,
             LibFilter::Exported => a.kind == ClipKind::Exported,
-            LibFilter::Edited => on_timeline.contains(&a.path),
+            LibFilter::Edited => !a.export_only && on_timeline.contains(&a.path),
         }
     }
 
@@ -1809,8 +1879,8 @@ mod tests {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_704_067_200); // 2024-01-01 UTC
         let t1 = t0 + Duration::from_secs(3_600);
         let assets = vec![
-            Asset { path: PathBuf::from("a.mp4"), title: "Alpha clip".into(), size: 1, modified: t1, imported: false, game: None, kind: ClipKind::Clip },
-            Asset { path: PathBuf::from("b.mp4"), title: "Beta".into(), size: 1, modified: t0, imported: false, game: None, kind: ClipKind::Clip },
+            Asset { path: PathBuf::from("a.mp4"), title: "Alpha clip".into(), size: 1, modified: t1, imported: false, game: None, kind: ClipKind::Clip, export_only: false },
+            Asset { path: PathBuf::from("b.mp4"), title: "Beta".into(), size: 1, modified: t0, imported: false, game: None, kind: ClipKind::Clip, export_only: false },
         ];
         let mut idx = filter_indices(&assets, "alp");
         assert_eq!(idx, vec![0]);
@@ -1832,8 +1902,8 @@ mod tests {
         assert!(!listable_clip(Path::new("C:/clips"), Path::new("C:/clips/Exportados/x.mp4")));
         assert!(!listable_clip(Path::new("C:/clips"), Path::new("C:/clips/x.cam.mp4")));
         let assets = vec![
-            Asset { path: PathBuf::from("a.mp4"), title: "a".into(), size: 1, modified: t0, imported: false, game: None, kind: ClipKind::Clip },
-            Asset { path: PathBuf::from("i.mp4"), title: "i".into(), size: 1, modified: t0, imported: true, game: None, kind: ClipKind::Imported },
+            Asset { path: PathBuf::from("a.mp4"), title: "a".into(), size: 1, modified: t0, imported: false, game: None, kind: ClipKind::Clip, export_only: false },
+            Asset { path: PathBuf::from("i.mp4"), title: "i".into(), size: 1, modified: t0, imported: true, game: None, kind: ClipKind::Imported, export_only: false },
         ];
         let all = vec![0, 1];
         let mut tl = HashSet::new();
@@ -1858,6 +1928,7 @@ mod tests {
             imported,
             game: game.map(str::to_owned),
             kind,
+            export_only: false,
         }
     }
 
@@ -1989,9 +2060,9 @@ mod tests {
     #[test]
     fn shift_select_paths_uses_anchor_path_not_stale_index() {
         let assets = vec![
-            Asset { path: PathBuf::from("a.mp4"), title: "a".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false, game: None, kind: ClipKind::Clip },
-            Asset { path: PathBuf::from("b.mp4"), title: "b".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false, game: None, kind: ClipKind::Clip },
-            Asset { path: PathBuf::from("c.mp4"), title: "c".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false, game: None, kind: ClipKind::Clip },
+            Asset { path: PathBuf::from("a.mp4"), title: "a".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false, game: None, kind: ClipKind::Clip, export_only: false },
+            Asset { path: PathBuf::from("b.mp4"), title: "b".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false, game: None, kind: ClipKind::Clip, export_only: false },
+            Asset { path: PathBuf::from("c.mp4"), title: "c".into(), size: 1, modified: SystemTime::UNIX_EPOCH, imported: false, game: None, kind: ClipKind::Clip, export_only: false },
         ];
         let cells = vec![
             GridCell::Asset(0),
@@ -2069,6 +2140,74 @@ mod tests {
         assert_eq!(sub_names, vec!["inner.mp4"]);
         assert_eq!(sub_folders.len(), folders.len());
         assert!(sub_catalog.iter().any(|a| a.path.file_name().is_some_and(|n| n == "inner.mp4")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exports_subfolder_go_to_catalog_only_as_export_only() {
+        let root = std::env::temp_dir().join(format!("clippy-exports-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Exportados")).unwrap();
+        std::fs::write(root.join("clip.mp4"), b"x").unwrap();
+        std::fs::write(root.join("Exportados/Clippy_edit_1.mp4"), b"x").unwrap();
+        std::fs::write(root.join("Exportados/clip.mp4"), b"x").unwrap();
+        let exported = root.join("Exportados");
+        let (folders, _panel, mut catalog) = scan_library(&root, None, &[]);
+        assert!(!folders.iter().any(|f| f.name.eq_ignore_ascii_case("Exportados")));
+        assert!(!catalog.iter().any(|a| a.path.starts_with(&exported)));
+        // Lo que da `scan_exports` entra al catálogo marcado export_only; Salida lo sigue listando igual.
+        let outbox = scan_exports(&exported, &root);
+        assert_eq!(outbox.len(), 2);
+        add_exports_to_catalog(&mut catalog, &exported, &root);
+        let from_exports: Vec<_> = catalog.iter().filter(|a| a.path.starts_with(&exported)).collect();
+        assert_eq!(from_exports.len(), 2);
+        assert!(from_exports.iter().all(|a| a.export_only && a.kind == ClipKind::Exported));
+        assert_eq!(scan_exports(&exported, &root).len(), 2);
+        let none = HashSet::new();
+        let all: Vec<_> = catalog.iter().filter(|a| LibFilter::All.matches(a, &none)).collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].path, root.join("clip.mp4"));
+        let exported_hits = catalog.iter().filter(|a| LibFilter::Exported.matches(a, &none)).count();
+        assert_eq!(exported_hits, 2);
+        assert_eq!(catalog.iter().filter(|a| LibFilter::Clips.matches(a, &none)).count(), 1);
+        assert_eq!(catalog.iter().filter(|a| LibFilter::Imported.matches(a, &none)).count(), 0);
+        assert_eq!(catalog.iter().filter(|a| LibFilter::Edited.matches(a, &none)).count(), 0);
+        // Volver a sumarlos no duplica.
+        add_exports_to_catalog(&mut catalog, &exported, &root);
+        assert_eq!(catalog.iter().filter(|a| a.path.starts_with(&exported)).count(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game_detection_prefers_known_prefix_and_keeps_moved_folders_and_copy_suffix() {
+        let root = std::env::temp_dir().join(format!("clippy-games2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["Fortnite", "VALORANT", "Común", "Apex"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let write = |rel: &str| std::fs::write(root.join(rel), b"x").unwrap();
+        // Fortnite tiene un clip de VALORANT: el prefijo conocido manda sobre la carpeta.
+        write("Fortnite/VALORANT 7.mp4");
+        // VALORANT solo tiene una copia con sufijo " (2)": sigue siendo carpeta de juego.
+        write("VALORANT/VALORANT 1 (2).mp4");
+        // Fortnite (su clip se movió a Común) y Apex (carpeta sin clips, su clip movido) siguen siendo juegos.
+        write("Común/Fortnite 4.mp4");
+        write("Común/Apex 2.mp4");
+        write("Común/Fortnite_2026-11-15_23-38-30 (2).mp4");
+        write("Común/inner.mp4");
+        let (folders, _panel, catalog) = scan_library(&root, None, &[]);
+        let find = |name: &str| catalog.iter().find(|a| a.path.file_name().and_then(|s| s.to_str()) == Some(name)).unwrap();
+        assert_eq!(find("VALORANT 7.mp4").game.as_deref(), Some("VALORANT"));
+        assert_eq!(find("VALORANT 1 (2).mp4").game.as_deref(), Some("VALORANT"));
+        assert_eq!(find("Fortnite 4.mp4").game.as_deref(), Some("Fortnite"));
+        assert_eq!(find("Apex 2.mp4").game.as_deref(), Some("Apex"));
+        assert_eq!(find("Fortnite_2026-11-15_23-38-30 (2).mp4").game.as_deref(), Some("Fortnite"));
+        assert_eq!(find("inner.mp4").game, None);
+        let is_game = |name: &str| folders.iter().find(|f| f.name == name).unwrap().is_game;
+        assert!(is_game("Fortnite"));
+        assert!(is_game("VALORANT"));
+        assert!(is_game("Apex"));
+        assert!(!is_game("Común"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

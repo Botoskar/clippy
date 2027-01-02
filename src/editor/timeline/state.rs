@@ -306,6 +306,13 @@ impl EditorApp {
                 t.clips.retain(|p| !gone.contains(&p.path));
             }
         }
+        // Un archivo borrado no conserva la estrella: si un número se reutiliza, no la hereda.
+        let before = self.favorites.len();
+        self.favorites.retain(|p| !gone.contains(p));
+        if self.favorites.len() != before {
+            library::save_favorites(&self.favorites);
+            self.favorites_gen += 1;
+        }
         let pos = self.pos();
         self.after_edit(pos);
     }
@@ -367,6 +374,18 @@ mod tests {
         app.moved_file(&from, &to);
         assert!(!app.favorites.contains(&from));
         assert!(app.favorites.contains(&to));
+        assert!(app.favorites_gen > gen);
+    }
+
+    #[test]
+    fn forget_files_removes_favorite() {
+        let mut app = test_app();
+        let gone = PathBuf::from("C:/clips/VALORANT 3.mp4");
+        app.favorites.clear();
+        app.favorites.insert(gone.clone());
+        let gen = app.favorites_gen;
+        app.forget_files(&[gone.clone()]);
+        assert!(!app.favorites.contains(&gone));
         assert!(app.favorites_gen > gen);
     }
 

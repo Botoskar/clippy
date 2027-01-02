@@ -277,16 +277,21 @@ impl CatalogView {
             if qm && kind_ok && folder_ok && game_ok && fav_ok && day_ok {
                 selected.push(i);
             }
-            // Tipos y «En edición»: los demás filtros, sin el tipo elegido.
+            // Tipos y «En edición»: los demás filtros, sin el tipo elegido. Lo que viene de la carpeta de
+            // exportación solo cuenta como Exportado, no como «Todos» ni en el resto.
             if qm && folder_ok && game_ok && fav_ok && day_ok {
-                counts.all += 1;
-                match a.kind {
-                    library::ClipKind::Clip => counts.clips += 1,
-                    library::ClipKind::Imported => counts.imported += 1,
-                    library::ClipKind::Exported => counts.exported += 1,
-                }
-                if on_timeline.contains(&a.path) {
-                    counts.edited += 1;
+                if a.export_only {
+                    counts.exported += 1;
+                } else {
+                    counts.all += 1;
+                    match a.kind {
+                        library::ClipKind::Clip => counts.clips += 1,
+                        library::ClipKind::Imported => counts.imported += 1,
+                        library::ClipKind::Exported => counts.exported += 1,
+                    }
+                    if on_timeline.contains(&a.path) {
+                        counts.edited += 1;
+                    }
                 }
             }
             // Favoritos: los favoritos con los demás filtros, sin el de favoritos.
@@ -568,6 +573,20 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
     })
 }
 
+/// Si el filtro de carpeta apuntaba a `from`, lo pasa a la ruta nueva `to` (renombrar la carpeta filtrada).
+fn remap_folder_facet(facets: &mut library::Facets, from: &Path, to: &Path) {
+    if facets.folder.as_deref() == Some(from) {
+        facets.folder = Some(to.to_path_buf());
+    }
+}
+
+/// Si el filtro de carpeta apuntaba a `dir`, lo limpia (borrar la carpeta filtrada).
+fn clear_folder_facet(facets: &mut library::Facets, dir: &Path) {
+    if facets.folder.as_deref() == Some(dir) {
+        facets.folder = None;
+    }
+}
+
 /// Lo que se pidió desde la lista (se hace después de dibujarla).
 pub(super) fn library_delete_dialog(paths: Vec<PathBuf>) -> LibraryDo {
     LibraryDo::Dialog(Dialog::Delete(paths))
@@ -640,7 +659,8 @@ impl EditorApp {
         let (tx, rx) = mpsc::channel();
         let (jdir, jroot, jexport) = (dir.clone(), root.clone(), export_dir.clone());
         match std::thread::Builder::new().name("clippy-scan".into()).spawn(move || {
-            let (folders, assets, catalog) = library::scan_library(&jroot, jdir.as_deref(), &jimported);
+            let (folders, assets, mut catalog) = library::scan_library(&jroot, jdir.as_deref(), &jimported);
+            library::add_exports_to_catalog(&mut catalog, &jexport, &jroot);
             let outbox = library::scan_exports(&jexport, &jroot);
             let disk = crate::ui_kit::window::disk_space(&jroot);
             let _ = tx.send(ScanResult { folders, assets, catalog, outbox, disk });
@@ -757,11 +777,12 @@ impl EditorApp {
             self.open_dir(None);
             return;
         }
-        let (folders, assets, catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
+        let (folders, assets, mut catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
+        let export_dir = self.export_output_dir();
+        library::add_exports_to_catalog(&mut catalog, &export_dir, &self.cfg.output_dir);
         self.browser.folders = folders;
         self.assets = assets;
         replace_catalog(&mut self.catalog, &mut self.catalog_gen, catalog);
-        let export_dir = self.export_output_dir();
         self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
         self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
         self.prune_scan_selection();
@@ -1557,8 +1578,8 @@ impl EditorApp {
         let mut failed = Vec::new();
         self.browser.copies.retain(|c| match c.done.try_recv() {
             Err(mpsc::TryRecvError::Empty) => true,
-            Ok(Ok(_)) => {
-                copied.push(c.from.clone());
+            Ok(Ok(to)) => {
+                copied.push((c.from.clone(), to));
                 false
             }
             Ok(Err(e)) => {
@@ -1571,10 +1592,26 @@ impl EditorApp {
         if copied.is_empty() && failed.is_empty() {
             return;
         }
-        self.imported.retain(|p| !copied.contains(p));
-        library::save_imported(&self.imported);
+        self.finish_copies(&copied);
         self.request_scan();
         not_moved(self, &failed);
+    }
+
+    /// Copias de importados terminadas (`from` -> `to`): salen de la lista y la estrella de favorito pasa a la
+    /// ruta nueva (se guarda y sube `favorites_gen` para que la vista cacheada se entere).
+    fn finish_copies(&mut self, copied: &[(PathBuf, PathBuf)]) {
+        if !copied.is_empty() {
+            let mut fav_changed = false;
+            for (from, to) in copied {
+                fav_changed |= library::rekey_favorites(&mut self.favorites, from, to);
+            }
+            if fav_changed {
+                library::save_favorites(&self.favorites);
+                self.favorites_gen += 1;
+            }
+            self.imported.retain(|p| !copied.iter().any(|(from, _)| from == p));
+            library::save_imported(&self.imported);
+        }
     }
 
     fn delete_assets(&mut self, paths: Vec<PathBuf>) {
@@ -1629,6 +1666,7 @@ impl EditorApp {
         match library::recycle(dir) {
             Ok(()) => {
                 self.forget_files(&inside);
+                clear_folder_facet(&mut self.browser.facets, dir);
                 if self.browser.dir.as_deref() == Some(dir) {
                     self.open_dir(None);
                 }
@@ -1683,6 +1721,7 @@ impl EditorApp {
                 for (a, b) in moved {
                     self.moved_file(&a, &b);
                 }
+                remap_folder_facet(&mut self.browser.facets, &from, &to);
                 if self.browser.dir.as_deref() == Some(from.as_path()) {
                     self.open_dir(Some(to));
                 }
@@ -1962,6 +2001,7 @@ mod catalog_view_tests {
             imported: false,
             game: None,
             kind: library::ClipKind::Clip,
+            export_only: false,
         }
     }
 
@@ -2192,6 +2232,7 @@ mod catalog_view_tests {
             imported: true,
             game: None,
             kind: library::ClipKind::Imported,
+            export_only: false,
         };
         let a4 = Asset {
             path: PathBuf::from("C:/c/ClipEz_edit_x.mp4"),
@@ -2201,6 +2242,7 @@ mod catalog_view_tests {
             imported: false,
             game: None,
             kind: library::ClipKind::Exported,
+            export_only: false,
         };
         let tl = HashSet::from([PathBuf::from("C:/c/clip_001.mp4")]);
         let fav = HashSet::from([PathBuf::from("C:/c/clip_000.mp4"), PathBuf::from("C:/c/dia2/clip_002.mp4")]);
@@ -2329,5 +2371,79 @@ mod catalog_view_tests {
         let v2 = CatalogView::build(&cat2, &k2, &tl, &fav);
         assert_eq!(paths(&v2), vec!["clip_001.mp4", "clip_002.mp4"]);
         assert_ne!(v1.key, v2.key);
+    }
+
+    #[test]
+    fn exportados_del_catalogo_solo_salen_en_su_filtro() {
+        let mut cat = catalog();
+        let mut exp = asset(9, "C:/c/Exportados");
+        exp.kind = library::ClipKind::Exported;
+        exp.export_only = true;
+        cat.push(exp);
+        let tl = HashSet::new();
+        let fav = HashSet::new();
+        let all = CatalogView::build(&cat, &key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav);
+        assert_eq!(paths(&all), vec!["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"]);
+        assert_eq!(all.filter_counts, FilterCounts { all: 3, clips: 3, imported: 0, exported: 1, edited: 0, favorites: 0 });
+        for f in [library::LibFilter::Clips, library::LibFilter::Imported, library::LibFilter::Edited] {
+            let p = paths(&CatalogView::build(&cat, &key("", f.clone(), library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav));
+            assert!(!p.iter().any(|n| n == "clip_009.mp4"), "el exportado no debe salir en {f:?}");
+        }
+        assert_eq!(
+            paths(&CatalogView::build(&cat, &key("", library::LibFilter::Clips, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav)),
+            vec!["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"]
+        );
+        assert!(paths(&CatalogView::build(&cat, &key("", library::LibFilter::Imported, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav)).is_empty());
+        assert!(paths(&CatalogView::build(&cat, &key("", library::LibFilter::Edited, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav)).is_empty());
+        let exported = CatalogView::build(&cat, &key("", library::LibFilter::Exported, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav);
+        assert_eq!(paths(&exported), vec!["clip_009.mp4"]);
+        assert_eq!(exported.filter_counts, FilterCounts { all: 3, clips: 3, imported: 0, exported: 1, edited: 0, favorites: 0 });
+    }
+
+    #[test]
+    fn filtro_de_carpeta_se_remap_al_renombrar_y_se_limpia_al_borrar() {
+        let mut facets = library::Facets { folder: Some(PathBuf::from("C:/c/Vieja")), ..Default::default() };
+        remap_folder_facet(&mut facets, Path::new("C:/c/Vieja"), Path::new("C:/c/Nueva"));
+        assert_eq!(facets.folder.as_deref(), Some(Path::new("C:/c/Nueva")));
+        // Otra carpeta distinta no toca el filtro.
+        remap_folder_facet(&mut facets, Path::new("C:/c/Otra"), Path::new("C:/c/X"));
+        assert_eq!(facets.folder.as_deref(), Some(Path::new("C:/c/Nueva")));
+        clear_folder_facet(&mut facets, Path::new("C:/c/Nueva"));
+        assert_eq!(facets.folder, None);
+    }
+
+    #[test]
+    fn mover_importado_favorito_conserva_estrella() {
+        let root = std::env::temp_dir().join(format!("clippy-copy-fav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("Destino");
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = root.join("importado.mp4");
+        std::fs::write(&src, b"x").unwrap();
+        let mut app = EditorApp::new(egui::Context::default(), None);
+        #[cfg(feature = "devtools")]
+        app.wait_scan();
+        app.favorites.clear();
+        app.favorites.insert(src.clone());
+        app.imported = vec![src.clone()];
+        library::save_imported(&app.imported);
+        library::save_favorites(&app.favorites);
+        let gen = app.favorites_gen;
+        app.copy_imported(src.clone(), &dest);
+        let start = Instant::now();
+        while !app.browser.copies.is_empty() && start.elapsed() < Duration::from_secs(10) {
+            app.poll_copies();
+            if !app.browser.copies.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(app.browser.copies.is_empty());
+        let to = dest.join("importado.mp4");
+        assert!(to.exists());
+        assert!(!app.imported.contains(&src));
+        assert!(!app.favorites.contains(&src));
+        assert!(app.favorites.contains(&to));
+        assert!(app.favorites_gen > gen);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

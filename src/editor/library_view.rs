@@ -7,7 +7,7 @@ use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::{open_folder, open_recycle_bin};
 
-use super::browser::{Dragged, LibraryDo, Target};
+use super::browser::{Dialog, Dragged, LibraryDo, Target};
 use super::library::{self, Asset, GameSel, LibFilter, LibSort};
 use super::shortcuts::{self, Act};
 use super::EditorApp;
@@ -56,7 +56,7 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.add_space(ROW_GAP);
     controls_row(ui, app);
     ui.add_space(6.0);
-    if games_row(ui, app) {
+    if games_row(ui, app, &mut actions) {
         ui.add_space(6.0);
     }
     folders_row(ui, app, &mut actions);
@@ -200,6 +200,8 @@ struct GameItem {
     label: String,
     count: usize,
     active: bool,
+    /// Carpeta de juego que representa (destino de arrastre y acciones de carpeta).
+    folder: Option<library::Folder>,
 }
 
 fn game_chip_width(ui: &egui::Ui, label: &str, count: usize, active: bool) -> f32 {
@@ -209,18 +211,34 @@ fn game_chip_width(ui: &egui::Ui, label: &str, count: usize, active: bool) -> f3
     (GAME_PAD_L + GAME_SQ + GAME_SQ_GAP + g.size().x + GAME_COUNT_GAP + c.size().x + GAME_PAD_R).max(56.0)
 }
 
-fn game_chip(ui: &mut egui::Ui, key: Option<&str>, label: &str, count: usize, active: bool, width: f32) -> egui::Response {
+fn game_chip(ui: &mut egui::Ui, app: &mut EditorApp, it: &GameItem, width: f32, actions: &mut Vec<LibraryDo>) -> bool {
     let t = crate::ui::theme::tokens();
+    let key = it.key.as_deref();
+    let label = it.label.as_str();
+    let active = it.active;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, GAME_CHIP_H), Sense::click());
+    let dragged = Dragged::get(ui.ctx());
+    let folder = it.folder.as_ref();
+    let drop = dragged.as_ref().is_some_and(|d| folder.is_some_and(|f| d.from.as_ref() != Some(&f.path))) && resp.contains_pointer();
+    if drop {
+        if let Some(f) = folder {
+            app.browser.target = Some(Target::Dir(Some(f.path.clone())));
+            if let Some(d) = resp.dnd_release_payload::<Dragged>() {
+                if d.from.as_ref() != Some(&f.path) {
+                    actions.push(LibraryDo::Move(d.paths.clone(), f.path.clone()));
+                }
+            }
+        }
+    }
     let name = one_line(ui.painter(), label.to_owned(), if active { egui::FontId::new(13.0, bold()) } else { egui::FontId::proportional(13.0) }, GAME_NAME_MAX);
     let elided = name.elided;
     if ui.is_rect_visible(rect) {
         let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md.min(10.0) };
         let mut shapes = Vec::new();
-        let fill = if active { t.nav_active } else if resp.hovered() { t.control_hover } else { t.card_fill };
+        let fill = if active { t.nav_active } else if drop || resp.hovered() { t.control_hover } else { t.card_fill };
         shapes.push(egui::Shape::rect_filled(rect, radius, fill));
-        let stroke = if active { t.accent } else { t.panel_stroke_top };
-        shapes.push(egui::Shape::rect_stroke(rect.shrink(0.5), radius, Stroke::new(t.border_width.min(1.0), stroke)));
+        let stroke = if drop { Stroke::new(2.0_f32, t.accent) } else if active { Stroke::new(t.border_width.min(1.0), t.accent) } else { Stroke::new(t.border_width.min(1.0), t.panel_stroke_top) };
+        shapes.push(egui::Shape::rect_stroke(rect.shrink(0.5), radius, stroke));
         let sq = Rect::from_min_size(Pos2::new(rect.left() + GAME_PAD_L, rect.center().y - GAME_SQ / 2.0), Vec2::splat(GAME_SQ));
         let sq_rad = (radius * 0.6).min(6.0);
         if let Some(k) = key {
@@ -233,9 +251,9 @@ fn game_chip(ui: &mut egui::Ui, key: Option<&str>, label: &str, count: usize, ac
             shapes.extend(glyph(Glyph::Minus, sq.center(), 10.0, t.text_muted));
         }
         let name_x = sq.right() + GAME_SQ_GAP;
-        let fg = if active { t.nav_active_fg } else if resp.hovered() { t.text_primary } else { t.text_secondary };
+        let fg = if active { t.nav_active_fg } else if resp.hovered() || drop { t.text_primary } else { t.text_secondary };
         shapes.push(egui::Shape::galley(Pos2::new(name_x, rect.center().y - name.size().y / 2.0), name, fg));
-        let count_g = ui.painter().layout_no_wrap(fmt_count(count), egui::FontId::proportional(12.0), Color32::PLACEHOLDER);
+        let count_g = ui.painter().layout_no_wrap(fmt_count(it.count), egui::FontId::proportional(12.0), Color32::PLACEHOLDER);
         shapes.push(egui::Shape::galley(
             Pos2::new(rect.right() - GAME_PAD_R - count_g.size().x, rect.center().y - count_g.size().y / 2.0),
             count_g,
@@ -244,19 +262,43 @@ fn game_chip(ui: &mut egui::Ui, key: Option<&str>, label: &str, count: usize, ac
         paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if elided {
-        resp.on_hover_text(label)
-    } else {
-        resp
+    let resp = if elided { resp.on_hover_text(label) } else { resp };
+    if let Some(f) = folder {
+        resp.context_menu(|ui| folder_menu(ui, f, actions));
+    }
+    resp.clicked()
+}
+
+/// Menú contextual de una carpeta (fila Carpetas, chip de juego o tarjeta): abrir, renombrar, Explorador y borrar.
+fn folder_menu(ui: &mut egui::Ui, f: &library::Folder, actions: &mut Vec<LibraryDo>) {
+    if ui.button(tr!("Abrir", "Open", "Abrir")).clicked() {
+        actions.push(LibraryDo::Open(Some(f.path.clone())));
+        ui.close_menu();
+    }
+    if ui.button(tr!("Cambiar el nombre…", "Rename…", "Renomear…")).clicked() {
+        actions.push(LibraryDo::Dialog(Dialog::Name { name: f.name.clone(), files: Vec::new(), rename: Some(f.path.clone()), error: None }));
+        ui.close_menu();
+    }
+    if ui.button(tr!("Abrir en el Explorador", "Open in File Explorer", "Abrir no Explorador")).clicked() {
+        open_folder(&f.path);
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button(RichText::new(tr!("Eliminar carpeta…", "Delete folder…", "Excluir pasta…")).color(danger())).clicked() {
+        actions.push(LibraryDo::Dialog(Dialog::DeleteFolder(f.path.clone())));
+        ui.close_menu();
     }
 }
 
 /// Fila 2: juegos con contador e inicial en un cuadrado de color; si no entran, van a «Más».
-fn games_row(ui: &mut egui::Ui, app: &mut EditorApp) -> bool {
+/// Cada juego con carpeta propia es también el destino de arrastre (y el menú contextual) de esa carpeta.
+fn games_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) -> bool {
     let (games, no_game, selected) = {
         let v = app.catalog_view();
         (v.game_counts.games.clone(), v.game_counts.no_game, app.browser.facets.game.clone())
     };
+    let folders = app.browser.folders.clone();
+    let folder_for = |key: &str| folders.iter().find(|f| f.is_game && f.name.eq_ignore_ascii_case(key)).cloned();
     let mut items: Vec<GameItem> = Vec::new();
     for g in games {
         let sel = GameSel::Game(g.key.clone());
@@ -264,16 +306,25 @@ fn games_row(ui: &mut egui::Ui, app: &mut EditorApp) -> bool {
         if g.count == 0 && !active {
             continue;
         }
-        items.push(GameItem { sel, key: Some(g.key), label: g.name, count: g.count, active });
+        let folder = folder_for(&g.key);
+        items.push(GameItem { sel, key: Some(g.key), label: g.name, count: g.count, active, folder });
     }
     if let GameSel::Game(k) = &selected {
         if !items.iter().any(|it| matches!(&it.sel, GameSel::Game(x) if x == k)) {
-            items.push(GameItem { sel: selected.clone(), key: Some(k.clone()), label: k.clone(), count: 0, active: true });
+            let folder = folder_for(k);
+            items.push(GameItem { sel: selected.clone(), key: Some(k.clone()), label: k.clone(), count: 0, active: true, folder });
         }
     }
     let no_active = selected == GameSel::NoGame;
     if no_game > 0 || no_active {
-        items.push(GameItem { sel: GameSel::NoGame, key: None, label: tr!("Sin juego", "No game", "Sem jogo").into(), count: no_game, active: no_active });
+        items.push(GameItem {
+            sel: GameSel::NoGame,
+            key: None,
+            label: tr!("Sin juego", "No game", "Sem jogo").into(),
+            count: no_game,
+            active: no_active,
+            folder: None,
+        });
     }
     if items.is_empty() {
         return false;
@@ -300,7 +351,7 @@ fn games_row(ui: &mut egui::Ui, app: &mut EditorApp) -> bool {
         };
         if fits_all {
             for (it, &w) in items.iter().zip(widths.iter()) {
-                if game_chip(ui, it.key.as_deref(), &it.label, it.count, it.active, w).clicked() {
+                if game_chip(ui, app, it, w, actions) {
                     pick(it);
                 }
             }
@@ -317,7 +368,7 @@ fn games_row(ui: &mut egui::Ui, app: &mut EditorApp) -> bool {
                 }
             }
             for (it, &w) in items.iter().take(fit).zip(widths.iter()) {
-                if game_chip(ui, it.key.as_deref(), &it.label, it.count, it.active, w).clicked() {
+                if game_chip(ui, app, it, w, actions) {
                     pick(it);
                 }
             }
@@ -348,9 +399,10 @@ const FOLDER_CHIP_H: f32 = 32.0;
 const FOLDER_GAP: f32 = 6.0;
 const FOLDER_ROWS: f32 = 3.0;
 
-/// Carpetas en el bloque central: se tocan para filtrar y reciben clips arrastrados.
+/// Carpetas en el bloque central: se tocan para filtrar y reciben clips arrastrados. Las que son de juego
+/// no se repiten acá: las representa su chip en la fila de juegos. Si no queda ninguna, no se dibuja la fila.
 fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
-    let folders = app.browser.folders.clone();
+    let folders: Vec<_> = app.browser.folders.iter().filter(|f| !f.is_game).cloned().collect();
     if folders.is_empty() {
         return;
     }
@@ -420,11 +472,9 @@ fn folder_chip(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, coun
         paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if name.elided {
-        resp.on_hover_text(&f.name).clicked()
-    } else {
-        resp.clicked()
-    }
+    let resp = if name.elided { resp.on_hover_text(&f.name) } else { resp };
+    resp.context_menu(|ui| folder_menu(ui, f, actions));
+    resp.clicked()
 }
 
 fn search_box(ui: &mut egui::Ui, app: &mut EditorApp, width: f32) {

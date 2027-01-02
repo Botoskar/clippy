@@ -3,20 +3,22 @@
 # para no chocar con otro ClipEz, y pone las ventanas en el monitor que NO es el principal.
 # Al terminar cierra solo los procesos que abrio (por PID) y borra solo lo que creo en %TEMP%.
 #
-#   powershell -NoProfile -File tools\capturas.ps1 <carpeta_de_salida> [-Exe <ClipEz.exe>] [-Tamano 1280x800] [-Video <clip.mp4>] [-UiJson '<json>'] [-Idioma es|en|pt]
+#   powershell -NoProfile -File tools\capturas.ps1 <carpeta_de_salida> [-Exe <ClipEz.exe>] [-Tamano 1280x800] [-Video <clip.mp4>] [-UiJson '<json>'] [-Idioma es|en|pt] [-LibView grid|list|bento]
 #
 # Deja ajustes-01-captura.png ... ajustes-06-apariencia.png y editor-01-biblioteca.png, editor-02-editar.png,
 # editor-03-salida.png en la carpeta de salida. Si no se pasa -Video, arma un clip corto con ffmpeg (tiene que
 # estar en el PATH). Si se pasa -UiJson, ese JSON se escribe como ui.json en el APPDATA temporal de la corrida
 # (por ejemplo '{"theme":"dark","surface_finish":"studio","color_skin":"emerald"}'). -Idioma elige el idioma de
-# la interfaz (es, en o pt; por defecto es).
+# la interfaz (es, en o pt; por defecto es). -LibView escribe lib_view en el editor.json temporal (por defecto,
+# la que elija la app: cuadrícula).
 param(
     [Parameter(Mandatory = $true, Position = 0)][string]$Salida,
     [string]$Exe = "",
     [string]$Tamano = "1280x800",
     [string]$Video = "",
     [string]$UiJson = "",
-    [ValidateSet("es", "en", "pt")][string]$Idioma = "es"
+    [ValidateSet("es", "en", "pt")][string]$Idioma = "es",
+    [ValidateSet("grid", "list", "bento")][string]$LibView = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -148,6 +150,10 @@ try {
     Write-Utf8 (Join-Path $appDir "library.json") $libJson
     if ($UiJson) {
         Write-Utf8 (Join-Path $appDir "ui.json") $UiJson
+    }
+    if ($LibView) {
+        $vista = @{ grid = "Grid"; list = "List"; bento = "Bento" }[$LibView]
+        Write-Utf8 (Join-Path $appDir "editor.json") ('{"lib_view":"' + $vista + '"}')
     }
 
     Write-Host "Ajustes:"

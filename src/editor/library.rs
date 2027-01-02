@@ -177,6 +177,9 @@ pub(super) fn wait_while_playing() {
     }
 }
 
+/// Ancho en píxeles de la portada que se decodifica (la casilla grande de Bento mide algo más de 500 px).
+const COVER_WIDTH: u32 = 512;
+
 /// Hilos que sacan portadas a la vez: con una biblioteca grande, cuatro las hacen en la mitad de tiempo que uno.
 const COVER_THREADS: usize = 4;
 
@@ -409,8 +412,9 @@ fn decode_error(pr: &Probe) -> String {
 
 /// Portada: el fotograma clave anterior al segundo 1 (o a la mitad, si el clip es más corto), que sale de un
 /// solo cuadro. Por CPU: para una imagen suelta, abrir el decodificador por CPU tarda unos 60 ms y por GPU 300.
+/// Se saca a 512 px de ancho para que la casilla grande de Bento no se vea borrosa.
 pub(super) fn cover_image(p: &Path, pr: &Probe) -> Option<egui::ColorImage> {
-    let (w, h) = fit(pr, 256);
+    let (w, h) = fit(pr, COVER_WIDTH);
     let mut v = Video::open_cpu(p, w, h).ok()?;
     v.key_frame_before((pr.duration / 2).min(10_000_000)).ok().flatten()
 }
@@ -1279,6 +1283,36 @@ pub enum LibSort {
     TitleDesc,
 }
 
+/// Vista de Mis clips: cuadrícula de tarjetas, lista de filas o mosaico Bento por día.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, serde::Serialize, serde::Deserialize)]
+pub enum LibView {
+    #[default]
+    Grid,
+    List,
+    Bento,
+}
+
+impl LibView {
+    pub const CHOICES: [LibView; 3] = [LibView::Grid, LibView::List, LibView::Bento];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LibView::Grid => tr!("Cuadrícula", "Grid", "Grade"),
+            LibView::List => tr!("Lista", "List", "Lista"),
+            LibView::Bento => tr!("Bento", "Bento", "Bento"),
+        }
+    }
+
+    pub fn glyph(self) -> crate::ui_kit::theme::Glyph {
+        use crate::ui_kit::theme::Glyph;
+        match self {
+            LibView::Grid => Glyph::Grid,
+            LibView::List => Glyph::List,
+            LibView::Bento => Glyph::Bento,
+        }
+    }
+}
+
 impl LibSort {
     pub fn label(self) -> &'static str {
         match self {
@@ -1500,6 +1534,177 @@ pub fn grid_columns(available_width: f32, min_card_w: f32, gap: f32) -> usize {
 }
 
 pub const GRID_HEADER_H: f32 = 26.0;
+
+/// Alto del texto debajo de la miniatura de la cuadrícula, aire entre tarjetas y entre filas.
+pub const CARD_TEXT_H: f32 = 42.0;
+pub const GAP: f32 = 16.0;
+pub const ROW_GAP: f32 = 10.0;
+pub const GRID_MIN_CARD_W: f32 = 160.0;
+
+/// Lista: alto de la fila y medida de la miniatura (168×94, centrada a lo alto) y aire entre filas.
+pub const LIST_ROW_H: f32 = 108.0;
+pub const LIST_THUMB_W: f32 = 168.0;
+pub const LIST_THUMB_H: f32 = 94.0;
+pub const LIST_GAP: f32 = 8.0;
+
+/// Bento: con 720 px o más, bloque de 4 columnas (grande 2×2 y cuatro chicos); debajo de 720, grande a
+/// todo el ancho y chicos en 2 columnas; debajo de 360, una sola columna.
+pub const BENTO_WIDE_MIN: f32 = 720.0;
+pub const BENTO_TWO_MIN: f32 = 360.0;
+pub const BENTO_GAP: f32 = 12.0;
+pub const BENTO_BLOCK_GAP: f32 = 20.0;
+pub const BENTO_DAY_GAP: f32 = 16.0;
+
+/// Medida de las casillas de un bloque Bento: ancho y alto de la casilla chica según el ancho disponible.
+fn bento_small(width: f32) -> (f32, f32) {
+    if width >= BENTO_WIDE_MIN {
+        let w = ((width - 3.0 * BENTO_GAP) / 4.0).floor().max(1.0);
+        (w, (w * 9.0 / 16.0).round().max(1.0))
+    } else if width >= BENTO_TWO_MIN {
+        let w = ((width - BENTO_GAP) / 2.0).floor().max(1.0);
+        (w, (w * 9.0 / 16.0).round().max(1.0))
+    } else {
+        (width, (width * 9.0 / 16.0).round().max(1.0))
+    }
+}
+
+/// Alto que ocupa un bloque Bento de `count` clips (1 a 5) a este ancho.
+fn bento_block_height(count: usize, width: f32) -> f32 {
+    let (_, small_h) = bento_small(width);
+    if width >= BENTO_WIDE_MIN {
+        2.0 * small_h + BENTO_GAP
+    } else if width >= BENTO_TWO_MIN {
+        let big_h = (width * 9.0 / 16.0).round().max(1.0);
+        if count <= 1 {
+            big_h
+        } else {
+            let rows = (count - 1).div_ceil(2) as f32;
+            big_h + BENTO_GAP + rows * small_h + (rows - 1.0) * BENTO_GAP
+        }
+    } else {
+        count as f32 * small_h + count.saturating_sub(1) as f32 * BENTO_GAP
+    }
+}
+
+/// Ubica un bloque Bento (el primero es el grande y el resto, chicos) en `rects`, desde la altura `y`.
+/// `big_right` alterna el lado del grande en modo de 4 columnas; en los angostos el grande va arriba.
+fn place_bento_block(rects: &mut [egui::Rect], width: f32, y: f32, big_right: bool) {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    let (small_w, small_h) = bento_small(width);
+    if width >= BENTO_WIDE_MIN {
+        let big_w = 2.0 * small_w + BENTO_GAP;
+        let big_h = 2.0 * small_h + BENTO_GAP;
+        let big_x = if big_right { width - big_w } else { 0.0 };
+        rects[0] = Rect::from_min_size(Pos2::new(big_x, y), Vec2::new(big_w, big_h));
+        let free_x = if big_right { 0.0 } else { big_w + BENTO_GAP };
+        for (k, r) in rects.iter_mut().enumerate().skip(1) {
+            let j = k - 1;
+            let x = free_x + (j % 2) as f32 * (small_w + BENTO_GAP);
+            let yy = y + (j / 2) as f32 * (small_h + BENTO_GAP);
+            *r = Rect::from_min_size(Pos2::new(x, yy), Vec2::new(small_w, small_h));
+        }
+    } else if width >= BENTO_TWO_MIN {
+        let big_h = (width * 9.0 / 16.0).round().max(1.0);
+        rects[0] = Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(width, big_h));
+        let top = y + big_h + BENTO_GAP;
+        for (k, r) in rects.iter_mut().enumerate().skip(1) {
+            let j = k - 1;
+            let x = (j % 2) as f32 * (small_w + BENTO_GAP);
+            let yy = top + (j / 2) as f32 * (small_h + BENTO_GAP);
+            *r = Rect::from_min_size(Pos2::new(x, yy), Vec2::new(small_w, small_h));
+        }
+    } else {
+        for (k, r) in rects.iter_mut().enumerate() {
+            let yy = y + k as f32 * (small_h + BENTO_GAP);
+            *r = Rect::from_min_size(Pos2::new(0.0, yy), Vec2::new(width, small_h));
+        }
+    }
+}
+
+fn layout_bento(cells: &[GridCell], width: f32) -> (Vec<egui::Rect>, f32) {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    let mut rects = vec![Rect::NOTHING; cells.len()];
+    let mut y = 0.0_f32;
+    let mut i = 0usize;
+    let mut anything = false;
+    let mut blocks_in_day = 0usize;
+    while i < cells.len() {
+        if let GridCell::DayHeader(_) = &cells[i] {
+            if anything {
+                y += BENTO_DAY_GAP;
+            }
+            rects[i] = Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(width, GRID_HEADER_H));
+            y += GRID_HEADER_H + BENTO_GAP;
+            anything = true;
+            blocks_in_day = 0;
+            i += 1;
+            continue;
+        }
+        // Todas las celdas de este día (hasta el próximo encabezado), en bloques de 5.
+        let start = i;
+        while i < cells.len() && !matches!(cells[i], GridCell::DayHeader(_)) {
+            i += 1;
+        }
+        let day = &mut rects[start..i];
+        let mut b = 0usize;
+        while b < day.len() {
+            let count = (day.len() - b).min(5);
+            if blocks_in_day > 0 {
+                y += BENTO_BLOCK_GAP;
+            }
+            place_bento_block(&mut day[b..b + count], width, y, blocks_in_day % 2 == 1);
+            y += bento_block_height(count, width);
+            blocks_in_day += 1;
+            anything = true;
+            b += count;
+        }
+    }
+    (rects, y)
+}
+
+/// Layout puro de las tres vistas de Mis clips: un rect por celda (en el orden de `cells`) y el alto
+/// total del contenido desplazable, para conservar selección, recuadro, arrastre y virtualización.
+pub fn layout_cells(cells: &[GridCell], view: LibView, width: f32) -> (Vec<egui::Rect>, f32) {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    let width = width.max(1.0);
+    match view {
+        LibView::Grid => {
+            let columns = grid_columns(width, GRID_MIN_CARD_W, GAP);
+            let col_w = ((width - GAP * (columns - 1) as f32) / columns as f32).floor().max(1.0);
+            let card_h = (col_w * 9.0 / 16.0).round() + CARD_TEXT_H;
+            layout_grid(cells, columns, col_w, card_h, GAP, ROW_GAP)
+        }
+        LibView::List => {
+            let mut rects = Vec::with_capacity(cells.len());
+            let mut y = 0.0_f32;
+            let mut after_header = false;
+            let mut any_row = false;
+            for cell in cells {
+                if let GridCell::DayHeader(_) = cell {
+                    if any_row || after_header {
+                        y += LIST_GAP;
+                    }
+                    rects.push(Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(width, GRID_HEADER_H)));
+                    y += GRID_HEADER_H;
+                    after_header = true;
+                } else {
+                    if after_header {
+                        y += LIST_GAP;
+                        after_header = false;
+                    }
+                    if any_row {
+                        y += LIST_GAP;
+                    }
+                    rects.push(Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(width, LIST_ROW_H)));
+                    y += LIST_ROW_H;
+                    any_row = true;
+                }
+            }
+            (rects, y)
+        }
+        LibView::Bento => layout_bento(cells, width),
+    }
+}
 
 /// Posición de cada celda en coordenadas del contenido desplazable.
 pub fn layout_grid(cells: &[GridCell], columns: usize, col_w: f32, card_h: f32, gap_x: f32, gap_y: f32) -> (Vec<egui::Rect>, f32) {
@@ -2483,5 +2688,111 @@ mod tests {
         assert_eq!(repaints, 0);
         assert_eq!(info.lock().unwrap()[&p].wave, Some(full));
         assert!(wave_ready(&p, &info));
+    }
+
+    /// Celdas de catálogo con `n` clips: repartidos en dos días (con encabezados) si `days`.
+    fn layout_test_cells(n: usize, days: bool) -> Vec<GridCell> {
+        if !days {
+            return (0..n).map(GridCell::Asset).collect();
+        }
+        let mut cells = vec![GridCell::DayHeader("Hoy".into())];
+        let split = n.div_ceil(2);
+        cells.extend((0..split).map(GridCell::Asset));
+        if split < n {
+            cells.push(GridCell::DayHeader("Ayer".into()));
+            cells.extend((split..n).map(GridCell::Asset));
+        }
+        cells
+    }
+
+    #[test]
+    fn layout_cells_never_overlaps_or_leaves_the_width() {
+        let widths = [300.0_f32, 600.0, 900.0, 1400.0];
+        for &width in &widths {
+            for n in 1..=12 {
+                for days in [false, true] {
+                    let cells = layout_test_cells(n, days);
+                    for view in LibView::CHOICES {
+                        let (rects, total) = layout_cells(&cells, view, width);
+                        assert_eq!(rects.len(), cells.len(), "{view:?} {width} {n} {days}");
+                        assert!(total > 0.0, "{view:?} {width} {n} {days}");
+                        for (i, r) in rects.iter().enumerate() {
+                            assert!(r.is_finite(), "{view:?} {width} {n} {days} #{i}");
+                            assert!(r.width() > 0.0 && r.height() > 0.0, "{view:?} {width} {n} {days} #{i}");
+                            assert!(r.left() >= -0.01 && r.top() >= -0.01, "{view:?} {width} {n} {days} #{i}: {r:?}");
+                            assert!(r.right() <= width + 0.01, "{view:?} {width} {n} {days} #{i}: {r:?} de {width}");
+                            assert!(r.bottom() <= total + 0.01, "{view:?} {width} {n} {days} #{i}: {r:?} de {total}");
+                        }
+                        for i in 0..rects.len() {
+                            for j in i + 1..rects.len() {
+                                assert!(!rects[i].intersects(rects[j]), "{view:?} {width} {n} {days}: {i} {j} {:?} {:?}", rects[i], rects[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_list_rows_and_bento_blocks_follow_the_rules() {
+        // Lista: fila de 108 px; con encabezado de día arriba del primero.
+        let cells = vec![GridCell::Asset(0), GridCell::Asset(1)];
+        let (rows, total) = layout_cells(&cells, LibView::List, 800.0);
+        assert_eq!(rows[0].height(), LIST_ROW_H);
+        assert_eq!(rows[0].width(), 800.0);
+        assert!(rows[1].top() >= rows[0].bottom() + LIST_GAP - 1.0);
+        assert_eq!(total, LIST_ROW_H * 2.0 + LIST_GAP);
+        assert_eq!((LIST_ROW_H, LIST_THUMB_W, LIST_THUMB_H), (108.0, 168.0, 94.0));
+        let (with_header, _) = layout_cells(&layout_test_cells(2, true), LibView::List, 800.0);
+        assert_eq!(with_header[0].height(), GRID_HEADER_H);
+        assert_eq!(with_header[1].top(), GRID_HEADER_H + LIST_GAP);
+
+        // Bento ancho: bloque de 5 = grande 2×2 (a la izquierda) y cuatro chicos; el siguiente alterna lado.
+        let cells10: Vec<GridCell> = (0..10).map(GridCell::Asset).collect();
+        let (r, _) = layout_cells(&cells10, LibView::Bento, 900.0);
+        let col_w = ((900.0 - 3.0 * BENTO_GAP) / 4.0).floor();
+        let small_h = (col_w * 9.0 / 16.0).round();
+        let big_w = 2.0 * col_w + BENTO_GAP;
+        let big_h = 2.0 * small_h + BENTO_GAP;
+        assert_eq!((r[0].width(), r[0].height(), r[0].left()), (big_w, big_h, 0.0));
+        for k in 1..5 {
+            assert_eq!(r[k].size(), egui::vec2(col_w, small_h));
+            assert_eq!(r[k].left(), big_w + BENTO_GAP + ((k - 1) % 2) as f32 * (col_w + BENTO_GAP));
+        }
+        assert_eq!((r[5].width(), r[5].height(), r[5].right()), (big_w, big_h, 900.0));
+        for k in 6..10 {
+            assert_eq!(r[k].size(), egui::vec2(col_w, small_h));
+            assert!(r[k].right() <= 900.0 - big_w - BENTO_GAP + 0.01);
+        }
+        // Bloque incompleto (1 a 4): el grande y los que haya.
+        for n in 1..=4 {
+            let cells: Vec<GridCell> = (0..n).map(GridCell::Asset).collect();
+            let (r, _) = layout_cells(&cells, LibView::Bento, 900.0);
+            assert_eq!((r[0].width(), r[0].height(), r[0].left()), (big_w, big_h, 0.0));
+            for &rect in r.iter().skip(1) {
+                assert_eq!(rect.size(), egui::vec2(col_w, small_h));
+            }
+        }
+
+        // Menos de 720: grande a todo el ancho y chicos en 2 columnas.
+        let cells3: Vec<GridCell> = (0..3).map(GridCell::Asset).collect();
+        let (r, _) = layout_cells(&cells3, LibView::Bento, 600.0);
+        assert_eq!(r[0].width(), 600.0);
+        let sw = ((600.0 - BENTO_GAP) / 2.0).floor();
+        assert_eq!(r[1].size(), egui::vec2(sw, (sw * 9.0 / 16.0).round()));
+        assert_eq!(r[2].left(), sw + BENTO_GAP);
+        assert_eq!(r[1].top(), r[2].top());
+        assert!(r[1].top() >= r[0].bottom() + BENTO_GAP - 0.01);
+
+        // Menos de 360: una columna (todo a lo ancho).
+        let (r, _) = layout_cells(&cells3, LibView::Bento, 300.0);
+        for (i, rect) in r.iter().enumerate() {
+            assert_eq!(rect.left(), 0.0);
+            assert_eq!(rect.width(), 300.0);
+            if i > 0 {
+                assert!(rect.top() >= r[i - 1].bottom() + BENTO_GAP - 0.01);
+            }
+        }
     }
 }

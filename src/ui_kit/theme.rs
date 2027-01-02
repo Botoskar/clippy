@@ -746,6 +746,10 @@ pub enum Glyph {
     /// Estrella de favorito (contorno y rellena).
     Star,
     StarFilled,
+    /// Vista de Mis clips: cuadrícula, lista y Bento.
+    Grid,
+    List,
+    Bento,
 }
 
 /// Ancho del ícono y espacio hasta el texto.
@@ -941,6 +945,24 @@ fn glyph_shapes(g: Glyph, c: Pos2, col: Color32) -> Vec<Shape> {
                     .collect()
             }
         }
+        Glyph::Grid => [(-0.55, -0.55), (0.55, -0.55), (-0.55, 0.55), (0.55, 0.55)]
+            .into_iter()
+            .map(|(x, y)| Shape::rect_stroke(Rect::from_center_size(p(x, y), Vec2::splat(0.78 * s)), 0.12 * s, st))
+            .collect(),
+        Glyph::List => [-0.62, 0.0, 0.62]
+            .into_iter()
+            .flat_map(|y| {
+                [
+                    Shape::circle_filled(p(-0.72, y), 0.14 * s, col),
+                    Shape::line_segment([p(-0.35, y), p(0.9, y)], st),
+                ]
+            })
+            .collect(),
+        Glyph::Bento => vec![
+            Shape::rect_stroke(Rect::from_min_max(p(-0.9, -0.9), p(0.1, 0.9)), 0.14 * s, st),
+            Shape::rect_stroke(Rect::from_min_max(p(0.32, -0.9), p(0.9, -0.14)), 0.14 * s, st),
+            Shape::rect_stroke(Rect::from_min_max(p(0.32, 0.14), p(0.9, 0.9)), 0.14 * s, st),
+        ],
     }
 }
 

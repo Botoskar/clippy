@@ -18,19 +18,17 @@ use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Pos
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::open_folder;
-use super::library::{self, Asset, Folder, GridCell};
+use super::library::{self, Asset, Folder, GridCell, LibView};
 use super::shortcuts::{self, Act};
 use super::shell::View;
 use super::{EditorApp, Track};
 
-/// Alto del título y los datos debajo de la miniatura de una tarjeta.
-const CARD_TEXT_H: f32 = 42.0;
-const GAP: f32 = 16.0;
-const ROW_GAP: f32 = 10.0;
 /// Aire vertical extra entre filas de tarjetas en el panel angosto de Editar.
 const PANEL_ROW_GAP: f32 = 26.0;
 /// Margen derecho limpio de la grilla central de Biblioteca.
 const GRID_RIGHT_INSET: f32 = 8.0;
+/// Aire a la izquierda de la miniatura en las filas de la lista.
+const LIST_PAD: f32 = 8.0;
 /// Radio del "+" de una tarjeta.
 const ADD_R: f32 = 13.0;
 /// Con el recuadro de selección a menos de esto del borde de arriba o de abajo, la lista se desplaza sola.
@@ -117,6 +115,8 @@ pub(super) struct Browser {
     /// Filtros combinables (carpeta, juego, favoritos, día); no se persisten.
     pub(super) facets: library::Facets,
     pub(super) lib_sort: library::LibSort,
+    /// Vista de Mis clips (cuadrícula, lista o Bento).
+    pub(super) lib_view: LibView,
 }
 
 impl Browser {
@@ -385,6 +385,28 @@ fn videos(n: usize) -> String {
     }
 }
 
+/// Datos de un clip en una línea: juego (o importado / sin juego) · hora · peso.
+fn asset_meta(a: &Asset) -> String {
+    let off = library::local_offset_secs();
+    let hm = library::fmt_local_hm(a.modified, off);
+    let who = match &a.game {
+        Some(g) => g.clone(),
+        None if a.imported => tr!("Importado", "Imported", "Importado").to_string(),
+        None => tr!("Sin juego", "No game", "Sem jogo").to_string(),
+    };
+    format!("{who} · {hm} · {}", fmt_bytes(a.size as f64))
+}
+
+/// Texto completo al pasar el mouse por una tarjeta (grilla, lista o Bento).
+fn asset_tooltip(a: &Asset) -> String {
+    let title = &a.title;
+    trf!(
+        "{title}\nArrastralo a una carpeta o a la línea de tiempo; con doble clic va al final de la línea",
+        "{title}\nDrag it to a folder or to the timeline; double-click to add it at the end of the timeline",
+        "{title}\nArraste-o para uma pasta ou para a linha do tempo; com clique duplo vai para o fim da linha"
+    )
+}
+
 /// Lo que entra en el renglón de abajo de una tarjeta: tamaño y de dónde viene.
 fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thumb: Rect, right: f32, duration_ns: i64) {
     if duration_ns <= 0 || thumb.width() < 8.0 {
@@ -474,15 +496,7 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     }
     let title = one_line(p, a.title.clone(), FontId::proportional(13.0), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, text()));
-    let mut sub = format!("{}{}", fmt_bytes(a.size as f64), if a.imported { tr!(" · importado", " · imported", " · importado") } else { "" });
-    if rect.width() < 150.0 {
-        let off = library::local_offset_secs();
-        if library::local_day(a.modified, off) == library::local_day(std::time::SystemTime::now(), off) {
-            sub.push_str(" · ");
-            sub.push_str(&library::fmt_local_hm(a.modified, off));
-        }
-    }
-    let sub = one_line(p, sub, FontId::proportional(11.5), rect.width() - 4.0);
+    let sub = one_line(p, asset_meta(a), FontId::proportional(11.5), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, muted()));
     // Hover con elevación/escala sutil por spring.
     let scale = 1.0 + 0.022 * hover;
@@ -521,32 +535,268 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         add = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(add_label()).clicked();
     }
     ui.set_opacity(opacity);
-    let title = &a.title;
-    let resp = resp.on_hover_text(trf!(
-        "{title}\nArrastralo a una carpeta o a la línea de tiempo; con doble clic va al final de la línea",
-        "{title}\nDrag it to a folder or to the timeline; double-click to add it at the end of the timeline",
-        "{title}\nArraste-o para uma pasta ou para a linha do tempo; com clique duplo vai para o fim da linha"
-    ));
+    ui.set_opacity(opacity);
+    let resp = resp.on_hover_text(asset_tooltip(a));
     (resp, add, fav_click)
 }
 
-/// La miniatura de una tarjeta (arriba de su nombre y sus datos).
-fn card_thumb(rect: Rect) -> Rect {
-    Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() - CARD_TEXT_H))
+/// La miniatura de una tarjeta según la vista: arriba del texto en la grilla, 168×94 a la izquierda en
+/// la lista y toda la casilla en Bento.
+fn asset_thumb(rect: Rect, view: LibView) -> Rect {
+    match view {
+        LibView::Grid => card_thumb(rect),
+        LibView::List => Rect::from_min_size(
+            Pos2::new(rect.left() + LIST_PAD, rect.center().y - library::LIST_THUMB_H / 2.0),
+            Vec2::new(library::LIST_THUMB_W, library::LIST_THUMB_H),
+        ),
+        LibView::Bento => rect,
+    }
 }
 
-/// Una tarjeta responde a clics en toda su superficie, pero se arrastra solo desde la miniatura: arrastrar desde su
-/// nombre y sus datos (o desde un hueco) dibuja el recuadro de selección, como en los editores de video. También
-/// devuelve cuánto está apretada: si desde el nombre se empieza a arrastrar, el recuadro no la deja apretada.
-fn card_response(ui: &mut egui::Ui, rect: Rect, id: egui::Id) -> (egui::Response, f32) {
-    let thumb = card_thumb(rect);
-    let image = ui.interact(thumb, id, Sense::click_and_drag());
-    let text = ui.interact(Rect::from_min_max(Pos2::new(rect.left(), thumb.bottom()), rect.max), id.with("text"), Sense::click());
+/// La miniatura de una tarjeta de la grilla (arriba de su nombre y sus datos).
+fn card_thumb(rect: Rect) -> Rect {
+    Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() - library::CARD_TEXT_H))
+}
+
+/// Respuesta de una tarjeta partida en dos zonas: el área de la miniatura se arrastra y la del texto solo
+/// se toca (arrastrar desde el texto dibuja el recuadro de selección, como en los editores de video).
+/// Devuelve también cuánto está apretada: si desde el nombre se empieza a arrastrar, el recuadro no la deja apretada.
+fn card_response_parts(ui: &mut egui::Ui, drag_rect: Rect, click_rect: Rect, id: egui::Id) -> (egui::Response, f32) {
+    let image = ui.interact(drag_rect, id, Sense::click_and_drag());
+    let text = ui.interact(click_rect, id.with("text"), Sense::click());
     let boxing = text.is_pointer_button_down_on() && ui.input(|i| i.pointer.is_decidedly_dragging());
     let resp = image.union(text);
-    // Las dos con el id de la miniatura: la misma animación.
     let pressed = if boxing { press(ui, &image) } else { press(ui, &resp) };
     (resp, pressed)
+}
+
+fn card_response(ui: &mut egui::Ui, rect: Rect, id: egui::Id) -> (egui::Response, f32) {
+    let thumb = card_thumb(rect);
+    card_response_parts(
+        ui,
+        thumb,
+        Rect::from_min_max(Pos2::new(rect.left(), thumb.bottom()), rect.max),
+        id,
+    )
+}
+
+/// Fila de la vista Lista: miniatura 168×94, título, "juego · hora · peso", estrella y "+".
+fn asset_list_row(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool, bool) {
+    let Look { selected, used, dragged, copying, favorite } = look;
+    let thumb = asset_thumb(rect, LibView::List);
+    let id = ui.id().with(("asset", &a.path));
+    let drag_rect = Rect::from_min_max(rect.min, Pos2::new(thumb.right(), rect.max.y));
+    let click_rect = Rect::from_min_max(Pos2::new(thumb.right(), rect.top()), rect.max);
+    let (resp, pressed) = card_response_parts(ui, drag_rect, click_rect, id);
+    let opacity = ui.opacity();
+    if dragged {
+        ui.multiply_opacity(0.4);
+    }
+    let tok = crate::ui::theme::tokens();
+    let hovered = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
+    let rad = tok.corner_radius_md.min(12.0);
+    let thumb_rad = tok.corner_radius_sm.min(8.0);
+    let p = ui.painter();
+    let mut shapes = Vec::new();
+    let bg = if selected { tok.nav_active } else if hovered { tok.control_hover } else { tok.card_fill };
+    shapes.push(Shape::rect_filled(rect, rad, bg));
+    let stroke = if selected {
+        Stroke::new(2.0_f32, accent())
+    } else if hovered {
+        Stroke::new(tok.border_width.max(1.0), Color32::from_rgba_unmultiplied(tok.accent.r(), tok.accent.g(), tok.accent.b(), 120))
+    } else {
+        Stroke::new(tok.border_width.min(1.0), tok.panel_stroke_top)
+    };
+    shapes.push(Shape::rect_stroke(rect.shrink(0.5), rad, stroke));
+    shapes.push(Shape::rect_filled(thumb, thumb_rad, control()));
+    match info.and_then(|i| i.cover.as_ref()) {
+        Some(t) => shapes.push(cover_shape(t.id(), thumb, thumb_rad)),
+        None if copying.is_some() => {}
+        None => {
+            let msg = if info.and_then(|i| i.error.as_ref()).is_some() {
+                tr!("No se puede leer", "Can't be read", "Não dá para ler")
+            } else {
+                tr!("Cargando…", "Loading…", "Carregando…")
+            };
+            shapes.push(ui.fonts(|f| Shape::text(f, thumb.center(), Align2::CENTER_CENTER, msg, FontId::proportional(11.5), muted())));
+        }
+    }
+    if selected {
+        shapes.push(Shape::rect_filled(thumb, thumb_rad, HOVER_DIM));
+    }
+    let dur_badge = info.and_then(|i| i.probe.as_ref()).map(|pr| {
+        let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
+        Rect::from_min_size(thumb.right_bottom() - g.size() - egui::vec2(12.0, 8.0), g.size() + egui::vec2(8.0, 4.0))
+    });
+    if used {
+        let c = thumb.min + egui::vec2(15.0, 15.0);
+        shapes.push(Shape::circle_filled(c, 9.0, WHITE));
+        shapes.push(Shape::line(vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5), c + egui::vec2(4.5, -3.5)], Stroke::new(2.0_f32, BLACK)));
+    }
+    if let Some(f) = copying {
+        shapes.push(Shape::rect_filled(thumb, 6.0, SCRIM));
+        let pct = (f * 100.0).floor();
+        shapes.push(ui.fonts(|fo| Shape::text(fo, thumb.center() - egui::vec2(0.0, 8.0), Align2::CENTER_CENTER, trf!("Copiando… {pct}%", "Copying… {pct}%", "Copiando… {pct}%"), FontId::proportional(12.0), WHITE)));
+        let bar = Rect::from_center_size(thumb.center() + egui::vec2(0.0, 12.0), egui::vec2(thumb.width() * 0.6, 4.0));
+        shapes.push(Shape::rect_filled(bar, 2.0, control_hover()));
+        shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min, egui::vec2(bar.width() * f.clamp(0.0, 1.0), bar.height())), 2.0, WHITE));
+    }
+    // Textos a la derecha de la miniatura, con lugar para la estrella y el "+".
+    let text_x = thumb.right() + 16.0;
+    let actions_left = rect.right() - 96.0;
+    let text_w = (actions_left - text_x).max(24.0);
+    let title = one_line(p, a.title.clone(), FontId::new(14.5, bold()), text_w);
+    let meta = one_line(p, asset_meta(a), FontId::proportional(12.0), text_w);
+    let block_h = title.size().y + 3.0 + meta.size().y;
+    let top = rect.center().y - block_h / 2.0;
+    let title_h = title.size().y;
+    shapes.push(Shape::galley(Pos2::new(text_x, top), title, text()));
+    shapes.push(Shape::galley(Pos2::new(text_x, top + title_h + 3.0), meta, muted()));
+    paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
+    let wave_draw = info.and_then(|i| i.probe.as_ref()).zip(info.and_then(|i| i.wave.as_ref()).filter(|w| !w.is_empty()));
+    if let Some((pr, wave)) = wave_draw {
+        let right = dur_badge.map_or(thumb.right(), |r| r.left()) - 6.0;
+        draw_card_wave(p, wave, thumb, right, pr.duration);
+    }
+    if let (Some(r), Some(pr)) = (dur_badge, info.and_then(|i| i.probe.as_ref())) {
+        let g = p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.5), WHITE);
+        p.rect_filled(r, tok.pill_radius.min(10.0), Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        p.galley(r.min + egui::vec2(4.0, 2.0), g, WHITE);
+    }
+    // Estrella y "+" a la derecha de la fila.
+    let star_c = Pos2::new(rect.right() - 72.0, rect.center().y);
+    let star_r = ui.interact(Rect::from_center_size(star_c, Vec2::splat(26.0)), resp.id.with("fav"), Sense::click());
+    let star_fav = if favorite { accent() } else if star_r.hovered() { text() } else { muted() };
+    p.extend(glyph(if favorite { Glyph::StarFilled } else { Glyph::Star }, star_c, 15.0, star_fav));
+    let fav_tip = if favorite {
+        tr!("Quitar de favoritos", "Remove from favorites", "Remover dos favoritos")
+    } else {
+        tr!("Marcar favorito", "Mark favorite", "Marcar favorito")
+    };
+    let fav_click = star_r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(fav_tip).clicked();
+    let plus_c = Pos2::new(rect.right() - 30.0, rect.center().y);
+    let plus_r = ui.interact(Rect::from_center_size(plus_c, Vec2::splat(30.0)), resp.id.with("add"), Sense::click());
+    let fill = if plus_r.hovered() { WHITE } else { WHITE.gamma_multiply(0.82) };
+    let mut plus = vec![Shape::circle_filled(plus_c, 14.0, fill)];
+    plus.extend(glyph(Glyph::Plus, plus_c, 13.0, BLACK));
+    paint_pressed(ui, plus_c, press(ui, &plus_r), PRESS_DEPTH_ICON, plus);
+    let add = plus_r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(add_label()).clicked();
+    ui.set_opacity(opacity);
+    let resp = resp.on_hover_text(asset_tooltip(a));
+    (resp, add, fav_click)
+}
+
+/// Casilla de la vista Bento: portada a todo el rect, degradado abajo y encima título, "juego · hora · peso"
+/// y duración; estrella arriba a la izquierda y "+" arriba a la derecha.
+fn asset_bento_tile(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool, bool) {
+    let Look { selected, used, dragged, copying, favorite } = look;
+    let id = ui.id().with(("asset", &a.path));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let pressed = press(ui, &resp);
+    let opacity = ui.opacity();
+    if dragged {
+        ui.multiply_opacity(0.4);
+    }
+    let tok = crate::ui::theme::tokens();
+    let hovered = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
+    let rad = tok.corner_radius_md.min(14.0);
+    let p = ui.painter();
+    let mut shapes = vec![Shape::rect_filled(rect, rad, if hovered { control_hover() } else { control() })];
+    match info.and_then(|i| i.cover.as_ref()) {
+        Some(t) => shapes.push(cover_shape(t.id(), rect, rad)),
+        None if copying.is_some() => {}
+        None => {
+            let msg = if info.and_then(|i| i.error.as_ref()).is_some() {
+                tr!("No se puede leer", "Can't be read", "Não dá para ler")
+            } else {
+                tr!("Cargando…", "Loading…", "Carregando…")
+            };
+            shapes.push(ui.fonts(|f| Shape::text(f, rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(12.0), muted())));
+        }
+    }
+    if selected {
+        shapes.push(Shape::rect_filled(rect, rad, HOVER_DIM));
+    }
+    // Degradado del texto (Mesh con color por vértice): transparente arriba, negro abajo. El borde de abajo
+    // se angosta el radio de las esquinas para no salirse de la casilla redondeada.
+    let band = (rect.height() * 0.55).clamp(80.0, 170.0);
+    let grad_top = rect.bottom() - band;
+    let inset = rad.min(rect.height() * 0.4);
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.colored_vertex(Pos2::new(rect.left(), grad_top), Color32::from_rgba_unmultiplied(0, 0, 0, 0));
+    mesh.colored_vertex(Pos2::new(rect.right(), grad_top), Color32::from_rgba_unmultiplied(0, 0, 0, 0));
+    mesh.colored_vertex(Pos2::new(rect.left() + inset, rect.bottom() - 0.5), Color32::from_rgba_unmultiplied(0, 0, 0, 215));
+    mesh.colored_vertex(Pos2::new(rect.right() - inset, rect.bottom() - 0.5), Color32::from_rgba_unmultiplied(0, 0, 0, 215));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    shapes.push(Shape::mesh(mesh));
+    if used {
+        let c = rect.min + egui::vec2(41.0, 16.0);
+        shapes.push(Shape::circle_filled(c, 9.0, WHITE));
+        shapes.push(Shape::line(vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.0, 3.5), c + egui::vec2(4.5, -3.5)], Stroke::new(2.0_f32, BLACK)));
+    }
+    let big = rect.width() >= 400.0;
+    let pad = if big { 16.0 } else { 12.0 };
+    let title_px = if rect.width() >= 520.0 { 17.0 } else if rect.width() >= 380.0 { 15.5 } else { 13.5 };
+    let meta_px = if big { 12.0 } else { 11.0 };
+    let dur_g = info.and_then(|i| i.probe.as_ref()).map(|pr| p.layout_no_wrap(super::panels::fmt_len(pr.duration), FontId::proportional(11.0), WHITE));
+    let dur_space = dur_g.as_ref().map_or(40.0, |g| g.size().x + 24.0);
+    let text_w = (rect.width() - 2.0 * pad).max(40.0);
+    let meta = one_line(p, asset_meta(a), FontId::proportional(meta_px), (text_w - dur_space).max(24.0));
+    let title = one_line(p, a.title.clone(), FontId::new(title_px, bold()), text_w);
+    let meta_pos = Pos2::new(rect.left() + pad, rect.bottom() - pad - meta.size().y);
+    let meta_h = meta.size().y;
+    let title_pos = Pos2::new(rect.left() + pad, meta_pos.y - 4.0 - title.size().y);
+    shapes.push(Shape::galley(title_pos, title, WHITE));
+    shapes.push(Shape::galley(meta_pos, meta, Color32::from_rgba_unmultiplied(255, 255, 255, 205)));
+    if let Some(g) = dur_g {
+        let badge = Rect::from_min_size(
+            Pos2::new(rect.right() - pad - g.size().x - 8.0, meta_pos.y + (meta_h - g.size().y) / 2.0 - 2.0),
+            Vec2::new(g.size().x + 8.0, g.size().y + 4.0),
+        );
+        shapes.push(Shape::rect_filled(badge, tok.pill_radius.min(10.0), BADGE));
+        shapes.push(Shape::galley(badge.min + egui::vec2(4.0, 2.0), g, WHITE));
+    }
+    if let Some(f) = copying {
+        shapes.push(Shape::rect_filled(rect, rad, SCRIM));
+        let pct = (f * 100.0).floor();
+        shapes.push(ui.fonts(|fo| Shape::text(fo, rect.center() - egui::vec2(0.0, 8.0), Align2::CENTER_CENTER, trf!("Copiando… {pct}%", "Copying… {pct}%", "Copiando… {pct}%"), FontId::proportional(12.5), WHITE)));
+        let bar = Rect::from_center_size(rect.center() + egui::vec2(0.0, 12.0), egui::vec2(rect.width() * 0.3, 4.0));
+        shapes.push(Shape::rect_filled(bar, 2.0, control_hover()));
+        shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min, egui::vec2(bar.width() * f.clamp(0.0, 1.0), bar.height())), 2.0, WHITE));
+    }
+    let stroke = if selected {
+        Some(Stroke::new(2.0_f32, accent()))
+    } else if hovered {
+        Some(Stroke::new(tok.border_width.max(1.0), Color32::from_rgba_unmultiplied(tok.accent.r(), tok.accent.g(), tok.accent.b(), 120)))
+    } else {
+        None
+    };
+    if let Some(st) = stroke {
+        shapes.push(Shape::rect_stroke(rect.shrink(0.5), rad, st));
+    }
+    paint_pressed(ui, rect.center(), pressed, PRESS_DEPTH, shapes);
+    // Estrella arriba a la izquierda.
+    let star_c = rect.min + egui::vec2(16.0, 16.0);
+    let star_r = ui.interact(Rect::from_center_size(star_c, Vec2::splat(22.0)), resp.id.with("fav"), Sense::click());
+    p.circle_filled(star_c, 10.0, BADGE);
+    let star_col = if favorite { accent() } else { WHITE };
+    p.extend(glyph(if favorite { Glyph::StarFilled } else { Glyph::Star }, star_c, 12.0, star_col));
+    let fav_click = star_r.clicked();
+    // "+" arriba a la derecha, con el mouse encima o elegida.
+    let mut add = false;
+    if hovered || selected {
+        let c = Pos2::new(rect.right() - ADD_R - 6.0, rect.top() + ADD_R + 6.0);
+        let r = ui.interact(Rect::from_center_size(c, Vec2::splat(ADD_R * 2.0)), resp.id.with("add"), Sense::click());
+        let fill = if r.hovered() { WHITE } else { WHITE.gamma_multiply(0.85) };
+        let mut plus = vec![Shape::circle_filled(c, ADD_R, fill)];
+        plus.extend(glyph(Glyph::Plus, c, 12.0, BLACK));
+        paint_pressed(ui, c, press(ui, &r), PRESS_DEPTH_ICON, plus);
+        add = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(add_label()).clicked();
+    }
+    ui.set_opacity(opacity);
+    let resp = resp.on_hover_text(asset_tooltip(a));
+    (resp, add, fav_click)
 }
 
 /// `drop`: lo que se arrastra caería en esta carpeta (se resalta, sin fundido).
@@ -890,14 +1140,13 @@ impl EditorApp {
                 self.browser.set_scroll = Some(0.0);
             }
         } else {
-            let grid_w = (ui.available_width() - GRID_RIGHT_INSET).max(120.0);
-            let columns = library::grid_columns(grid_w, 160.0, GAP);
             let mut h = DefaultHasher::new();
             self.browser.query.hash(&mut h);
             self.browser.lib_sort.hash(&mut h);
             self.browser.lib_filter.hash(&mut h);
             self.browser.facets.hash(&mut h);
-            self.library_grid(ui, &mut local, LibGridSource::Catalog, &cells[..], columns, ("lib_catalog", h.finish()));
+            self.browser.lib_view.hash(&mut h);
+            self.library_grid(ui, &mut local, LibGridSource::Catalog, &cells[..], ("lib_catalog", h.finish()));
         }
         for d in local {
             todo.push(match d {
@@ -1101,7 +1350,7 @@ impl EditorApp {
         } else {
             let nf = if self.browser.dir.is_none() { self.browser.folders.len() } else { 0 };
             let cells = library::panel_grid_cells(nf, self.assets.len());
-            self.library_grid(ui, &mut todo, LibGridSource::Panel, &cells, 2, ("lib_panel", 0));
+            self.library_grid(ui, &mut todo, LibGridSource::Panel, &cells, ("lib_panel", 0));
         }
         self.finish_library_todo(todo);
     }
@@ -1112,7 +1361,6 @@ impl EditorApp {
         todo: &mut Vec<Do>,
         source: LibGridSource,
         cells: &[GridCell],
-        columns: usize,
         scroll_salt: (&str, u64),
     ) {
         let (assets, drag_from) = match source {
@@ -1121,18 +1369,23 @@ impl EditorApp {
         };
         let folders_owned = self.browser.folders.clone();
         let folders = &folders_owned;
-        let columns = columns.max(1);
-        let row_gap = match source {
-            LibGridSource::Panel => PANEL_ROW_GAP,
-            LibGridSource::Catalog => ROW_GAP,
+        let view_kind = match source {
+            LibGridSource::Panel => LibView::Grid,
+            LibGridSource::Catalog => self.browser.lib_view,
         };
         let grid_w = match source {
             LibGridSource::Panel => ui.available_width(),
             LibGridSource::Catalog => (ui.available_width() - GRID_RIGHT_INSET).max(120.0),
         };
-        let w = ((grid_w - GAP * (columns - 1) as f32) / columns as f32).floor();
-        let card = egui::vec2(w, (w * 9.0 / 16.0).round() + CARD_TEXT_H);
-        let (layout, content_h) = library::layout_grid(cells, columns, card.x, card.y, GAP, row_gap);
+        let (layout, content_h) = match source {
+            LibGridSource::Panel => {
+                let columns = 2usize;
+                let w = ((grid_w - library::GAP * (columns - 1) as f32) / columns as f32).floor();
+                let card = egui::vec2(w, (w * 9.0 / 16.0).round() + library::CARD_TEXT_H);
+                library::layout_grid(cells, columns, card.x, card.y, library::GAP, PANEL_ROW_GAP)
+            }
+            LibGridSource::Catalog => library::layout_cells(cells, view_kind, grid_w),
+        };
         let asset_slots = library::visible_asset_slots(cells);
         let used: HashSet<&Path> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.path.as_path())).collect();
         let mut sa = egui::ScrollArea::vertical().id_salt(scroll_salt).auto_shrink([false, false]).drag_to_scroll(false);
@@ -1238,7 +1491,11 @@ impl EditorApp {
                             copying: copying.iter().find(|c| c.0 == a.path).map(|c| c.1),
                             favorite: favorites.contains(&a.path),
                         };
-                        let (r, add, fav) = asset_card(ui, rect, a, info.get(&a.path), look);
+                        let (r, add, fav) = match view_kind {
+                            LibView::Grid => asset_card(ui, rect, a, info.get(&a.path), look),
+                            LibView::List => asset_list_row(ui, rect, a, info.get(&a.path), look),
+                            LibView::Bento => asset_bento_tile(ui, rect, a, info.get(&a.path), look),
+                        };
                         if fav {
                             toggle_fav.push(a.path.clone());
                         }
@@ -1248,7 +1505,7 @@ impl EditorApp {
                                 b.sel = HashSet::from([a.path.clone()]);
                                 b.anchor = Some(a.path.clone());
                             }
-                            let thumb = card_thumb(rect).size();
+                            let thumb = asset_thumb(rect, view_kind).size();
                             r.dnd_set_drag_payload(Dragged {
                                 paths: pick_selected(b, cells, assets),
                                 from: drag_from.clone(),

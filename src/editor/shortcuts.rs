@@ -53,9 +53,11 @@ pub enum Act {
     Export,
     Shortcuts,
     Find,
+    /// Paleta de búsqueda global (Ctrl+K): clips, juegos y acciones.
+    Palette,
 }
 
-pub const ALL: [Act; 28] = [
+pub const ALL: [Act; 29] = [
     Act::PlayPause,
     Act::PrevFrame,
     Act::NextFrame,
@@ -84,6 +86,7 @@ pub const ALL: [Act; 28] = [
     Act::Export,
     Act::Shortcuts,
     Act::Find,
+    Act::Palette,
 ];
 
 /// Grupos de la lista de atajos, en el idioma actual.
@@ -141,6 +144,7 @@ impl Act {
             Act::Export => "export",
             Act::Shortcuts => "shortcuts",
             Act::Find => "find",
+            Act::Palette => "palette",
         }
     }
 
@@ -174,6 +178,7 @@ impl Act {
             Act::Export => tr!("Exportar video", "Export video", "Exportar vídeo"),
             Act::Shortcuts => tr!("Ayuda y atajos", "Help and shortcuts", "Ajuda e atalhos"),
             Act::Find => tr!("Buscar en la biblioteca", "Find in library", "Buscar na biblioteca"),
+            Act::Palette => tr!("Buscar en todo (paleta)", "Search everything (palette)", "Buscar em tudo (paleta)"),
         }
     }
 
@@ -181,7 +186,7 @@ impl Act {
         groups()[match self {
             Act::PlayPause | Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ToStart | Act::ToEnd => 0,
             Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::CrossfadeNext | Act::Marker | Act::MuteClip | Act::Link | Act::SelectAll | Act::Magnet | Act::Undo | Act::Redo => 1,
-            Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen | Act::Find => 2,
+            Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen | Act::Find | Act::Palette => 2,
             Act::NewEdit | Act::Import | Act::Export | Act::Shortcuts => 3,
         }]
     }
@@ -216,6 +221,7 @@ impl Act {
             Act::Export => k("E", true, false),
             Act::Shortcuts => k("F1", false, false),
             Act::Find => k("F", true, false),
+            Act::Palette => k("K", true, false),
         }
     }
 
@@ -297,6 +303,20 @@ pub fn short(keys: &Keys, a: Act) -> String {
 
 fn combo_of(key: egui::Key, m: egui::Modifiers) -> Combo {
     Combo { key: key.name().to_string(), ctrl: m.ctrl || m.command, shift: m.shift, alt: m.alt }
+}
+
+/// Una combinación concreta apretada en este cuadro (sin repetir por mantener apretado).
+pub fn combo_pressed(ctx: &egui::Context, c: &Combo) -> bool {
+    if c.key.is_empty() {
+        return false;
+    }
+    ctx.input(|i| {
+        i.events.iter().any(|e| matches!(
+            e,
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                if combo_of(*key, *modifiers) == *c
+        ))
+    })
 }
 
 /// Acciones disparadas por las teclas apretadas en este cuadro.

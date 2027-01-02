@@ -15,6 +15,9 @@ impl EditorApp {
             self.exit_fullscreen();
         } else if !self.is_empty() {
             let (now, max) = self.ctx.input(|i| (i.time, i.viewport().maximized.unwrap_or(false)));
+            if self.palette.active {
+                self.palette.close(&self.ctx);
+            }
             self.ctx.memory_mut(|m| m.close_popup());
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             self.fullscreen = Some(Fullscreen { was_maximized: max, since: now, moved: now, scrubbing: false });

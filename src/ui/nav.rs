@@ -61,6 +61,8 @@ pub struct State<'a> {
     pub update: Option<(String, String)>,
     pub update_busy: bool,
     pub update_error: Option<String>,
+    /// Por qué el botón de actualizar está deshabilitado ahora (hay una exportación o un envío en curso).
+    pub update_block_reason: Option<String>,
 }
 
 /// Barra lateral de 256 px (riel de 64 px con tooltips si la ventana mide menos de 1100).
@@ -157,18 +159,35 @@ fn footer(ui: &mut egui::Ui, state: &State, wide: bool, acts: &mut Vec<Action>) 
             trf!("Actualizar a {v}", "Update to {v}", "Atualizar para {v}")
         };
         let cur = crate::app::update::current();
-        let tip = trf!("Tenés la {cur}.", "You have {cur}.", "Você tem a {cur}.");
+        let mut tip = trf!("Tenés la {cur}.", "You have {cur}.", "Você tem a {cur}.");
+        if let Some(reason) = &state.update_block_reason {
+            tip.push('\n');
+            tip.push_str(reason);
+        }
+        let error_text = state.update_error.as_ref().map(|e| {
+            trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}")
+        });
+        if let Some(err) = &error_text {
+            tip.push('\n');
+            tip.push_str(err);
+        }
+        let enabled = !state.update_busy && state.update_block_reason.is_none();
         let resp = if wide {
-            ui.add_enabled_ui(!state.update_busy, |ui| icon_button(ui, Glyph::Download, &label, Kind::Secondary, egui::vec2(ui.available_width(), 34.0))).inner
+            ui.add_enabled_ui(enabled, |ui| icon_button(ui, Glyph::Download, &label, Kind::Secondary, egui::vec2(ui.available_width(), 34.0))).inner
         } else {
-            ui.add_enabled_ui(!state.update_busy, |ui| icon_only_button(ui, Glyph::Download, Kind::Secondary, &label)).inner
+            ui.add_enabled_ui(enabled, |ui| icon_only_button(ui, Glyph::Download, Kind::Secondary, &label)).inner
         };
+        if !wide && error_text.is_some() {
+            // Riel angosto: el texto del error no entra; el botón queda marcado con un punto y el error va en el tooltip.
+            let dot = egui::pos2(resp.rect.right() - 4.0, resp.rect.top() + 4.0);
+            ui.painter().circle_filled(dot, 3.5, danger());
+        }
         if resp.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
             acts.push(Action::Update);
         }
         if wide {
-            if let Some(e) = &state.update_error {
-                ui.add(egui::Label::new(RichText::new(e).size(11.5).color(danger())).wrap());
+            if let Some(err) = &error_text {
+                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(danger())).wrap());
             }
         }
     }

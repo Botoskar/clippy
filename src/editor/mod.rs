@@ -87,6 +87,36 @@ pub(super) struct DiscordUploadJob {
     pub(super) from_library: bool,
 }
 
+/// Trabajo en segundo plano del editor (exportar o subir a Discord): actualizar o salir en el medio lo
+/// mataría, así que mientras haya algo de esto no se instala la actualización y el diálogo de salir avisa.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BusyWork {
+    None,
+    Export,
+    Discord,
+    Both,
+}
+
+impl BusyWork {
+    fn of(export: bool, discord: bool) -> Self {
+        match (export, discord) {
+            (true, true) => BusyWork::Both,
+            (true, false) => BusyWork::Export,
+            (false, true) => BusyWork::Discord,
+            (false, false) => BusyWork::None,
+        }
+    }
+
+    fn active(self) -> bool {
+        self != BusyWork::None
+    }
+
+    /// Se puede instalar la actualización (y cerrar la ventana) sin cortar nada.
+    fn allows_install(self) -> bool {
+        !self.active()
+    }
+}
+
 /// Pestañas de la ventana de la tuerca.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum HelpTab {
@@ -234,7 +264,15 @@ struct EditorApp {
     /// Confirmación de "Actualizar": versión y notas del release.
     confirm_update: Option<(String, Option<String>)>,
     updating: bool,
-    update_status: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
+    /// Resultado del hilo de descarga: la ruta del .exe nuevo o el error. La instalación se lanza
+    /// después, en el hilo de la interfaz, recién cuando no hay trabajo en curso (ver `finish_update`).
+    update_status: std::sync::Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
+    /// .exe nuevo ya descargado que espera a que termine una exportación o un envío a Discord.
+    update_ready: Option<PathBuf>,
+    /// Ya se avisó que la descarga quedó esperando a que termine el trabajo en curso.
+    update_ready_noticed: bool,
+    /// Se lanzó el instalador: no volver a lanzarlo mientras la ventana se cierra.
+    update_installing: bool,
     /// Confirmación de "Salir" desde el menú de la barra lateral.
     confirm_quit: bool,
 }
@@ -272,6 +310,8 @@ impl EditorApp {
         self.autosave();
         self.tick();
         self.update_texture();
+        // También en pantalla completa: si se lanzó una actualización antes, tiene que terminar (y cerrar) igual.
+        self.finish_update(ctx);
         if self.playing {
             // El hilo de video ya pide cuadro con cada imagen nueva; esto mueve el cursor entre una y otra.
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -293,7 +333,6 @@ impl EditorApp {
         let vp = self.view_anim.update(crate::ui::motion::frame_dt(ctx)).clamp(0.0, 1.0);
         let v_op = 0.35 + 0.65 * vp;
 
-        self.finish_update(ctx);
         if self.view == shell::View::Edit {
             egui::TopBottomPanel::top("shell")
                 .exact_height(shell::BAR_H)
@@ -396,6 +435,7 @@ impl EditorApp {
                     update: self.update.clone(),
                     update_busy: self.editor_update_busy(),
                     update_error,
+                    update_block_reason: self.update_block_reason(),
                 };
                 crate::ui::nav::side_panel(ctx, &state)
             };
@@ -436,7 +476,79 @@ impl EditorApp {
     }
 
     fn editor_update_busy(&self) -> bool {
-        self.updating && self.update_status.lock().unwrap().is_none()
+        (self.updating && self.update_status.lock().unwrap().is_none()) || self.update_installing
+    }
+
+    /// Qué trabajo está en curso ahora mismo (exportación y/o envío a Discord).
+    fn busy_work(&self) -> BusyWork {
+        BusyWork::of(self.job.is_some(), self.discord_job.is_some())
+    }
+
+    /// Por qué no se puede empezar a actualizar ahora (botón deshabilitado con este motivo).
+    fn update_block_reason(&self) -> Option<String> {
+        if self.update_ready.is_some() {
+            return Some(
+                tr!(
+                    "La actualización ya está descargada. Se instala apenas termine lo que está en curso.",
+                    "The update is already downloaded. It will install as soon as what's in progress finishes.",
+                    "A atualização já foi baixada. Ela instala assim que o que está em andamento terminar."
+                )
+                .to_string(),
+            );
+        }
+        match self.busy_work() {
+            BusyWork::None => None,
+            BusyWork::Export => Some(
+                tr!(
+                    "Hay una exportación en curso. Esperá a que termine para actualizar.",
+                    "An export is in progress. Wait for it to finish before updating.",
+                    "Há uma exportação em andamento. Espere ela terminar para atualizar."
+                )
+                .to_string(),
+            ),
+            BusyWork::Discord => Some(
+                tr!(
+                    "Hay un envío a Discord en curso. Esperá a que termine para actualizar.",
+                    "A Discord upload is in progress. Wait for it to finish before updating.",
+                    "Há um envio ao Discord em andamento. Espere ele terminar para atualizar."
+                )
+                .to_string(),
+            ),
+            BusyWork::Both => Some(
+                tr!(
+                    "Hay una exportación y un envío a Discord en curso. Esperá a que terminen para actualizar.",
+                    "An export and a Discord upload are in progress. Wait for them to finish before updating.",
+                    "Há uma exportação e um envio ao Discord em andamento. Espere eles terminarem para atualizar."
+                )
+                .to_string(),
+            ),
+        }
+    }
+
+    /// Aviso para el diálogo de "Salir" cuando hay una exportación o un envío a Discord en curso.
+    fn quit_work_note(&self) -> Option<&'static str> {
+        match self.busy_work() {
+            BusyWork::None => None,
+            BusyWork::Export => Some(tr!(
+                "Hay una exportación en curso: si salís ahora, se cancela.",
+                "An export is in progress: quitting now cancels it.",
+                "Há uma exportação em andamento: se sair agora, ela é cancelada."
+            )),
+            BusyWork::Discord => Some(tr!(
+                "Hay un envío a Discord en curso: si salís ahora, se cancela.",
+                "A Discord upload is in progress: quitting now cancels it.",
+                "Há um envio ao Discord em andamento: se sair agora, ele é cancelado."
+            )),
+            BusyWork::Both => Some(tr!(
+                "Hay una exportación y un envío a Discord en curso: si salís ahora, se cancelan.",
+                "An export and a Discord upload are in progress: quitting now cancels them.",
+                "Há uma exportação e um envio ao Discord em andamento: se sair agora, eles são cancelados."
+            )),
+        }
+    }
+
+    fn update_error_message(e: &str) -> String {
+        trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}")
     }
 
     fn start_update(&mut self) {
@@ -444,34 +556,81 @@ impl EditorApp {
         if self.editor_update_busy() {
             return;
         }
+        if let Some(reason) = self.update_block_reason() {
+            self.set_message(Some((false, reason, None)));
+            return;
+        }
         self.updating = true;
+        self.update_ready = None;
+        self.update_ready_noticed = false;
         let st = self.update_status.clone();
         *st.lock().unwrap() = None;
+        // Solo se descarga: instalar (reemplazar el .exe y cerrar todo) se decide después en `finish_update`,
+        // cuando se puede volver a mirar si hay una exportación o un envío en curso.
         std::thread::spawn(move || {
-            let r = update::download(&url).and_then(|p| update::start_install(&p)).map_err(|e| e.to_string());
+            let r = update::download(&url).map_err(|e| e.to_string());
             *st.lock().unwrap() = Some(r);
         });
     }
 
     fn finish_update(&mut self, ctx: &egui::Context) {
-        if !self.updating {
+        if self.update_installing {
             return;
         }
-        let status = self.update_status.lock().unwrap().clone();
-        match status {
-            Some(Ok(())) => {
+        if self.updating {
+            let status = self.update_status.lock().unwrap().clone();
+            match status {
+                Some(Ok(path)) => {
+                    self.updating = false;
+                    self.update_ready = Some(path);
+                }
+                Some(Err(e)) => {
+                    self.updating = false;
+                    self.confirm_update = None;
+                    let msg = Self::update_error_message(&e);
+                    self.set_message(Some((false, msg, None)));
+                    return;
+                }
+                None => {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                    return;
+                }
+            }
+        }
+        let Some(path) = self.update_ready.clone() else { return };
+        // Antes de instalar se vuelve a comprobar: si hay una exportación o un envío en curso, la descarga
+        // queda lista y se instala recién cuando termine (nunca se corta el trabajo a la mitad).
+        if !self.busy_work().allows_install() {
+            if !self.update_ready_noticed {
+                self.update_ready_noticed = true;
+                self.confirm_update = None;
+                let v = self.update.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+                let msg = trf!(
+                    "La {v} ya está descargada. Se instala apenas termine lo que está en curso.",
+                    "Version {v} is downloaded. It will install as soon as what's in progress finishes.",
+                    "A {v} já foi baixada. Ela instala assim que o que está em andamento terminar."
+                );
+                self.set_message(Some((true, msg, None)));
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        match update::start_install(&path) {
+            Ok(()) => {
+                self.update_installing = true;
+                self.update_ready = None;
+                self.confirm_update = None;
                 crate::app::mode::close_tray();
                 Window::Settings.close();
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Some(Err(e)) => {
-                self.updating = false;
+            Err(e) => {
+                self.update_ready = None;
                 self.confirm_update = None;
-                let msg = trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}");
+                let msg = Self::update_error_message(&e.to_string());
                 self.set_message(Some((false, msg, None)));
             }
-            None => ctx.request_repaint_after(Duration::from_millis(200)),
         }
     }
 
@@ -479,6 +638,7 @@ impl EditorApp {
         let Some((v, notes)) = self.confirm_update.clone() else { return };
         let (mut install, mut later) = (false, false);
         let cur = update::current();
+        let blocked = self.update_block_reason();
         let sub = trf!(
             "Tenés la {cur}. ClipEz se cierra y vuelve a abrir solo.",
             "You have {cur}. ClipEz closes and reopens by itself.",
@@ -493,11 +653,18 @@ impl EditorApp {
                     });
                 });
             }
+            if let Some(reason) = blocked.as_deref() {
+                modal_body(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(warn())).wrap());
+                });
+            }
             modal_footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button_sized(ui, tr!("Actualizar", "Update", "Atualizar"), Kind::Primary, egui::vec2(120.0, 38.0)).clicked() {
-                        install = true;
-                    }
+                    ui.add_enabled_ui(blocked.is_none(), |ui| {
+                        if button_sized(ui, tr!("Actualizar", "Update", "Atualizar"), Kind::Primary, egui::vec2(120.0, 38.0)).clicked() {
+                            install = true;
+                        }
+                    });
                     if button_sized(ui, tr!("Ahora no", "Not now", "Agora não"), Kind::Secondary, egui::vec2(120.0, 38.0)).clicked() {
                         later = true;
                     }
@@ -517,6 +684,7 @@ impl EditorApp {
             return;
         }
         let mut quit = false;
+        let work_note = self.quit_work_note();
         let title = tr!("¿Salir de ClipEz?", "Quit ClipEz?", "Sair do ClipEz?");
         let sub = tr!("Deja de grabar y se cierra todo.", "Recording stops and everything closes.", "A gravação para e tudo é fechado.");
         let x = modal(ctx, "editor_quit", title, sub, 480.0, |ui| {
@@ -532,6 +700,10 @@ impl EditorApp {
                     )
                     .wrap(),
                 );
+                if let Some(note) = work_note {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(note).color(warn())).wrap());
+                }
             });
             modal_footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -743,6 +915,9 @@ impl EditorApp {
             confirm_update: None,
             updating: false,
             update_status: Default::default(),
+            update_ready: None,
+            update_ready_noticed: false,
+            update_installing: false,
             confirm_quit: false,
         };
         app.start_async_scan();
@@ -817,7 +992,12 @@ impl EditorApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let modal = self.export_dlg.is_some() || self.crop.is_some() || self.confirm_close || self.library_dialog_open();
+        let modal = self.export_dlg.is_some()
+            || self.crop.is_some()
+            || self.confirm_close
+            || self.confirm_update.is_some()
+            || self.confirm_quit
+            || self.library_dialog_open();
         if ctx.wants_keyboard_input() || self.keys_editor.capturing.is_some() || modal {
             return;
         }
@@ -1345,4 +1525,68 @@ fn follow_panel_size(ctx: &egui::Context, id: &str, size: &mut f32, shown: f32) 
         *size = shown;
     }
     r.drag_stopped()
+}
+
+#[cfg(test)]
+mod busy_work_tests {
+    use super::*;
+
+    fn export_job() -> ExportJob {
+        ExportJob {
+            progress: std::sync::Arc::new(media::Progress::new()),
+            out: PathBuf::from("clip.mp4"),
+            size_cap: None,
+            copy_limit: None,
+            sources: Vec::new(),
+        }
+    }
+
+    fn discord_job() -> DiscordUploadJob {
+        DiscordUploadJob {
+            progress: std::sync::Arc::new(crate::discord::UploadProgress::new(10)),
+            result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            file: PathBuf::from("clip.mp4"),
+            from_library: false,
+        }
+    }
+
+    #[test]
+    fn busy_work_covers_every_combination() {
+        assert_eq!(BusyWork::of(false, false), BusyWork::None);
+        assert_eq!(BusyWork::of(true, false), BusyWork::Export);
+        assert_eq!(BusyWork::of(false, true), BusyWork::Discord);
+        assert_eq!(BusyWork::of(true, true), BusyWork::Both);
+        assert!(BusyWork::None.allows_install());
+        for w in [BusyWork::Export, BusyWork::Discord, BusyWork::Both] {
+            assert!(w.active(), "{w:?} tiene que bloquear la actualización");
+            assert!(!w.allows_install(), "{w:?} no se puede instalar mientras corre");
+        }
+    }
+
+    #[test]
+    fn active_jobs_block_update_and_warn_on_quit() {
+        let mut app = EditorApp::new(egui::Context::default(), None);
+        assert_eq!(app.busy_work(), BusyWork::None);
+        assert!(app.update_block_reason().is_none());
+        assert!(app.quit_work_note().is_none());
+
+        app.job = Some(export_job());
+        assert_eq!(app.busy_work(), BusyWork::Export);
+        assert!(!app.busy_work().allows_install());
+        assert!(app.update_block_reason().is_some());
+        assert!(app.quit_work_note().is_some());
+        app.job = None;
+
+        app.discord_job = Some(discord_job());
+        assert_eq!(app.busy_work(), BusyWork::Discord);
+        assert!(!app.busy_work().allows_install());
+        assert!(app.update_block_reason().is_some());
+        assert!(app.quit_work_note().is_some());
+
+        app.job = Some(export_job());
+        assert_eq!(app.busy_work(), BusyWork::Both);
+        assert!(!app.busy_work().allows_install());
+        assert!(app.update_block_reason().is_some());
+        assert!(app.quit_work_note().is_some());
+    }
 }

@@ -161,6 +161,11 @@ fn filters_row(ui: &mut egui::Ui, app: &mut EditorApp) {
     });
 }
 
+/// Alto del chip de carpeta, separación vertical entre filas y filas visibles antes de desplazarse.
+const FOLDER_CHIP_H: f32 = 32.0;
+const FOLDER_GAP: f32 = 6.0;
+const FOLDER_ROWS: f32 = 3.0;
+
 /// Carpetas en el bloque central: se tocan para filtrar y reciben clips arrastrados.
 fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
     let folders = app.browser.folders.clone();
@@ -169,21 +174,27 @@ fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<Library
     }
     let counts = app.catalog_view().folder_counts.clone();
     caption(ui, tr!("Carpetas", "Folders", "Pastas"));
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        for f in &folders {
-            let n = counts.get(&f.path).copied().unwrap_or(0);
-            if folder_chip(ui, app, f, n, actions) {
-                app.browser.lib_filter = LibFilter::Folder(f.path.clone());
-                app.browser.set_scroll = Some(0.0);
-            }
-        }
-    });
+    let max_h = FOLDER_CHIP_H * FOLDER_ROWS + FOLDER_GAP * (FOLDER_ROWS - 1.0);
+    egui::ScrollArea::vertical()
+        .id_salt("lib_folders")
+        .max_height(max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, FOLDER_GAP);
+                for f in &folders {
+                    let n = counts.get(&f.path).copied().unwrap_or(0);
+                    if folder_chip(ui, app, f, n, actions) {
+                        app.browser.lib_filter = LibFilter::Folder(f.path.clone());
+                        app.browser.set_scroll = Some(0.0);
+                    }
+                }
+            });
+        });
     ui.add_space(6.0);
 }
 
 fn folder_chip(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, count: usize, actions: &mut Vec<LibraryDo>) -> bool {
-    const H: f32 = 32.0;
     const PAD: f32 = 11.0;
     let t = crate::ui::theme::tokens();
     let selected = matches!(&app.browser.lib_filter, LibFilter::Folder(p) if p == &f.path);
@@ -193,7 +204,7 @@ fn folder_chip(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, coun
     let name_w = name.size().x;
     let count_g = ui.painter().layout_no_wrap(fmt_count(count), egui::FontId::proportional(12.0), Color32::PLACEHOLDER);
     let w = (2.0 * PAD + 14.0 + 6.0 + name_w + 6.0 + count_g.size().x).max(72.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, FOLDER_CHIP_H), Sense::click());
     let drop = dragged.as_ref().is_some_and(|d| d.from.as_ref() != Some(&f.path)) && resp.contains_pointer();
     if drop {
         app.browser.target = Some(Target::Dir(Some(f.path.clone())));

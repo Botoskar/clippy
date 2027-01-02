@@ -53,8 +53,8 @@ pub fn open_settings() {
 
 fn write(win: Window, dest: Dest) {
     let req = Request { dest, time: now_secs() };
-    let _ = std::fs::create_dir_all(app_dir());
-    let _ = std::fs::write(file_path(win), serde_json::to_string(&req).unwrap_or_default());
+    // Temporal + rename: la otra ventana nunca lee un pedido a medio escribir.
+    let _ = crate::log::write_file(file_name(win), &serde_json::to_string(&req).unwrap_or_default());
 }
 
 /// Lee y borra el pedido pendiente de esta ventana, si sigue vigente.
@@ -128,5 +128,15 @@ mod tests {
         let path = temp_path("falta");
         assert_eq!(take_from(&path, 1000), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn write_leaves_a_valid_request_and_no_temp() {
+        // `write` escribe con `log::write_file` (temporal + rename) en la carpeta de la app de test.
+        write(Window::Settings, Dest::Exported);
+        let tmp = crate::log::app_dir().join("nav-ajustes.json.tmp");
+        assert!(!tmp.exists(), "el temporal no tiene que quedar");
+        assert_eq!(take(Window::Settings), Some(Dest::Exported));
+        assert!(!file_path(Window::Settings).exists(), "take lo borra al leerlo");
     }
 }

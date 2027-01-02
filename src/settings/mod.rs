@@ -639,6 +639,7 @@ impl eframe::App for SettingsApp {
                 update: self.update.clone(),
                 update_busy: self.update_busy(),
                 update_error,
+                update_block_reason: None,
             };
             crate::ui::nav::side_panel(ctx, &state)
         };

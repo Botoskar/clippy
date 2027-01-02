@@ -378,7 +378,7 @@ struct AudioState {
 
 /// Los canales prendidos, con su volumen, para la mezcla.
 fn inputs<'a>(cfg: &Config, game: &'a Channel, mic: &'a Channel, desktop: &'a Channel) -> [Option<Input<'a>>; 3] {
-    let input = |on: bool, c: &'a Channel, volume: u32, masked: bool| on.then(|| Input { buf: &c.buf, gain: volume as f32 / 100.0, masked });
+    let input = |on: bool, c: &'a Channel, volume: u32, masked: bool| on.then_some(Input { buf: &c.buf, gain: volume as f32 / 100.0, masked });
     [
         input(cfg.game_audio, game, cfg.game_volume, false),
         input(cfg.mic_audio, mic, cfg.mic_volume, false),

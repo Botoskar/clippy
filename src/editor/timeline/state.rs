@@ -332,6 +332,11 @@ impl EditorApp {
         for s in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             fix(&mut s.tracks);
         }
+        // La estrella de favorito acompaña al archivo (mover un clip o renombrar su carpeta no la pierde).
+        if library::rekey_favorites(&mut self.favorites, from, to) {
+            library::save_favorites(&self.favorites);
+            self.favorites_gen += 1;
+        }
         let pos = self.pos();
         self.after_edit(pos);
     }
@@ -349,6 +354,20 @@ mod tests {
         #[cfg(feature = "devtools")]
         app.wait_scan();
         app
+    }
+
+    #[test]
+    fn moved_file_keeps_favorite() {
+        let mut app = test_app();
+        let from = PathBuf::from("C:/clips/clip.mp4");
+        let to = PathBuf::from("C:/clips/Juego/clip.mp4");
+        app.favorites.clear();
+        app.favorites.insert(from.clone());
+        let gen = app.favorites_gen;
+        app.moved_file(&from, &to);
+        assert!(!app.favorites.contains(&from));
+        assert!(app.favorites.contains(&to));
+        assert!(app.favorites_gen > gen);
     }
 
     #[test]

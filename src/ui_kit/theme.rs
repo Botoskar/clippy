@@ -743,6 +743,9 @@ pub enum Glyph {
     /// Pausa y reproducir (la grabadora).
     Pause,
     Play,
+    /// Estrella de favorito (contorno y rellena).
+    Star,
+    StarFilled,
 }
 
 /// Ancho del ícono y espacio hasta el texto.
@@ -921,6 +924,23 @@ fn glyph_shapes(g: Glyph, c: Pos2, col: Color32) -> Vec<Shape> {
             Shape::rect_filled(Rect::from_center_size(p(0.38, 0.0), egui::vec2(0.36 * s, 1.15 * s)), 1.0, col),
         ],
         Glyph::Play => vec![Shape::convex_polygon(vec![p(-0.55, -0.85), p(-0.55, 0.85), p(0.75, 0.0)], col, Stroke::NONE)],
+        Glyph::Star | Glyph::StarFilled => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|k| {
+                    let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+                    let r = if k % 2 == 0 { 1.0 } else { 0.44 };
+                    p(r * a.cos(), r * a.sin())
+                })
+                .collect();
+            if matches!(g, Glyph::Star) {
+                vec![Shape::closed_line(pts, st)]
+            } else {
+                // Triángulos desde el centro: epaint rellena solo polígonos convexos.
+                (0..pts.len())
+                    .map(|i| Shape::convex_polygon(vec![c, pts[i], pts[(i + 1) % pts.len()]], col, Stroke::NONE))
+                    .collect()
+            }
+        }
     }
 }
 
@@ -1701,6 +1721,26 @@ pub fn button_fit(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kin
     }
     let shown: String = g.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect();
     button_impl(ui, glyph, &shown, kind, size).on_hover_text(text)
+}
+
+/// Color estable de un juego (el mismo nombre da siempre el mismo) para la inicial de su chip.
+pub fn game_color(key: &str) -> Color32 {
+    const PALETTE: [Color32; 8] = [
+        Color32::from_rgb(5, 150, 105),
+        Color32::from_rgb(37, 99, 235),
+        Color32::from_rgb(124, 58, 237),
+        Color32::from_rgb(217, 119, 6),
+        Color32::from_rgb(225, 29, 72),
+        Color32::from_rgb(8, 145, 178),
+        Color32::from_rgb(194, 65, 12),
+        Color32::from_rgb(101, 163, 13),
+    ];
+    let mut h: u32 = 2_166_136_261;
+    for b in key.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16_777_619);
+    }
+    PALETTE[(h as usize) % PALETTE.len()]
 }
 
 /// Píldora de filtro con texto y, si hay, un contador a la derecha. La activa se destaca.

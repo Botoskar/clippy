@@ -7,6 +7,7 @@ mod browser;
 pub mod library;
 mod library_view;
 mod outbox;
+pub(crate) mod palette;
 mod inspector;
 mod media;
 mod player;
@@ -151,6 +152,8 @@ struct EditorApp {
     imported: Vec<PathBuf>,
     favorites: std::collections::HashSet<PathBuf>,
     browser: Browser,
+    /// Paleta de búsqueda global (Ctrl+K).
+    palette: palette::Palette,
     /// Espacio en disco del volumen de clips (se actualiza al escanear).
     disk_space: Option<DiskSpace>,
     /// Límite Discord (20/50/100 MB) para «Copiar para Discord» en esta sesión del editor.
@@ -466,6 +469,7 @@ impl EditorApp {
         self.draw_logo_snow(ctx);
         self.style_popup_panel(ctx);
         self.library_drag(ctx);
+        self.palette_overlay(ctx);
         self.help_window(ctx);
         self.export_dialog(ctx);
         self.library_dialogs(ctx);
@@ -849,6 +853,7 @@ impl EditorApp {
             imported,
             favorites,
             browser,
+            palette: palette::Palette::default(),
             disk_space: None,
             discord_copy_limit_mb,
             watcher,
@@ -1002,7 +1007,27 @@ impl EditorApp {
             || self.confirm_update.is_some()
             || self.confirm_quit
             || self.library_dialog_open();
-        if ctx.wants_keyboard_input() || self.keys_editor.capturing.is_some() || modal {
+        let capturing = self.keys_editor.capturing.is_some();
+        // Ctrl+K (la paleta) se atiende antes del corte por foco en un campo de texto: si no, no se podría
+        // abrir con el buscador de la biblioteca enfocado ni cerrar mientras la paleta tiene el foco.
+        // Con un modal (incluida la ayuda), en pantalla completa o mientras se elige una tecla, no se abre.
+        if !capturing && !modal && self.help.is_none() && self.fullscreen.is_none() && shortcuts::pressed(ctx, &self.prefs.keys).contains(&Act::Palette) {
+            if self.palette.active {
+                self.palette.close(ctx);
+            } else {
+                self.open_palette();
+            }
+            return;
+        }
+        if self.palette.active {
+            // Mientras la paleta está abierta, las teclas son suyas (flechas, Enter y Esc): los atajos
+            // del editor (Supr, espacio, etc.) no tienen que actuar sobre lo que hay detrás.
+            if self.fullscreen.is_some() {
+                self.palette.close(ctx);
+            }
+            return;
+        }
+        if ctx.wants_keyboard_input() || capturing || modal {
             return;
         }
         if self.fullscreen.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1099,6 +1124,74 @@ impl EditorApp {
                     self.browser.focus = true;
                 }
             }
+            Act::Palette => self.open_palette(),
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette.open();
+        self.style_popup = false;
+        self.browser.calendar_open = false;
+    }
+
+    fn palette_overlay(&mut self, ctx: &egui::Context) {
+        if !self.palette.active {
+            return;
+        }
+        if self.fullscreen.is_some() || self.modal_open() {
+            self.palette.close(ctx);
+            return;
+        }
+        let hint = shortcuts::short(&self.prefs.keys, Act::Palette);
+        let chosen = palette::show(
+            ctx,
+            &mut self.palette,
+            &self.catalog,
+            self.catalog_gen,
+            palette::Place::Editor,
+            Some(&self.loader),
+            &hint,
+        );
+        if let Some(c) = chosen {
+            self.apply_palette_choice(c);
+        }
+    }
+
+    fn apply_palette_choice(&mut self, chosen: palette::Chosen) {
+        use palette::{Action, Chosen};
+        match chosen {
+            Chosen::Clip { path, export_only } => {
+                self.set_view(shell::View::Library);
+                self.browser.clear_library_filters();
+                if export_only {
+                    self.browser.lib_filter = library::LibFilter::Exported;
+                }
+                self.browser.focus = true;
+                self.browser.sel = std::collections::HashSet::from([path.clone()]);
+                self.browser.anchor = Some(path.clone());
+                self.browser.reveal = Some(path);
+            }
+            Chosen::Game { key } => {
+                self.set_view(shell::View::Library);
+                self.browser.clear_library_filters();
+                self.browser.facets.game = library::GameSel::Game(key);
+                self.browser.focus = true;
+                self.browser.sel.clear();
+                self.browser.anchor = None;
+                self.browser.set_scroll = Some(0.0);
+            }
+            Chosen::Action(a) => match a {
+                Action::GoLibrary => self.set_view(shell::View::Library),
+                Action::GoEdit => self.set_view(shell::View::Edit),
+                Action::GoOutbox => self.set_view(shell::View::Outbox),
+                Action::OpenSettings => crate::app::nav_request::open_settings(),
+                Action::OpenFolder => crate::ui_kit::window::open_folder(&self.cfg.output_dir),
+                Action::Import => self.import_dialog(),
+                Action::SaveClip => {
+                    crate::app::mode::post_tray(crate::app::mode::WM_ACTION, crate::config::GlobalAction::SaveClip.id() as usize);
+                }
+                Action::Help => self.open_help(HelpTab::Keys),
+            },
         }
     }
 

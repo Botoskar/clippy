@@ -13,6 +13,8 @@ use crate::app::mode::{close_tray, find_tray, post_tray, Window, WM_HOTKEY_SUSPE
 use crate::app::status::{self, Status};
 use crate::app::update;
 use crate::config::{self, Codec, Config, GlobalAction};
+use crate::editor::library::{self, Asset};
+use crate::editor::palette::{self, Palette};
 use crate::i18n::{self, tr, trf};
 use crate::record::audio;
 use crate::ui_kit::theme::*;
@@ -116,6 +118,10 @@ struct SettingsApp {
     /// Transición suave entre páginas (fade + slide vertical).
     page_anim: crate::ui::motion::SpringState,
     prev_page: Page,
+    /// Paleta de búsqueda global (Ctrl+K), con el catálogo leído al abrirla.
+    palette: Palette,
+    palette_assets: Vec<Asset>,
+    palette_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -191,6 +197,9 @@ impl SettingsApp {
             snow_time: 0.0,
             page_anim: crate::ui::motion::SpringState::with_preset(1.0, crate::ui::motion::SpringPreset::View),
             prev_page: Page::Capture,
+            palette: Palette::default(),
+            palette_assets: Vec::new(),
+            palette_gen: 0,
         };
         s.refresh_discord_masked();
         // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse
@@ -207,6 +216,53 @@ impl SettingsApp {
         }
         s.poll_outside(&ctx);
         s
+    }
+
+    /// La paleta de búsqueda global abre en Ajustes; lo que se elige abre el editor.
+    fn palette_keys(&mut self, ctx: &egui::Context) {
+        let modal = self.capturing.is_some() || self.confirm_quit || self.confirm_clear_cache || self.confirm_update.is_some() || self.news.is_some();
+        if modal {
+            if self.palette.active {
+                self.palette.close(ctx);
+            }
+            return;
+        }
+        if !palette::ctrl_k_pressed(ctx) {
+            return;
+        }
+        if self.palette.active {
+            self.palette.close(ctx);
+            return;
+        }
+        let (_, _, catalog) = library::scan_library(&self.cfg.output_dir, None, &library::load_imported());
+        self.palette_assets = catalog;
+        self.palette_gen = self.palette_gen.wrapping_add(1);
+        self.palette.open();
+    }
+
+    fn palette_overlay(&mut self, ctx: &egui::Context) {
+        if !self.palette.active {
+            return;
+        }
+        let chosen = palette::show(ctx, &mut self.palette, &self.palette_assets, self.palette_gen, palette::Place::Settings, None, "Ctrl + K");
+        if let Some(c) = chosen {
+            self.apply_palette_choice(c);
+        }
+    }
+
+    fn apply_palette_choice(&mut self, chosen: palette::Chosen) {
+        use crate::app::nav_request::{self, Dest};
+        use crate::editor::palette::{Action, Chosen};
+        match chosen {
+            Chosen::Clip { .. } | Chosen::Game { .. } => nav_request::open_editor(Dest::MisClips),
+            Chosen::Action(a) => match a {
+                Action::GoLibrary => nav_request::open_editor(Dest::MisClips),
+                Action::GoEdit => nav_request::open_editor(Dest::Editor),
+                Action::GoOutbox => nav_request::open_editor(Dest::Exported),
+                Action::OpenFolder => crate::ui_kit::window::open_folder(&self.cfg.output_dir),
+                _ => {}
+            },
+        }
     }
 
     /// Dibuja la página elegida en medio de la subnavegación.
@@ -614,6 +670,7 @@ impl eframe::App for SettingsApp {
         // El idioma se aplica al toque al elegirlo (y si cambia desde afuera, al recargar config.json).
         i18n::set(self.cfg.language);
         self.poll_outside(ctx);
+        self.palette_keys(ctx);
         self.capture_key(ctx);
         self.finish_update(ctx);
         self.finish_discord_test(ctx);
@@ -708,6 +765,7 @@ impl eframe::App for SettingsApp {
             }
         }
         self.news_modals(ctx);
+        self.palette_overlay(ctx);
         if self.confirm_quit {
             let mut quit = false;
             let title = tr!("¿Salir de ClipEz?", "Quit ClipEz?", "Sair do ClipEz?");

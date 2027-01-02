@@ -418,6 +418,13 @@ impl Loader {
         self.info.lock().unwrap().entry(path.to_path_buf()).or_default().probe = Some(p.clone());
         Some(p)
     }
+
+    /// Portada y duración ya cargadas (sin leer el archivo), para las filas de la paleta de búsqueda.
+    pub fn cover_and_duration(&self, path: &Path) -> (Option<egui::TextureId>, Option<i64>) {
+        let info = self.info.lock().unwrap();
+        let Some(i) = info.get(path) else { return (None, None) };
+        (i.cover.as_ref().map(|t| t.id()), i.probe.as_ref().map(|p| p.duration))
+    }
 }
 
 fn worker(info: Infos, queue: Queue, ctx: egui::Context, job: fn(&Path, &Infos, &egui::Context)) {
@@ -1562,29 +1569,191 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
     era * 146_097 + doe - 719_468
 }
 
-pub fn day_heading(ymd: (i32, u32, u32), today: (i32, u32, u32), yesterday: (i32, u32, u32)) -> String {
-    if ymd == today {
-        tr!("Hoy", "Today", "Hoje").into()
-    } else if ymd == yesterday {
-        tr!("Ayer", "Yesterday", "Ontem").into()
-    } else {
-        let (y, m, d) = ymd;
-        trf!("{d}/{m}/{y}", "{m}/{d}/{y}", "{d}/{m}/{y}")
+/// Resumen de un día en el encabezado de la lista: qué día es y cuántos clips y bytes junta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayHeader {
+    pub day: (i32, u32, u32),
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// Día de la semana con lunes = 0 … domingo = 6.
+pub fn weekday_mon0(ymd: (i32, u32, u32)) -> u32 {
+    (days_from_civil(ymd.0, ymd.1, ymd.2) + 3).rem_euclid(7) as u32
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Cantidad de días del mes (`month` 1..=12; 0 si no es un mes válido).
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
     }
 }
 
-/// Agrupa índices (ya ordenados) por día local; cada grupo trae su título.
-pub fn group_by_local_day(assets: &[Asset], indices: &[usize], offset_secs: i32) -> Vec<(String, Vec<usize>)> {
-    let today = local_day(SystemTime::now(), offset_secs);
-    let yesterday = local_day(SystemTime::now() - Duration::from_secs(86_400), offset_secs);
-    let mut out = Vec::new();
+/// Suma `delta` meses a (año, mes) cruzando años hacia adelante o atrás.
+pub fn shift_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
+    let idx = year * 12 + (month as i32 - 1) + delta;
+    (idx.div_euclid(12), idx.rem_euclid(12) as u32 + 1)
+}
+
+/// Grilla del calendario: 6 semanas de 7 días con la semana empezando el lunes; `None` en los huecos.
+pub fn month_cells(year: i32, month: u32) -> Vec<Option<u32>> {
+    let first = weekday_mon0((year, month, 1)) as usize;
+    let n = days_in_month(year, month) as usize;
+    let mut out = vec![None; 42];
+    for d in 0..n {
+        out[first + d] = Some(d as u32 + 1);
+    }
+    out
+}
+
+/// Días (año, mes, día locales) que tienen al menos un clip de `indices`.
+pub fn days_with_clips(assets: &[Asset], indices: &[usize], offset_secs: i32) -> HashSet<(i32, u32, u32)> {
+    indices.iter().map(|&i| local_day(assets[i].modified, offset_secs)).collect()
+}
+
+/// Nombre del mes en el idioma de la interfaz (en minúsculas en español y portugués).
+pub fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => tr!("enero", "January", "janeiro"),
+        2 => tr!("febrero", "February", "fevereiro"),
+        3 => tr!("marzo", "March", "março"),
+        4 => tr!("abril", "April", "abril"),
+        5 => tr!("mayo", "May", "maio"),
+        6 => tr!("junio", "June", "junho"),
+        7 => tr!("julio", "July", "julho"),
+        8 => tr!("agosto", "August", "agosto"),
+        9 => tr!("septiembre", "September", "setembro"),
+        10 => tr!("octubre", "October", "outubro"),
+        11 => tr!("noviembre", "November", "novembro"),
+        12 => tr!("diciembre", "December", "dezembro"),
+        _ => "",
+    }
+}
+
+/// Nombre corto del mes para el chip del filtro por fecha.
+pub fn month_short(month: u32) -> &'static str {
+    match month {
+        1 => tr!("ene", "Jan", "jan"),
+        2 => tr!("feb", "Feb", "fev"),
+        3 => tr!("mar", "Mar", "mar"),
+        4 => tr!("abr", "Apr", "abr"),
+        5 => tr!("may", "May", "mai"),
+        6 => tr!("jun", "Jun", "jun"),
+        7 => tr!("jul", "Jul", "jul"),
+        8 => tr!("ago", "Aug", "ago"),
+        9 => tr!("sep", "Sep", "set"),
+        10 => tr!("oct", "Oct", "out"),
+        11 => tr!("nov", "Nov", "nov"),
+        12 => tr!("dic", "Dec", "dez"),
+        _ => "",
+    }
+}
+
+/// Nombre del día de la semana (lunes = 0).
+pub fn weekday_name(w: u32) -> &'static str {
+    match w % 7 {
+        0 => tr!("lunes", "Monday", "segunda-feira"),
+        1 => tr!("martes", "Tuesday", "terça-feira"),
+        2 => tr!("miércoles", "Wednesday", "quarta-feira"),
+        3 => tr!("jueves", "Thursday", "quinta-feira"),
+        4 => tr!("viernes", "Friday", "sexta-feira"),
+        5 => tr!("sábado", "Saturday", "sábado"),
+        _ => tr!("domingo", "Sunday", "domingo"),
+    }
+}
+
+/// Nombre corto del día de la semana (lunes = 0), para la cabecera del calendario.
+pub fn weekday_short(w: u32) -> &'static str {
+    match w % 7 {
+        0 => tr!("Lun", "Mon", "Seg"),
+        1 => tr!("Mar", "Tue", "Ter"),
+        2 => tr!("Mié", "Wed", "Qua"),
+        3 => tr!("Jue", "Thu", "Qui"),
+        4 => tr!("Vie", "Fri", "Sex"),
+        5 => tr!("Sáb", "Sat", "Sáb"),
+        _ => tr!("Dom", "Sun", "Dom"),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Título del mes y año para la cabecera del calendario ("Enero de 2026").
+pub fn month_title(year: i32, month: u32) -> String {
+    let name = capitalize(month_name(month));
+    trf!("{name} de {year}", "{name} {year}", "{name} de {year}")
+}
+
+/// Etiqueta corta de una fecha ("25 dic" o "25 dic 2025" si no es del año en curso).
+pub fn day_chip_label(ymd: (i32, u32, u32), today: (i32, u32, u32)) -> String {
+    let (y, m, d) = ymd;
+    let mon = month_short(m);
+    if y == today.0 {
+        trf!("{d} {mon}", "{mon} {d}", "{d} {mon}")
+    } else {
+        trf!("{d} {mon} {y}", "{mon} {d}, {y}", "{d} {mon} {y}")
+    }
+}
+
+pub fn day_heading(ymd: (i32, u32, u32), today: (i32, u32, u32), yesterday: (i32, u32, u32)) -> String {
+    if ymd == today {
+        return tr!("Hoy", "Today", "Hoje").into();
+    }
+    if ymd == yesterday {
+        return tr!("Ayer", "Yesterday", "Ontem").into();
+    }
+    let (y, m, d) = ymd;
+    let wd = capitalize(weekday_name(weekday_mon0(ymd)));
+    let month = month_name(m);
+    let date = trf!("{wd}, {d} de {month}", "{wd}, {month} {d}", "{wd}, {d} de {month}");
+    if y == today.0 {
+        date
+    } else {
+        trf!("{date} de {y}", "{date}, {y}", "{date} de {y}")
+    }
+}
+
+/// Cuántos clips y cuánto pesan: "2 clips · 1,10 GB".
+pub fn day_meta(h: &DayHeader) -> String {
+    let c = crate::ui_kit::theme::fmt_count(h.count);
+    let clips = if h.count == 1 {
+        tr!("1 clip", "1 clip", "1 clipe").to_string()
+    } else {
+        trf!("{c} clips", "{c} clips", "{c} clipes")
+    };
+    format!("{clips} · {}", crate::ui_kit::theme::fmt_bytes(h.bytes as f64))
+}
+
+/// Agrupa índices (ya ordenados) por día local; cada grupo trae su día, cuántos clips y cuánto pesan.
+pub fn group_by_local_day(assets: &[Asset], indices: &[usize], offset_secs: i32) -> Vec<(DayHeader, Vec<usize>)> {
+    let mut out: Vec<(DayHeader, Vec<usize>)> = Vec::new();
     for &i in indices {
         let day = local_day(assets[i].modified, offset_secs);
-        let title = day_heading(day, today, yesterday);
-        if out.last().is_some_and(|(h, _): &(String, Vec<usize>)| h == &title) {
-            out.last_mut().unwrap().1.push(i);
+        if out.last().is_some_and(|(h, _)| h.day == day) {
+            let (h, v) = out.last_mut().unwrap();
+            h.count += 1;
+            h.bytes += assets[i].size;
+            v.push(i);
         } else {
-            out.push((title, vec![i]));
+            out.push((DayHeader { day, count: 1, bytes: assets[i].size }, vec![i]));
         }
     }
     out
@@ -1594,7 +1763,7 @@ pub fn group_by_local_day(assets: &[Asset], indices: &[usize], offset_secs: i32)
 pub enum GridCell {
     Folder(usize),
     Asset(usize),
-    DayHeader(String),
+    DayHeader(DayHeader),
 }
 
 pub fn panel_grid_cells(folder_count: usize, asset_count: usize) -> Vec<GridCell> {
@@ -1604,7 +1773,7 @@ pub fn panel_grid_cells(folder_count: usize, asset_count: usize) -> Vec<GridCell
     cells
 }
 
-pub fn catalog_grid_cells(groups: &[(String, Vec<usize>)]) -> Vec<GridCell> {
+pub fn catalog_grid_cells(groups: &[(DayHeader, Vec<usize>)]) -> Vec<GridCell> {
     let mut cells = Vec::new();
     for (h, idxs) in groups {
         cells.push(GridCell::DayHeader(h.clone()));
@@ -1621,7 +1790,7 @@ pub fn grid_columns(available_width: f32, min_card_w: f32, gap: f32) -> usize {
     (((available_width + gap) / (min_card_w + gap)).floor() as usize).clamp(2, 8)
 }
 
-pub const GRID_HEADER_H: f32 = 26.0;
+pub const GRID_HEADER_H: f32 = 30.0;
 
 /// Alto del texto debajo de la miniatura de la cuadrícula, aire entre tarjetas y entre filas.
 pub const CARD_TEXT_H: f32 = 42.0;
@@ -2215,6 +2384,74 @@ mod tests {
         assert!(matches!(build_catalog_cells(&assets, &[0, 1], LibSort::ModifiedDesc).first(), Some(GridCell::DayHeader(_))));
     }
 
+    #[test]
+    fn calendar_month_lengths_leap_years_and_week_start() {
+        assert!(is_leap_year(2024));
+        assert!(is_leap_year(2000));
+        assert!(!is_leap_year(1900));
+        assert!(!is_leap_year(2026));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 12), 31);
+        // 2026-01-01 es jueves: lunes = 0 → 3. 2024-01-01, lunes; 2023-01-01, domingo.
+        assert_eq!(weekday_mon0((2026, 1, 1)), 3);
+        assert_eq!(weekday_mon0((2024, 1, 1)), 0);
+        assert_eq!(weekday_mon0((2023, 1, 1)), 6);
+        // La grilla arranca el lunes: enero de 2026 deja 3 huecos antes del día 1.
+        let cells = month_cells(2026, 1);
+        assert_eq!(cells.len(), 42);
+        assert_eq!(&cells[..5], &[None, None, None, Some(1), Some(2)]);
+        assert_eq!(cells[33], Some(31));
+        assert!(cells[34..].iter().all(|c| c.is_none()));
+        // Febrero de 2024 (bisiesto): 29 días y empieza jueves (3 huecos).
+        let feb = month_cells(2024, 2);
+        assert_eq!(&feb[..4], &[None, None, None, Some(1)]);
+        assert_eq!(feb[31], Some(29));
+        assert!(feb[32..].iter().all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn calendar_shifts_months_across_years() {
+        assert_eq!(shift_month(2026, 12, 1), (2027, 1));
+        assert_eq!(shift_month(2026, 1, -1), (2025, 12));
+        assert_eq!(shift_month(2026, 6, -18), (2024, 12));
+        assert_eq!(shift_month(2026, 1, 0), (2026, 1));
+    }
+
+    #[test]
+    fn days_with_clips_and_day_headers_count_weight_by_local_day() {
+        // 2026-01-01 02:00 UTC: con UTC+0 es día 1; con UTC-3 todavía es el 31/12.
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_232_800);
+        assert_eq!(local_day(t, 0), (2026, 1, 1));
+        assert_eq!(local_day(t, -3 * 3600), (2025, 12, 31));
+        let assets = vec![
+            asset_at("C:/c/a.mp4", "A", t, false, None, ClipKind::Clip),
+            asset_at("C:/c/b.mp4", "B", t + Duration::from_secs(1800), false, None, ClipKind::Clip),
+            asset_at("C:/c/c.mp4", "C", t + Duration::from_secs(2 * 86_400), false, None, ClipKind::Clip),
+        ];
+        let days = days_with_clips(&assets, &[0, 1, 2], -3 * 3600);
+        assert!(days.contains(&(2025, 12, 31)));
+        assert!(days.contains(&(2026, 1, 2)));
+        assert_eq!(days.len(), 2);
+        let groups = group_by_local_day(&assets, &[0, 1, 2], -3 * 3600);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0.day, (2025, 12, 31));
+        assert_eq!(groups[0].0.count, 2);
+        assert_eq!(groups[0].0.bytes, 2);
+        assert_eq!(groups[1].0.day, (2026, 1, 2));
+        // El encabezado completo nombra el día y dice cuántos clips y cuánto pesan.
+        let h = DayHeader { day: (2026, 1, 2), count: 2, bytes: 1_100_000_000 };
+        let full = format!("{} · {}", day_heading(h.day, (2026, 1, 3), (2026, 1, 2)), day_meta(&h));
+        assert!(full.contains("2 clips"), "{full}");
+        assert!(full.contains("1,10 GB"), "{full}");
+        assert!(full.starts_with("Ayer"), "{full}");
+        let today = DayHeader { day: (2026, 1, 3), count: 1, bytes: 2_000_000 };
+        let today_s = format!("{} · {}", day_heading(today.day, (2026, 1, 3), (2026, 1, 2)), day_meta(&today));
+        assert!(today_s.starts_with("Hoy · 1 clip"), "{today_s}");
+    }
+
     fn asset_at(path: &str, title: &str, modified: SystemTime, imported: bool, game: Option<&str>, kind: ClipKind) -> Asset {
         Asset {
             path: PathBuf::from(path),
@@ -2362,7 +2599,7 @@ mod tests {
         ];
         let cells = vec![
             GridCell::Asset(0),
-            GridCell::DayHeader("x".into()),
+            GridCell::DayHeader(DayHeader { day: (2026, 1, 1), count: 1, bytes: 1 }),
             GridCell::Asset(1),
             GridCell::Asset(2),
         ];
@@ -2786,11 +3023,11 @@ mod tests {
         if !days {
             return (0..n).map(GridCell::Asset).collect();
         }
-        let mut cells = vec![GridCell::DayHeader("Hoy".into())];
+        let mut cells = vec![GridCell::DayHeader(DayHeader { day: (2026, 1, 1), count: 1, bytes: 1 })];
         let split = n.div_ceil(2);
         cells.extend((0..split).map(GridCell::Asset));
         if split < n {
-            cells.push(GridCell::DayHeader("Ayer".into()));
+            cells.push(GridCell::DayHeader(DayHeader { day: (2026, 1, 2), count: 1, bytes: 1 }));
             cells.extend((split..n).map(GridCell::Asset));
         }
         cells

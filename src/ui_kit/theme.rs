@@ -750,6 +750,15 @@ pub enum Glyph {
     Grid,
     List,
     Bento,
+    /// Lupa (buscador y paleta).
+    Search,
+    /// Calendario (filtro por fecha).
+    Calendar,
+    /// Cruz de cerrar (quitar un filtro, cerrar la paleta).
+    Close,
+    /// Flechas chicas para navegar meses o páginas.
+    ChevronLeft,
+    ChevronRight,
 }
 
 /// Ancho del ícono y espacio hasta el texto.
@@ -963,6 +972,22 @@ fn glyph_shapes(g: Glyph, c: Pos2, col: Color32) -> Vec<Shape> {
             Shape::rect_stroke(Rect::from_min_max(p(0.32, -0.9), p(0.9, -0.14)), 0.14 * s, st),
             Shape::rect_stroke(Rect::from_min_max(p(0.32, 0.14), p(0.9, 0.9)), 0.14 * s, st),
         ],
+        Glyph::Search => vec![
+            Shape::circle_stroke(p(-0.18, -0.18), 0.58 * s, st),
+            Shape::line_segment([p(0.25, 0.25), p(0.92, 0.92)], st),
+        ],
+        Glyph::Calendar => vec![
+            Shape::rect_stroke(Rect::from_min_max(p(-0.95, -0.72), p(0.95, 0.92)), 0.18 * s, st),
+            Shape::line_segment([p(-0.95, -0.24), p(0.95, -0.24)], st),
+            Shape::line_segment([p(-0.45, -1.0), p(-0.45, -0.55)], st),
+            Shape::line_segment([p(0.45, -1.0), p(0.45, -0.55)], st),
+        ],
+        Glyph::Close => vec![
+            Shape::line_segment([p(-0.72, -0.72), p(0.72, 0.72)], st),
+            Shape::line_segment([p(-0.72, 0.72), p(0.72, -0.72)], st),
+        ],
+        Glyph::ChevronLeft => vec![Shape::line(vec![p(0.32, -0.8), p(-0.42, 0.0), p(0.32, 0.8)], st)],
+        Glyph::ChevronRight => vec![Shape::line(vec![p(-0.32, -0.8), p(0.42, 0.0), p(-0.32, 0.8)], st)],
     }
 }
 
@@ -1435,12 +1460,17 @@ pub fn digit_template(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect()
 }
 
-/// Bytes -> "850 MB" o "2.05 GB"
+/// Bytes -> "850 MB" o "2.05 GB" (en español y portugués, con coma decimal: "2,05 GB")
 pub fn fmt_bytes(b: f64) -> String {
-    if b >= 1e9 {
+    let s = if b >= 1e9 {
         format!("{:.2} GB", b / 1e9)
     } else {
         format!("{:.0} MB", (b / 1e6).max(1.0))
+    };
+    if crate::i18n::lang() == crate::i18n::Lang::En {
+        s
+    } else {
+        s.replacen('.', ",", 1)
     }
 }
 

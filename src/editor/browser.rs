@@ -94,7 +94,7 @@ pub(super) struct Browser {
     /// Lo elegido.
     pub(super) sel: HashSet<PathBuf>,
     /// Desde qué archivo arranca Shift + clic (se resetea al cambiar filtro, orden o vista).
-    anchor: Option<PathBuf>,
+    pub(super) anchor: Option<PathBuf>,
     pub(super) set_scroll: Option<f32>,
     /// Recuadro de selección: dónde empezó (en el contenido de la lista) y lo que estaba elegido antes (con Ctrl).
     marquee: Option<(Pos2, HashSet<PathBuf>)>,
@@ -117,6 +117,11 @@ pub(super) struct Browser {
     pub(super) lib_sort: library::LibSort,
     /// Vista de Mis clips (cuadrícula, lista o Bento).
     pub(super) lib_view: LibView,
+    /// Calendario del filtro por fecha abierto y el mes que muestra (año, mes 1..=12).
+    pub(super) calendar_open: bool,
+    pub(super) calendar_month: (i32, u32),
+    /// Clip al que hay que llevar la vista (lo pide la paleta de búsqueda): se desplaza hasta él.
+    pub(super) reveal: Option<PathBuf>,
 }
 
 impl Browser {
@@ -241,6 +246,9 @@ pub(super) struct CatalogView {
     pub(super) filter_counts: FilterCounts,
     /// Contadores de juegos, cacheados con la misma clave.
     pub(super) game_counts: GameCounts,
+    /// Días (año, mes, día locales) que tienen algún clip con los filtros actuales salvo el de fecha:
+    /// el calendario marca esos días y deja elegir solo los que tienen algo.
+    pub(super) clip_days: HashSet<(i32, u32, u32)>,
 }
 
 impl CatalogView {
@@ -267,6 +275,7 @@ impl CatalogView {
             }
         }
         let mut game_counts = GameCounts::default();
+        let mut day_base: Vec<usize> = Vec::new();
         for (i, a) in catalog.iter().enumerate() {
             let qm = qhits[i];
             let kind_ok = key.filter.matches(a, on_timeline);
@@ -274,6 +283,9 @@ impl CatalogView {
             let game_ok = key.facets.game.matches(a.game.as_deref());
             let fav_ok = !key.facets.favorites || favorites.contains(&a.path);
             let day_ok = library::day_matches(a, key.facets.day, offset);
+            if qm && kind_ok && folder_ok && game_ok && fav_ok {
+                day_base.push(i);
+            }
             if qm && kind_ok && folder_ok && game_ok && fav_ok && day_ok {
                 selected.push(i);
             }
@@ -319,12 +331,13 @@ impl CatalogView {
         }
         game_counts.games = game_map.into_values().collect();
         game_counts.games.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        let clip_days = library::days_with_clips(catalog, &day_base, offset);
         library::sort_indices(catalog, &mut selected, key.sort);
         let cells = std::sync::Arc::new(library::build_catalog_cells(catalog, &selected, key.sort));
         let pick_order = std::sync::Arc::new(selected.iter().map(|&i| catalog[i].path.clone()).collect::<Vec<_>>());
         let by_path = std::sync::Arc::new(selected.iter().map(|&i| (catalog[i].path.clone(), i)).collect());
         let folder_counts = std::sync::Arc::new(folder_counts);
-        CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path, filter_counts: counts, game_counts }
+        CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path, filter_counts: counts, game_counts, clip_days }
     }
 
     /// La vista guardada si su clave sigue siendo `key`; si no, la rehace. (En producción la vigencia
@@ -1437,10 +1450,24 @@ impl EditorApp {
         };
         let asset_slots = library::visible_asset_slots(cells);
         let used: HashSet<&Path> = self.tracks.iter().flat_map(|t| t.clips.iter().map(|p| p.path.as_path())).collect();
+        // Clip al que hay que ir (lo pidió la paleta): desplazar hasta su tarjeta.
+        let reveal = self.browser.reveal.take();
+        let reveal_y = reveal.and_then(|target| {
+            cells
+                .iter()
+                .position(|c| matches!(c, GridCell::Asset(ai) if assets[*ai].path == target))
+                .map(|ci| (layout[ci].top() - 12.0).max(0.0))
+        });
         let mut sa = egui::ScrollArea::vertical().id_salt(scroll_salt).auto_shrink([false, false]).drag_to_scroll(false);
         if let Some(y) = self.browser.set_scroll.take() {
             sa = sa.vertical_scroll_offset(y);
+        } else if let Some(y) = reveal_y {
+            sa = sa.vertical_scroll_offset(y);
         }
+        let now = std::time::SystemTime::now();
+        let off = library::local_offset_secs();
+        let today = library::local_day(now, off);
+        let yesterday = library::local_day(now - Duration::from_secs(86_400), off);
         let dragged = Dragged::get(ui.ctx());
         let copying: Vec<(PathBuf, f32)> = self.browser.copies.iter().map(|c| (c.from.clone(), f32::from_bits(c.progress.load(Ordering::Relaxed)))).collect();
         let favorites = self.favorites.clone();
@@ -1496,14 +1523,37 @@ impl EditorApp {
                 }
                 over_card |= pointer.is_some_and(|h| rect.contains(h));
                 match &cells[ci] {
-                    GridCell::DayHeader(title) => {
-                        ui.painter().text(
-                            rect.left_bottom() + egui::vec2(2.0, -4.0),
-                            Align2::LEFT_BOTTOM,
-                            title,
-                            FontId::new(13.0, bold()),
-                            muted(),
-                        );
+                    GridCell::DayHeader(h) => {
+                        let tok = crate::ui::theme::tokens();
+                        let interactive = matches!(source, LibGridSource::Catalog);
+                        let resp = interactive.then(|| ui.interact(rect, ui.id().with(("day_hdr", h.day)), Sense::click()));
+                        let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+                        let down = resp.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+                        let date = library::day_heading(h.day, today, yesterday);
+                        let meta = format!("· {}", library::day_meta(h));
+                        let date_g = one_line(ui.painter(), date, FontId::new(14.0, bold()), (rect.width() - 4.0).max(40.0));
+                        let date_w = date_g.size().x;
+                        let meta_g = one_line(ui.painter(), meta, FontId::proportional(12.5), (rect.width() - date_w - 14.0).max(0.0));
+                        let meta_w = meta_g.size().x;
+                        let cy = rect.center().y;
+                        let mut shapes = Vec::new();
+                        let bg = if down { tok.control_fill } else if hovered { tok.control_hover } else { Color32::TRANSPARENT };
+                        if bg != Color32::TRANSPARENT {
+                            shapes.push(Shape::rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), tok.corner_radius_sm.min(6.0), bg));
+                        }
+                        shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, cy - date_g.size().y / 2.0), date_g, tok.text_primary));
+                        shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0 + date_w + 10.0, cy - meta_g.size().y / 2.0), meta_g, tok.text_faint));
+                        if let Some(r) = &resp {
+                            let cx = rect.left() + 2.0 + (date_w + 10.0 + meta_w) / 2.0;
+                            paint_pressed(ui, Pos2::new(cx, cy), press(ui, r), PRESS_DEPTH, shapes);
+                            if r.clone().on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("Ver solo este día", "Show only this day", "Ver só este dia")).clicked() && interactive {
+                                b.facets.day = Some(h.day);
+                                b.calendar_open = false;
+                                b.set_scroll = Some(0.0);
+                            }
+                        } else {
+                            ui.painter().extend(shapes);
+                        }
                     }
                     GridCell::Folder(fi) => {
                         let f = &folders[*fi];

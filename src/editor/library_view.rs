@@ -1,6 +1,8 @@
 //! Vista Mis clips (Biblioteca): filtros, carpetas, grilla central e inspector del clip elegido.
 
-use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use std::collections::HashSet;
+
+use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
 use crate::i18n::{tr, trf};
 use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP};
@@ -43,7 +45,8 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let center_w = if details { (usable - insp_w).max(160.0) } else { row_w };
     let header_h = CONTROL_HEIGHT;
 
-    // Fila superior: título y filtro de texto.
+    // Fila superior: título, filtro de texto e Importar.
+    let import_label = tr!("Importar", "Import", "Importar");
     ui.allocate_ui_with_layout(Vec2::new(row_w, header_h), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.set_width(row_w);
@@ -52,15 +55,27 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.add(egui::Label::new(RichText::new(tr!("Mis clips", "My clips", "Meus clipes")).family(bold()).size(17.0).color(text())).truncate());
         });
         ui.add_space(COLUMN_GAP);
-        search_box(ui, app, (row_w - TITLE_W - COLUMN_GAP).max(120.0));
+        let import_w = button_width(ui, Some(Glyph::Plus), import_label);
+        let search_w = (row_w - TITLE_W - COLUMN_GAP - import_w - 8.0).max(120.0);
+        search_box(ui, app, search_w);
+        ui.add_space(8.0);
+        let key = shortcuts::short(&app.prefs.keys, Act::Import);
+        let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
+        if icon_button(ui, Glyph::Plus, import_label, Kind::Secondary, Vec2::new(0.0, CONTROL_HEIGHT))
+            .on_hover_text(tip)
+            .clicked()
+        {
+            app.import_dialog();
+        }
     });
     ui.add_space(ROW_GAP);
-    controls_row(ui, app);
+    let fecha_rect = controls_row(ui, app);
     ui.add_space(6.0);
     if games_row(ui, app, &mut actions) {
         ui.add_space(6.0);
     }
     folders_row(ui, app, &mut actions);
+    let clip_days = app.catalog_view().clip_days.clone();
 
     // Pie: Papelera y espacio libre, siempre a la vista debajo de la grilla.
     egui::TopBottomPanel::bottom("lib_footer")
@@ -120,6 +135,10 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     });
 
+    if let Some(anchor) = fecha_rect {
+        calendar_popup(ui.ctx(), &mut app.browser, anchor, &clip_days);
+    }
+
     if app.browser.query != prev_q || app.browser.lib_filter != prev_filter || app.browser.facets != prev_facets || app.browser.lib_sort != prev_sort {
         app.clear_shift_anchor();
         app.prune_catalog_selection();
@@ -135,13 +154,20 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.finish_library_actions(actions);
 }
 
-/// Fila 1: tipo, Favoritos, orden, Detalles e Importar.
-fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
+/// Fila 1: tipo, Favoritos, Fecha con calendario, orden, vista, Detalles e Importar.
+/// Devuelve el rect del botón «Fecha» para anclar el calendario.
+fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) -> Option<Rect> {
     let counts = app.catalog_view().filter_counts;
     const TYPES: [LibFilter; 5] = [LibFilter::All, LibFilter::Clips, LibFilter::Imported, LibFilter::Exported, LibFilter::Edited];
     let mut new_filter: Option<LibFilter> = None;
     let mut toggle_fav = false;
     let mut toggle_details = false;
+    let mut toggle_calendar = false;
+    let mut clear_day = false;
+    let off = library::local_offset_secs();
+    let today = library::local_day(std::time::SystemTime::now(), off);
+    let day_label = app.browser.facets.day.map(|d| library::day_chip_label(d, today));
+    let mut fecha_rect: Option<Rect> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         for want in TYPES {
@@ -157,9 +183,25 @@ fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
         if chip(ui, tr!("Favoritos", "Favorites", "Favoritos"), Some(counts.favorites), app.browser.facets.favorites).clicked() {
             toggle_fav = true;
         }
+        let fecha_label = tr!("Fecha", "Date", "Data");
+        let fecha_tip = tr!("Filtrar los clips por fecha", "Filter clips by date", "Filtrar os clipes por data");
+        let fecha = icon_button(ui, Glyph::Calendar, fecha_label, Kind::Secondary, Vec2::new(0.0, CONTROL_HEIGHT)).on_hover_text(fecha_tip);
+        fecha_rect = Some(fecha.rect);
+        if fecha.clicked() {
+            toggle_calendar = true;
+        }
+        if let Some(label) = &day_label {
+            if day_filter_chip(ui, label) {
+                clear_day = true;
+            }
+        }
+        // El desplegable no siempre calcula bien si entra en la fila: si no cabe, se corta antes.
+        if ui.available_size_before_wrap().x < 114.0 {
+            ui.end_row();
+        }
         egui::ComboBox::from_id_salt("lib_sort")
             .selected_text(app.browser.lib_sort.label())
-            .width(132.0)
+            .width(112.0)
             .show_ui(ui, |ui| {
                 for s in LibSort::CHOICES {
                     if ui.selectable_label(app.browser.lib_sort == s, s.label()).clicked() {
@@ -177,14 +219,6 @@ fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
         {
             toggle_details = true;
         }
-        let key = shortcuts::short(&app.prefs.keys, Act::Import);
-        let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
-        if icon_button(ui, Glyph::Plus, tr!("Importar", "Import", "Importar"), Kind::Secondary, Vec2::new(0.0, CONTROL_HEIGHT))
-            .on_hover_text(tip)
-            .clicked()
-        {
-            app.import_dialog();
-        }
     });
     if let Some(f) = new_filter {
         app.browser.lib_filter = f;
@@ -194,9 +228,201 @@ fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
         app.browser.facets.favorites = !app.browser.facets.favorites;
         app.browser.set_scroll = Some(0.0);
     }
+    if toggle_calendar {
+        if app.browser.calendar_open {
+            app.browser.calendar_open = false;
+        } else {
+            app.browser.calendar_open = true;
+            app.browser.calendar_month = match app.browser.facets.day {
+                Some(d) => (d.0, d.1),
+                None => (today.0, today.1),
+            };
+        }
+    }
+    if clear_day {
+        app.browser.facets.day = None;
+        app.browser.calendar_open = false;
+        app.browser.set_scroll = Some(0.0);
+    }
     if toggle_details {
         app.prefs.lib_details = !app.prefs.lib_details;
         app.prefs.save();
+    }
+    fecha_rect
+}
+
+/// Chip del filtro por fecha: "25 dic" con una cruz para quitarlo.
+fn day_filter_chip(ui: &mut egui::Ui, label: &str) -> bool {
+    const H: f32 = 30.0;
+    const PAD: f32 = 10.0;
+    const ICON: f32 = 14.0;
+    const GAP: f32 = 6.0;
+    const X_W: f32 = 11.0;
+    let t = crate::ui::theme::tokens();
+    let g = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::new(13.0, bold()), Color32::PLACEHOLDER);
+    let w = 2.0 * PAD + ICON + GAP + g.size().x + GAP + X_W;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md.min(10.0) };
+        let mut shapes = Vec::new();
+        let fill = if resp.is_pointer_button_down_on() { t.control_hover } else { t.nav_active };
+        shapes.push(Shape::rect_filled(rect, radius, fill));
+        shapes.push(Shape::rect_stroke(rect.shrink(0.5), radius, Stroke::new(t.border_width.min(1.0), t.accent)));
+        let cy = rect.center().y;
+        shapes.extend(glyph(Glyph::Calendar, Pos2::new(rect.left() + PAD + ICON / 2.0, cy), ICON, t.accent));
+        shapes.push(Shape::galley(Pos2::new(rect.left() + PAD + ICON + GAP, cy - g.size().y / 2.0), g, t.text_primary));
+        let xc = Pos2::new(rect.right() - PAD - X_W / 2.0, cy);
+        shapes.extend(glyph(Glyph::Close, xc, X_W, if resp.hovered() { t.text_primary } else { t.text_muted }));
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr!("Quitar el filtro de fecha", "Remove the date filter", "Remover o filtro de data"))
+        .clicked()
+}
+
+/// Popup del calendario del filtro por fecha (lunes primero, días con clips marcados con un punto).
+const CAL_W: f32 = 276.0;
+const CAL_PAD: f32 = 12.0;
+const CAL_HEADER_H: f32 = 34.0;
+const CAL_WEEK_H: f32 = 22.0;
+const CAL_CELL_W: f32 = (CAL_W - 2.0 * CAL_PAD) / 7.0;
+const CAL_CELL_H: f32 = 32.0;
+const CAL_H: f32 = CAL_PAD + CAL_HEADER_H + CAL_WEEK_H + 6.0 * CAL_CELL_H + CAL_PAD;
+
+fn cal_nav(ui: &mut egui::Ui, rect: Rect, id: &'static str, g: Glyph, tip: &str) -> bool {
+    let t = crate::ui::theme::tokens();
+    let resp = ui.interact(rect, ui.id().with(id), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let mut shapes = Vec::new();
+        if resp.hovered() || resp.is_pointer_button_down_on() {
+            shapes.push(Shape::rect_filled(rect, t.corner_radius_sm.min(8.0), if resp.is_pointer_button_down_on() { t.nav_active } else { t.control_hover }));
+        }
+        let col = if resp.hovered() { t.text_primary } else { t.text_secondary };
+        shapes.extend(glyph(g, rect.center(), 14.0, col));
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH_ICON, shapes);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
+}
+
+fn calendar_popup(ctx: &egui::Context, b: &mut super::browser::Browser, anchor: Rect, clip_days: &HashSet<(i32, u32, u32)>) {
+    if !b.calendar_open {
+        return;
+    }
+    let off = library::local_offset_secs();
+    let today = library::local_day(std::time::SystemTime::now(), off);
+    let (year, month) = if b.calendar_month.1 == 0 { (today.0, today.1) } else { b.calendar_month };
+    let screen = ctx.screen_rect();
+    let x = anchor.left().min(screen.right() - CAL_W - 8.0).max(screen.left() + 8.0);
+    let mut y = anchor.bottom() + 6.0;
+    if y + CAL_H > screen.bottom() - 8.0 {
+        y = (anchor.top() - CAL_H - 6.0).max(screen.top() + 8.0);
+    }
+    let t = crate::ui::theme::tokens();
+    let mut chosen: Option<(i32, u32, u32)> = None;
+    let mut nav: Option<(i32, u32)> = None;
+    let area = egui::Area::new(egui::Id::new("lib_calendar"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(x, y))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(t.overlay_fill)
+                .stroke(Stroke::new(t.border_width, t.panel_stroke_top))
+                .rounding(t.corner_radius_lg.min(14.0))
+                .shadow(t.shadow_elevation_2)
+                .inner_margin(Margin::same(0.0))
+                .show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(CAL_W, CAL_H), Sense::hover());
+                    let p = ui.painter().clone();
+                    let hy = rect.top() + CAL_PAD + CAL_HEADER_H / 2.0;
+                    let title = library::month_title(year, month);
+                    p.text(Pos2::new(rect.center().x, hy), egui::Align2::CENTER_CENTER, title, egui::FontId::new(14.0, bold()), t.text_primary);
+                    let prev = Rect::from_center_size(Pos2::new(rect.left() + CAL_PAD + 13.0, hy), Vec2::splat(28.0));
+                    if cal_nav(ui, prev, "cal_prev", Glyph::ChevronLeft, tr!("Mes anterior", "Previous month", "Mês anterior")) {
+                        nav = Some(library::shift_month(year, month, -1));
+                    }
+                    let next = Rect::from_center_size(Pos2::new(rect.right() - CAL_PAD - 13.0, hy), Vec2::splat(28.0));
+                    if cal_nav(ui, next, "cal_next", Glyph::ChevronRight, tr!("Mes siguiente", "Next month", "Próximo mês")) {
+                        nav = Some(library::shift_month(year, month, 1));
+                    }
+                    let week_y = rect.top() + CAL_PAD + CAL_HEADER_H + CAL_WEEK_H / 2.0;
+                    for col in 0..7 {
+                        let cx = rect.left() + CAL_PAD + col as f32 * CAL_CELL_W + CAL_CELL_W / 2.0;
+                        p.text(Pos2::new(cx, week_y), egui::Align2::CENTER_CENTER, library::weekday_short(col as u32), egui::FontId::proportional(11.5), t.text_faint);
+                    }
+                    let cells = library::month_cells(year, month);
+                    let grid_top = rect.top() + CAL_PAD + CAL_HEADER_H + CAL_WEEK_H;
+                    for (i, cell) in cells.iter().enumerate() {
+                        let Some(day) = cell else { continue };
+                        let (col, row) = (i % 7, i / 7);
+                        let cell_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + CAL_PAD + col as f32 * CAL_CELL_W + 2.0, grid_top + row as f32 * CAL_CELL_H + 1.0),
+                            Vec2::new(CAL_CELL_W - 4.0, CAL_CELL_H - 3.0),
+                        );
+                        let ymd = (year, month, *day);
+                        let has = clip_days.contains(&ymd);
+                        let sel = b.facets.day == Some(ymd);
+                        let is_today = ymd == today;
+                        let resp = ui.interact(cell_rect, ui.id().with(("cal_day", ymd)), if has { Sense::click() } else { Sense::hover() });
+                        let down = resp.is_pointer_button_down_on();
+                        let rad = t.corner_radius_sm.min(8.0);
+                        let mut shapes = Vec::new();
+                        let fill = if sel {
+                            if down {
+                                t.accent_hover
+                            } else {
+                                t.accent
+                            }
+                        } else if has && down {
+                            t.nav_active
+                        } else if has && resp.hovered() {
+                            t.control_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            shapes.push(Shape::rect_filled(cell_rect, rad, fill));
+                        }
+                        if is_today && !sel {
+                            shapes.push(Shape::rect_stroke(cell_rect.shrink(0.5), rad, Stroke::new(1.0_f32, t.accent)));
+                        }
+                        let fg = if sel {
+                            t.on_accent
+                        } else if has {
+                            t.text_primary
+                        } else {
+                            t.text_faint
+                        };
+                        let font = egui::FontId::new(12.5, if sel || is_today { bold() } else { egui::FontFamily::Proportional });
+                        let g = p.layout_no_wrap(day.to_string(), font, Color32::PLACEHOLDER);
+                        let top = cell_rect.center().y - g.size().y / 2.0 - if has { 2.0 } else { 0.0 };
+                        shapes.push(Shape::galley(Pos2::new(cell_rect.center().x - g.size().x / 2.0, top), g, fg));
+                        if has {
+                            let dot_c = Pos2::new(cell_rect.center().x, cell_rect.bottom() - 5.0);
+                            shapes.push(Shape::circle_filled(dot_c, 1.6, if sel { t.on_accent } else { t.accent }));
+                            paint_pressed(ui, cell_rect.center(), press(ui, &resp), PRESS_DEPTH_ICON, shapes);
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                chosen = Some(ymd);
+                            }
+                        } else {
+                            p.extend(shapes);
+                        }
+                    }
+                });
+        });
+    let pointer = ctx.input(|i| i.pointer.interact_pos());
+    let clicked_outside = ctx.input(|i| i.pointer.any_click()) && pointer.is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p));
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || clicked_outside {
+        b.calendar_open = false;
+    }
+    if let Some(d) = chosen {
+        b.facets.day = Some(d);
+        b.calendar_open = false;
+        b.set_scroll = Some(0.0);
+    }
+    if let Some(m) = nav {
+        b.calendar_month = m;
     }
 }
 

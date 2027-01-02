@@ -37,7 +37,7 @@ use ui::test_ui;
 /// `--test-drop <imán 0|1> <pista> <inicio_s> <archivo>...` (videos soltados en la línea de tiempo)
 /// Con ventana: `CLIPPY_TEST_WINDOW` / `CLIPPY_TEST_POS` (ver `ui_kit::window`) fijan tamaño y posición;
 /// `CLIPPY_TEST_VIEW` = `library` | `edit` | `outbox` fuerza la vista del shell.
-/// `--editor` con `CLIPPY_TEST_POINTER` (ver `test_pointer`) mueve el mouse y aprieta solo.
+/// `--editor` con `CLIPPY_TEST_POINTER` (ver `ui_kit::test_script`) mueve el mouse, escribe y aprieta solo.
 fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
 }

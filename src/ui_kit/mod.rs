@@ -2,6 +2,8 @@
 
 pub mod icon;
 pub mod sound;
+#[cfg(feature = "devtools")]
+pub mod test_script;
 pub mod theme;
 pub mod watch;
 pub mod window;

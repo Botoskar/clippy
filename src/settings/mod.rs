@@ -193,7 +193,8 @@ impl SettingsApp {
             prev_page: Page::Capture,
         };
         s.refresh_discord_masked();
-        // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse.
+        // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse
+        // (el guion va en CLIPPY_TEST_POINTER_AJUSTES, ver `ui_kit::test_script`).
         #[cfg(feature = "devtools")]
         match std::env::var("CLIPPY_TEST_PAGE").as_deref() {
             Ok("captura" | "capture") => s.page = Page::Capture,
@@ -563,6 +564,13 @@ impl Drop for SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
+    /// Con `CLIPPY_TEST_POINTER_AJUSTES`, el mouse y el teclado de verdad no cuentan y la ventana hace lo que dice
+    /// el guion (mismo formato que `CLIPPY_TEST_POINTER` del editor, sin `dump`).
+    #[cfg(feature = "devtools")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::ui_kit::test_script::run("CLIPPY_TEST_POINTER_AJUSTES", ctx, raw, None);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         maximize_once(ctx, &mut self.maximized, &Window::Settings.title());
         // El idioma se aplica al toque al elegirlo (y si cambia desde afuera, al recargar config.json).

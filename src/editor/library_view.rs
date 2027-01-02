@@ -110,7 +110,7 @@ fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, count: usize) -> 
     const PAD: f32 = 12.0;
     let tok = crate::ui::theme::tokens();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SIDEBAR_ROW), Sense::click());
-    let (fg, sub) = if selected { (tok.on_accent, tok.on_accent) } else { (text(), muted()) };
+    let (fg, sub) = if selected { (tok.nav_active_fg, tok.nav_active_fg) } else { (text(), muted()) };
     let count = one_line(ui.painter(), if count == 0 { String::new() } else { fmt_count(count) }, egui::FontId::proportional(12.5), f32::INFINITY);
     let font = if selected { bold() } else { egui::FontFamily::Proportional };
     let name = one_line(ui.painter(), label.to_owned(), egui::FontId::new(14.0, font), rect.width() - 3.0 * PAD - count.size().x);
@@ -118,7 +118,7 @@ fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, count: usize) -> 
     if ui.is_rect_visible(rect) {
         let mut shapes = Vec::new();
         if selected || resp.hovered() || resp.has_focus() {
-            shapes.push(egui::Shape::rect_filled(rect, tok.corner_radius_sm, if selected { tok.accent } else { control_hover() }));
+            shapes.push(egui::Shape::rect_filled(rect, tok.corner_radius_sm, if selected { tok.nav_active } else { control_hover() }));
         }
         // Con el teclado, además un borde: el relleno solo no se distingue en la fila elegida.
         if resp.has_focus() {

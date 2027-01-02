@@ -41,7 +41,7 @@ pub fn glass_card_padded(ui: &mut Ui, padding: Margin, add: impl FnOnce(&mut Ui)
 
 fn glass_card_impl(ui: &mut Ui, elevated: bool, padding: Margin, add: impl FnOnce(&mut Ui)) -> Response {
     let t = tok();
-    let fill = if elevated { t.panel_elevated_fill } else { t.panel_fill };
+    let fill = if elevated { t.panel_elevated_fill } else { t.card_fill };
     let radius = if elevated { t.corner_radius_lg } else { t.corner_radius_md };
     let shadow = if elevated { t.shadow_elevation_2 } else { t.shadow_elevation_1 };
     let frame = egui::Frame::none()
@@ -134,7 +134,7 @@ pub fn animated_segmented_control<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, o
     let pill = Rect::from_min_max(Pos2::new(pill_l, inner.top()), Pos2::new(pill_r, inner.bottom()));
     let pill_radius = if t.finish == SurfaceFinish::Brutalist { t.corner_radius_md.min(2.0) } else { radius - SEG_INSET };
 
-    p.rect_filled(pill, pill_radius, t.accent);
+    p.rect_filled(pill, pill_radius, t.seg_active);
     if t.finish == SurfaceFinish::Brutalist {
         p.rect_stroke(pill.shrink(1.0), pill_radius, Stroke::new(t.border_width, t.panel_stroke_bottom));
     }
@@ -145,9 +145,9 @@ pub fn animated_segmented_control<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, o
         let hov = resps[i].hovered() && ui.is_enabled();
         let base_col = if hov { t.text_primary } else { t.text_secondary };
         p.text(center, Align2::CENTER_CENTER, *label, font.clone(), base_col);
-        // Texto iluminado donde lo tapa la pill (también mientras se desliza).
+        // Texto de la elegida donde la tapa la pill (también mientras se desliza).
         if sel == i {
-            p.with_clip_rect(pill).text(center, Align2::CENTER_CENTER, *label, font.clone(), t.on_accent);
+            p.with_clip_rect(pill).text(center, Align2::CENTER_CENTER, *label, font.clone(), t.seg_active_fg);
         }
     }
     changed
@@ -172,9 +172,7 @@ pub fn animated_toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let prog = motion::animate_spring(ui.ctx(), resp.id.with("toggle"), target, dt, SpringPreset::Toggle);
     let press = crate::ui_kit::theme::press(ui, &resp);
     let radius = if t.finish == SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { h * 0.5 };
-    // Apagado, un gris opaco: `control_hover` es translúcido y, sin su alfa, en claro daba negro.
-    let off = mix(t.text_muted, t.bg_canvas, 0.6);
-    let track = mix(off, t.accent, prog.clamp(0.0, 1.0));
+    let track = mix(t.toggle_off, t.accent, prog.clamp(0.0, 1.0));
     let p = ui.painter();
     if *on && t.finish != SurfaceFinish::Brutalist {
         p.rect_filled(rect.expand(3.0), radius + 3.0, alpha(t.accent, 0.18 * prog.clamp(0.0, 1.0)));
@@ -344,6 +342,15 @@ mod tests {
         let near = |x: u8, y: u8| (x as i32 - y as i32).abs() <= 2;
         assert!(near(r, 200) && near(g, 100) && near(bl, 50), "color {r},{g},{bl}");
         assert!((a as i32 - 128).abs() <= 1);
+    }
+
+    #[test]
+    fn seven_skin_swatches_fit_in_style_popup() {
+        assert_eq!(ColorSkin::ALL.len(), 7);
+        let n = ColorSkin::ALL.len() as f32;
+        let w = n * SKIN_SWATCH + (n - 1.0) * 8.0;
+        // El popup de Estilo del editor fija 300 px de ancho interno.
+        assert!(w <= 300.0, "los {n} swatches ocupan {w} px");
     }
 
     #[test]

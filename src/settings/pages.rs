@@ -130,8 +130,8 @@ impl SettingsApp {
         let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md };
         {
             let p = ui.painter().with_clip_rect(list_rect.expand(4.0));
-            // Píldora activa: acento exacto del tema, sin borde ni brillo blanco superpuesto.
-            p.rect_filled(pill, radius, t.accent);
+            // Píldora activa: el color de ítem activo del tema (acento en los acabados viejos).
+            p.rect_filled(pill, radius, t.nav_active);
             if t.finish == crate::ui::theme::SurfaceFinish::Brutalist {
                 p.rect_stroke(pill.shrink(1.0), radius, Stroke::new(t.border_width, t.panel_stroke_bottom));
             }
@@ -141,7 +141,7 @@ impl SettingsApp {
             let resp = ui.interact(row, ui.id().with(("nav_item", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let active = *page == self.page;
             let (col, weight_font) = if active {
-                (t.on_accent, bold())
+                (t.nav_active_fg, bold())
             } else if resp.hovered() {
                 (t.text_primary, egui::FontFamily::Proportional)
             } else {
@@ -660,9 +660,9 @@ impl SettingsApp {
                 ui,
                 LABEL_W + COLUMN_GAP,
                 tr!(
-                    "Prism, Liquid y Obsidian son vidrio translúcido; Classic es más sobrio y Brutalist usa bordes duros.",
-                    "Prism, Liquid and Obsidian are translucent glass; Classic is calmer and Brutalist uses hard edges.",
-                    "Prism, Liquid e Obsidian são vidro translúcido; Classic é mais sóbrio e Brutalist usa bordas duras."
+                    "Prism, Liquid y Obsidian son vidrio translúcido; Classic es más sobrio, Brutalist usa bordes duros y Estudio es plano, sin vidrio ni orbes.",
+                    "Prism, Liquid and Obsidian are translucent glass; Classic is calmer, Brutalist uses hard edges and Studio is flat, with no glass or orbs.",
+                    "Prism, Liquid e Obsidian são vidro translúcido; Classic é mais sóbrio, Brutalist usa bordas duras e Estúdio é plano, sem vidro nem orbes."
                 ),
             );
             row(ui, tr!("Color", "Color", "Cor"), LABEL_W, |ui| {
@@ -674,7 +674,7 @@ impl SettingsApp {
                 }
             });
             // Fila de swatches en vivo, igual que la del popup Estilo del editor.
-            // Si la ventana queda angosta, el margen izquierdo se achica para que entren los seis.
+            // Si la ventana queda angosta, el margen izquierdo se achica para que entren todos.
             let n = crate::ui::theme::ColorSkin::ALL.len() as f32;
             let swatches_w = n * crate::ui::widgets::SKIN_SWATCH + (n - 1.0) * 8.0;
             let indent = (LABEL_W + COLUMN_GAP).min((ui.available_width() - swatches_w).max(0.0));
@@ -693,9 +693,9 @@ impl SettingsApp {
                 ui,
                 LABEL_W + COLUMN_GAP,
                 tr!(
-                    "Ónix, Perla y Aurora usan negro con degradado en Oscuro y blanco con degradado en Claro (salvo Brutalist).",
-                    "Onyx, Pearl and Aurora use black with a gradient in Dark and white with a gradient in Light (except Brutalist).",
-                    "Ônix, Pérola e Aurora usam preto com degradê no Escuro e branco com degradê no Claro (exceto Brutalist)."
+                    "Ónix, Perla y Aurora usan negro con degradado en Oscuro y blanco con degradado en Claro (salvo Brutalist y Estudio).",
+                    "Onyx, Pearl and Aurora use black with a gradient in Dark and white with a gradient in Light (except Brutalist and Studio).",
+                    "Ônix, Pérola e Aurora usam preto com degradê no Escuro e branco com degradê no Claro (exceto Brutalist e Estúdio)."
                 ),
             );
             hint(

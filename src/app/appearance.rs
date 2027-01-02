@@ -39,6 +39,19 @@ impl Default for UiPrefs {
   }
 }
 
+impl UiPrefs {
+  /// Preferencias de fábrica para una instalación sin `ui.json`: oscuro, acabado Estudio y skin Esmeralda.
+  /// No es `Default` a propósito: un `ui.json` existente (aunque le falten campos) sigue usando Liquid/Default.
+  pub fn fresh() -> Self {
+    Self {
+      theme: ThemeMode::Dark,
+      reduce_animations: false,
+      surface_finish: crate::ui::theme::SurfaceFinish::Studio,
+      color_skin: crate::ui::theme::ColorSkin::Emerald,
+    }
+  }
+}
+
 impl ThemeMode {
   pub fn label(self) -> &'static str {
     match self {
@@ -66,10 +79,13 @@ pub fn ui_sig() -> u64 {
 }
 
 pub fn load() -> UiPrefs {
-  let Ok(s) = std::fs::read_to_string(ui_path()) else {
-    return UiPrefs::default();
-  };
-  serde_json::from_str(s.trim_start_matches('\u{feff}')).unwrap_or_default()
+  match std::fs::read_to_string(ui_path()) {
+    Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).unwrap_or_default(),
+    // Sin ui.json (primera vez): el look nuevo de fábrica. Si el archivo existe, manda lo que diga.
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => UiPrefs::fresh(),
+    // Cualquier otro error de lectura (permisos, etc.): preferencias de siempre.
+    Err(_) => UiPrefs::default(),
+  }
 }
 
 pub fn save(prefs: &UiPrefs) {
@@ -157,6 +173,8 @@ pub fn apply_appearance(ctx: &egui::Context, prefs: &UiPrefs) {
     ThemeMode::System => egui::ThemePreference::System,
   };
   ctx.options_mut(|o| o.theme_preference = egui_theme);
+  // Barra de título nativa acorde al tema de la app (en Windows, oscura con tema oscuro).
+  ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
   crate::ui_kit::theme::apply_style(ctx, dark);
 }
 
@@ -198,8 +216,42 @@ mod tests {
   use super::*;
   use std::fs;
 
+  /// Los tests que escriben `ui.json` en la carpeta temporal del proceso no corren a la vez entre sí.
+  static UI_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+  #[test]
+  fn missing_ui_json_gets_studio_emerald_and_old_file_keeps_its_values() {
+    let _g = UI_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = ui_path();
+    let _ = fs::remove_file(&p);
+    // Sin ui.json: de fábrica, oscuro + Estudio + Esmeralda.
+    let fresh = load();
+    assert_eq!(fresh, UiPrefs::fresh());
+    assert_eq!(fresh.theme, ThemeMode::Dark);
+    assert_eq!(fresh.surface_finish, crate::ui::theme::SurfaceFinish::Studio);
+    assert_eq!(fresh.color_skin, crate::ui::theme::ColorSkin::Emerald);
+    // UiPrefs::default() sigue igual (Liquid/Default).
+    assert_eq!(UiPrefs::default().surface_finish, crate::ui::theme::SurfaceFinish::Liquid);
+    assert_eq!(UiPrefs::default().color_skin, crate::ui::theme::ColorSkin::Default);
+    // Un ui.json viejo (Obsidian + default, sin campos nuevos) no cambia al cargar.
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, r#"{"theme":"dark","reduce_animations":false,"surface_finish":"obsidian","color_skin":"default"}"#).unwrap();
+    let old = load();
+    assert_eq!(old.surface_finish, crate::ui::theme::SurfaceFinish::Obsidian);
+    assert_eq!(old.color_skin, crate::ui::theme::ColorSkin::Default);
+    assert_eq!(old.theme, ThemeMode::Dark);
+    // Un ui.json viejo al que le faltan acabado/color tampoco se migra a Estudio/Esmeralda.
+    fs::write(&p, r#"{"theme":"light"}"#).unwrap();
+    let partial = load();
+    assert_eq!(partial.theme, ThemeMode::Light);
+    assert_eq!(partial.surface_finish, crate::ui::theme::SurfaceFinish::Liquid);
+    assert_eq!(partial.color_skin, crate::ui::theme::ColorSkin::Default);
+    let _ = fs::remove_file(&p);
+  }
+
   #[test]
   fn ui_json_roundtrip_uses_test_app_dir() {
+    let _g = UI_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = ui_path();
     let _ = fs::remove_file(&p);
     // Todos los skins (los tres nuevos incluidos) hacen roundtrip por ui.json.

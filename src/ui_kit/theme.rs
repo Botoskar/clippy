@@ -376,8 +376,9 @@ fn split_rect_edge(shape: &mut Shape, feather: f32) {
 
 /// Registra el pase de fin de cuadro que separa relleno y borde de cada `Shape::Rect` en todas las
 /// capas. Se llama una sola vez por ventana (Editor y Ajustes), nunca desde `apply_style`.
-/// Recorre las capas que egui conoce (`layer_ids`) más la de fondo; una capa de área recién creada
-/// se suma al orden al cuadro siguiente (en ese primer cuadro todavía no se separa).
+/// Recorre las capas que egui conoce (`layer_ids`) más la de fondo. `Areas::set_state` suma un
+/// área nueva al orden en el mismo cuadro; su primer cuadro es una pasada invisible para medir
+/// tamaño y posición, así que ahí no hay nada que separar.
 pub fn install_edge_split_hook(ctx: &egui::Context) {
     ctx.on_end_pass("split_glass_edges", Arc::new(|ctx: &egui::Context| {
         // 1 px físico expresado en puntos: el umbral de los bordes duros que no hay que tocar.
@@ -1648,8 +1649,9 @@ mod tests {
         }));
         let glass_fill = Color32::from_rgba_premultiplied(24, 26, 38, 190);
         let soft = Stroke::new(0.75_f32, Color32::from_white_alpha(30));
-        // Un área recién creada entra en el orden de capas de egui al cuadro siguiente: se calienta
-        // con una primera pasada y se mide la siguiente (sin fade para que no atenúe colores).
+        // Un área nueva ya está en el orden de capas en el mismo cuadro (`Areas::set_state`); su
+        // primer cuadro es una pasada invisible para medir, así que se calienta con una y se mide
+        // la siguiente (sin fade para que no atenúe colores).
         let tarjeta = |ctx: &egui::Context| {
             egui::Area::new(egui::Id::new("tarjeta_prueba")).fade_in(false).show(ctx, |ui| {
                 ui.painter().add(glass_rect(glass_fill, soft));

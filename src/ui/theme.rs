@@ -575,6 +575,14 @@ pub fn active_dark() -> bool {
     active_state().read().map(|a| a.dark).unwrap_or(true)
 }
 
+/// ¿Hace falta pintar el mesh del fondo? Sí si hay orbes visibles o si el acabado usa el degradado
+/// de las skins nuevas (Brutalist siempre queda plano). No depende de que los orbes tengan alfa:
+/// un degradado con los orbes en cero se tiene que seguir pintando igual.
+fn wants_ambient_mesh(t: &ThemeTokens) -> bool {
+    let gradient = t.finish != SurfaceFinish::Brutalist && skin_gradient(t.skin, t.dark).is_some();
+    gradient || t.bg_ambient_orbs.iter().any(|c| c.a() > 0)
+}
+
 /// Pinta el fondo ambiental (canvas + orbes de color difuminados) en la capa `Background`.
 /// Es barato: un único mesh de ~28×16 vértices; no usa blur por frame.
 /// El mesh se cachea por `(rect, generación de tokens)`: sin `exp()` ni reallocs mientras
@@ -585,7 +593,7 @@ pub fn paint_ambient_backdrop(ctx: &egui::Context, rect: Rect) {
     // y los rellenos translúcidos dejan ver los orbes.
     let painter = ctx.layer_painter(LayerId::background());
     painter.rect_filled(rect, 0.0, t.bg_surface);
-    if t.bg_ambient_orbs.iter().all(|c| c.a() == 0) || rect.width() < 8.0 || rect.height() < 8.0 {
+    if !wants_ambient_mesh(&t) || rect.width() < 8.0 || rect.height() < 8.0 {
         return;
     }
     let key = AmbientKey { rect: rect_min_size(rect), gen };
@@ -889,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn gradient_skins_keep_contrast_over_ambient_mesh() {
+    fn skins_keep_contrast_over_ambient_mesh() {
         let over = |c: Color32, bg: Color32| {
             // Color32 ya viene premultiplicado: se suma lo que el fondo deja pasar.
             let m = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - c.a() as f32 / 255.0)).min(255.0) as u8;
@@ -900,8 +908,13 @@ mod tests {
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         };
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let new_skins = [ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora];
         for dark in [true, false] {
-            for skin in [ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora] {
+            // En oscuro solo se exige a las skins nuevas (las viejas ya venían por debajo de 4.0 en
+            // texto atenuado sobre control y no se tocaron). En claro se revisan las seis: el arreglo
+            // de premultiplicado/alfa mínimo cambia los paneles claros de todas y no debe bajar el contraste.
+            let skins: Vec<ColorSkin> = if dark { new_skins.to_vec() } else { ColorSkin::ALL.to_vec() };
+            for skin in skins {
                 for finish in SurfaceFinish::ALL {
                     let t = ThemeTokens::new(dark, skin, finish);
                     let mesh = build_ambient_mesh(&t, rect);
@@ -923,6 +936,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn light_panels_keep_min_alpha_and_tint_for_every_skin() {
+        let over = |c: Color32, bg: Color32| {
+            let m = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - c.a() as f32 / 255.0)).min(255.0) as u8;
+            Color32::from_rgb(m(c.r(), bg.r()), m(c.g(), bg.g()), m(c.b(), bg.b()))
+        };
+        for skin in ColorSkin::ALL {
+            for finish in SurfaceFinish::ALL {
+                let t = ThemeTokens::new(false, skin, finish);
+                let tag = format!("{skin:?}/{finish:?}/claro");
+                // Alfa mínimo del arreglo en claro: 244 panel, 250 elevado y overlay.
+                assert!(t.panel_fill.a() >= 244, "panel translúcido de más: {} en {tag}", t.panel_fill.a());
+                assert!(t.panel_elevated_fill.a() >= 250, "elevado translúcido de más: {} en {tag}", t.panel_elevated_fill.a());
+                assert!(t.overlay_fill.a() >= 250, "overlay translúcido de más: {} en {tag}", t.overlay_fill.a());
+                // Premultiplicado válido (ningún canal supera al alfa).
+                for (name, c) in [("panel", t.panel_fill), ("elevado", t.panel_elevated_fill), ("overlay", t.overlay_fill)] {
+                    assert!(c.r() <= c.a() && c.g() <= c.a() && c.b() <= c.a(), "{name} no premultiplicado en {tag}");
+                }
+                // Los paneles glass ya no saturan a blanco puro sobre el canvas: conservan tinte.
+                if finish.is_glass() {
+                    let comp = over(t.panel_fill, t.bg_canvas);
+                    assert_ne!(comp, rgb((255, 255, 255)), "el panel claro saturó a blanco en {tag}");
+                    let elev = over(t.panel_elevated_fill, t.bg_canvas);
+                    assert_ne!(elev, rgb((255, 255, 255)), "el panel elevado claro saturó a blanco en {tag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambient_mesh_is_painted_for_gradient_skins_even_without_orbs() {
+        let mut t = ThemeTokens::new(true, ColorSkin::Onyx, SurfaceFinish::Classic);
+        t.bg_ambient_orbs = [Color32::TRANSPARENT; 3];
+        assert!(wants_ambient_mesh(&t), "un degradado sin orbes igual necesita el mesh");
+        // Brutalist queda plano aunque la skin tenga degradado.
+        let mut b = ThemeTokens::new(true, ColorSkin::Onyx, SurfaceFinish::Brutalist);
+        b.bg_ambient_orbs = [Color32::TRANSPARENT; 3];
+        assert!(!wants_ambient_mesh(&b));
+        // Skins viejas: sin orbes no hay mesh; con orbes sí.
+        let mut old = ThemeTokens::new(false, ColorSkin::Default, SurfaceFinish::Liquid);
+        assert!(wants_ambient_mesh(&old));
+        old.bg_ambient_orbs = [Color32::TRANSPARENT; 3];
+        assert!(!wants_ambient_mesh(&old));
     }
 
     #[test]

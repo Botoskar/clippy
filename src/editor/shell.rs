@@ -280,13 +280,10 @@ impl EditorApp {
                             self.save_ui();
                         }
                         ui.label(RichText::new(tr!("Color", "Color", "Cor")).size(12.5).color(tok.text_secondary));
-                        let sopts = crate::ui::theme::ColorSkin::ALL.map(|s| (s, s.label()));
-                        let mut skin = self.ui.color_skin;
-                        if seg(ui, &mut skin, &sopts) {
-                            self.ui.color_skin = skin;
-                            self.save_ui();
-                        }
+                        // En el popup (300 px) el selector de color son los swatches: entran los seis
+                        // en una fila. El segmentado/desplegable completo vive en Ajustes.
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let dark = crate::ui::theme::active_dark();
                             for s in crate::ui::theme::ColorSkin::ALL {
                                 if crate::ui::widgets::skin_swatch(ui, s, dark, s == self.ui.color_skin).on_hover_text(s.label()).clicked() && self.ui.color_skin != s {

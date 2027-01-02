@@ -579,11 +579,10 @@ impl SettingsApp {
     fn timing_section(&mut self, ui: &mut egui::Ui) {
         rows_section(ui, tr!("Tiempos", "Timing", "Tempos"), |ui| {
             let max = self.cfg.max_seconds();
-            let secs = fmt_secs(self.cfg.seconds);
             let mut why = trf!(
-                "Guarda los últimos {secs} antes de apretar la tecla.",
-                "Saves the last {secs} before you press the key.",
-                "Salva os últimos {secs} antes de você apertar a tecla."
+                "Guarda los últimos segundos antes de apretar la tecla.",
+                "Saves the last seconds before you press the key.",
+                "Salva os últimos segundos antes de você apertar a tecla."
             );
             if max < MAX_SECONDS {
                 let max = fmt_secs(max);
@@ -1289,9 +1288,9 @@ impl SettingsApp {
                     ui,
                     tr!("Dispositivo", "Device", "Dispositivo"),
                     tr!(
-                        "Elegí qué micrófono grabar. El predeterminado sigue al de Windows.",
-                        "Pick which microphone to record. Default follows Windows.",
-                        "Escolha qual microfone gravar. O padrão segue o do Windows."
+                        "Elegí qué micrófono grabar. El predeterminado es el que tenga Windows al empezar a grabar.",
+                        "Pick which microphone to record. The default is whichever Windows has when recording starts.",
+                        "Escolha qual microfone gravar. O padrão é o que o Windows tiver ao começar a gravar."
                     ),
                     |ui| {
                         if button(ui, tr!("Actualizar", "Refresh", "Atualizar"), Kind::Secondary)

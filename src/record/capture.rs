@@ -552,7 +552,7 @@ impl Capture {
         let got_wgc = self.wgc.as_mut().map(|w| w.poll());
         if let Some(got) = got_wgc {
             match got {
-                Ok(Some((tex, t))) => {
+                Ok(Some((tex, t, _frame))) => {
                     if t > self.last_present {
                         let r = self.copy(&tex);
                         self.check(r)?;

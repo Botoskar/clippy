@@ -807,22 +807,6 @@ fn session(
             packets.extend(out.drain(..));
             seal_gops(&mut packets, added);
             feed(&mut enc, &mut conv, &cap, frame_dur)?;
-            // Conversión temprana: si el encoder sigue pidiendo y ya se le entregó todo, el cuadro que va a pedir
-            // es el del cuadro que viene, que hoy se convertiría recién en su cuadro: la GPU tarda en terminar y el
-            // encoder se queda esperando (era el techo de ~210 fps). Se convierte ahora con la última imagen
-            // capturada, y a esa altura su cuadro ya está listo. `last_enqueued` evita encolarlo dos veces.
-            if enc.pending_input > 0 {
-                if let Some(c) = conv.as_mut() {
-                    if c.last_enqueued().is_none_or(|last| last < next_frame) {
-                        if visible {
-                            cap.draw_cursor(au.game.pid().is_none());
-                            cap.check(c.convert(next_frame, cap.version))?;
-                        } else {
-                            cap.check(c.black(next_frame))?;
-                        }
-                    }
-                }
-            }
         }
 
         trim_video(&mut packets, now - keep);
@@ -842,7 +826,7 @@ fn session(
 }
 
 /// Le pasa al encoder, en orden, los cuadros que ya terminaron de convertirse, mientras pida más.
-fn feed(enc: &mut Encoder, conv: &mut Option<Converter>, cap: &Capture, frame_dur: i64) -> Result<()> {
+pub(super) fn feed(enc: &mut Encoder, conv: &mut Option<Converter>, cap: &Capture, frame_dur: i64) -> Result<()> {
     let Some(c) = conv else { return Ok(()) };
     while enc.pending_input > 0 {
         let Some(r) = cap.check(c.ready())? else { break };

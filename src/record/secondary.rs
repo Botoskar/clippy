@@ -270,14 +270,9 @@ fn thread_main(rx: Receiver<Cmd>, t0: i64, hm: HMONITOR, fps: u32, seconds: u32)
             let added = out.len();
             packets.extend(out.drain(..));
             recorder::seal_gops(&mut packets, added);
-            if let Some(c) = conv.as_mut() {
-                if enc.pending_input > 0 && c.last_enqueued().is_none_or(|last| last < next_frame) {
-                    cap.draw_cursor(false);
-                    if cap.check(c.convert(next_frame, cap.version)).is_err() {
-                        log("secundaria: se perdió la conversión, se corta la segunda pantalla");
-                        return;
-                    }
-                }
+            if recorder::feed(&mut enc, &mut conv, &cap, frame_dur).is_err() {
+                log("secundaria: se perdió la conversión o el encoder, se corta la segunda pantalla");
+                return;
             }
         }
 

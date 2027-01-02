@@ -79,11 +79,13 @@ pub fn ui_sig() -> u64 {
 }
 
 pub fn load() -> UiPrefs {
-  let Ok(s) = std::fs::read_to_string(ui_path()) else {
+  match std::fs::read_to_string(ui_path()) {
+    Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).unwrap_or_default(),
     // Sin ui.json (primera vez): el look nuevo de fábrica. Si el archivo existe, manda lo que diga.
-    return UiPrefs::fresh();
-  };
-  serde_json::from_str(s.trim_start_matches('\u{feff}')).unwrap_or_default()
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => UiPrefs::fresh(),
+    // Cualquier otro error de lectura (permisos, etc.): preferencias de siempre.
+    Err(_) => UiPrefs::default(),
+  }
 }
 
 pub fn save(prefs: &UiPrefs) {

@@ -693,9 +693,9 @@ impl SettingsApp {
                 ui,
                 LABEL_W + COLUMN_GAP,
                 tr!(
-                    "Ónix, Perla y Aurora usan negro con degradado en Oscuro y blanco con degradado en Claro (salvo Brutalist).",
-                    "Onyx, Pearl and Aurora use black with a gradient in Dark and white with a gradient in Light (except Brutalist).",
-                    "Ônix, Pérola e Aurora usam preto com degradê no Escuro e branco com degradê no Claro (exceto Brutalist)."
+                    "Ónix, Perla y Aurora usan negro con degradado en Oscuro y blanco con degradado en Claro (salvo Brutalist y Estudio).",
+                    "Onyx, Pearl and Aurora use black with a gradient in Dark and white with a gradient in Light (except Brutalist and Studio).",
+                    "Ônix, Pérola e Aurora usam preto com degradê no Escuro e branco com degradê no Claro (exceto Brutalist e Estúdio)."
                 ),
             );
             hint(

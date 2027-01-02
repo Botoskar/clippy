@@ -280,7 +280,7 @@ impl EditorApp {
                             self.save_ui();
                         }
                         ui.label(RichText::new(tr!("Color", "Color", "Cor")).size(12.5).color(tok.text_secondary));
-                        // En el popup (300 px) el selector de color son los swatches: entran los seis
+                        // En el popup (300 px) el selector de color son los swatches: entran los siete
                         // en una fila. El segmentado/desplegable completo vive en Ajustes.
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;

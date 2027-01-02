@@ -27,7 +27,11 @@ if (-not (Test-Path -LiteralPath $Exe)) {
     throw "No esta el exe: $Exe (compilalo con: cargo build --profile fast --features devtools)"
 }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
-$Salida = [System.IO.Path]::GetFullPath($Salida)
+$Salida = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Salida)
+if ($UiJson) {
+    try { $null = $UiJson | ConvertFrom-Json }
+    catch { throw "UiJson no es un JSON valido: $($_.Exception.Message)" }
+}
 if ($Tamano -notmatch '^(\d+)x(\d+)$') { throw "Tamano invalido: $Tamano (es WxH, por ejemplo 1280x800)" }
 $ancho = [int]$Matches[1]
 $alto = [int]$Matches[2]

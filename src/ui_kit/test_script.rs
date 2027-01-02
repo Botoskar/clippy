@@ -76,7 +76,7 @@ fn parse_script(spec: &str) -> Script {
     Script { steps, at: Pos2::ZERO, mods: egui::Modifiers::NONE, shot: None }
 }
 
-/// Hace un cuadro del guion de la variable `var`: filtra el mouse real y mete los eventos del guion en `raw`.
+/// Hace un cuadro del guion de la variable `var`: filtra el mouse y el teclado reales y mete los eventos del guion en `raw`.
 /// `dump` la llama el paso del mismo nombre (en Ajustes no hay y lo anota en el registro). Devuelve true si el
 /// guion pidió cerrar la ventana (`quit`): quien llama decide si la deja cerrar.
 pub fn run(var: &str, ctx: &egui::Context, raw: &mut egui::RawInput, dump: Option<&mut dyn FnMut()>) -> bool {
@@ -98,7 +98,21 @@ pub fn run(var: &str, ctx: &egui::Context, raw: &mut egui::RawInput, dump: Optio
             }
         }
     }
-    raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::PointerGone | egui::Event::MouseWheel { .. }));
+    raw.events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::PointerMoved(_)
+                | egui::Event::PointerButton { .. }
+                | egui::Event::PointerGone
+                | egui::Event::MouseWheel { .. }
+                | egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::Ime(_)
+        )
+    });
     raw.modifiers = s.mods;
     if s.shot.is_some() {
         ctx.request_repaint();

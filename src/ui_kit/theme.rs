@@ -349,6 +349,68 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// Itálica real de Plus Jakarta Sans (cara Italic 400), para pedirla con `.family(italic())`.
+pub fn italic() -> FontFamily {
+    FontFamily::Name("italic".into())
+}
+
+/// Los pesos que trae Plus Jakarta Sans (instancias estáticas oficiales de 200 a 800).
+const JAKARTA_WEIGHTS: [u16; 7] = [200, 300, 400, 500, 600, 700, 800];
+
+/// Nombre registrado de la familia de Plus Jakarta Sans para ese peso, en redonda o itálica.
+fn jakarta_key(weight: u16, italic: bool) -> &'static str {
+    match (weight, italic) {
+        (200, false) => "jakarta-200",
+        (200, true) => "jakarta-200i",
+        (300, false) => "jakarta-300",
+        (300, true) => "jakarta-300i",
+        (400, false) => "jakarta-400",
+        (400, true) => "jakarta-400i",
+        (500, false) => "jakarta-500",
+        (500, true) => "jakarta-500i",
+        (600, false) => "jakarta-600",
+        (600, true) => "jakarta-600i",
+        (700, false) => "jakarta-700",
+        (700, true) => "jakarta-700i",
+        (800, false) => "jakarta-800",
+        (800, true) => "jakarta-800i",
+        _ => unreachable!("peso de Plus Jakarta Sans no soportado: {weight} ({italic})"),
+    }
+}
+
+/// Familia nombrada de Plus Jakarta Sans para un peso de 200 a 800 (redonda o itálica).
+/// Si el peso pedido no existe, devuelve el más cercano (en empate, el más liviano).
+pub fn jakarta_weight(weight: u16, italic: bool) -> FontFamily {
+    let nearest = JAKARTA_WEIGHTS.iter().copied().min_by_key(|w| w.abs_diff(weight)).unwrap_or(400);
+    FontFamily::Name(jakarta_key(nearest, italic).into())
+}
+
+/// Una cara estática de Plus Jakarta Sans incrustada en el exe.
+struct JakartaFace {
+    weight: u16,
+    italic: bool,
+    bytes: &'static [u8],
+}
+
+/// Las 14 instancias estáticas oficiales de Plus Jakarta Sans 2.7.1 (Tokotype, SIL OFL 1.1):
+/// pesos 200 a 800, redondas e itálicas. egui/epaint 0.29 no aplica los ejes de una fuente variable.
+const JAKARTA_FACES: &[JakartaFace] = &[
+    JakartaFace { weight: 200, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-ExtraLight.ttf") },
+    JakartaFace { weight: 200, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-ExtraLightItalic.ttf") },
+    JakartaFace { weight: 300, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-Light.ttf") },
+    JakartaFace { weight: 300, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-LightItalic.ttf") },
+    JakartaFace { weight: 400, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf") },
+    JakartaFace { weight: 400, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-Italic.ttf") },
+    JakartaFace { weight: 500, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-Medium.ttf") },
+    JakartaFace { weight: 500, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-MediumItalic.ttf") },
+    JakartaFace { weight: 600, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBold.ttf") },
+    JakartaFace { weight: 600, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-SemiBoldItalic.ttf") },
+    JakartaFace { weight: 700, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-Bold.ttf") },
+    JakartaFace { weight: 700, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-BoldItalic.ttf") },
+    JakartaFace { weight: 800, italic: false, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-ExtraBold.ttf") },
+    JakartaFace { weight: 800, italic: true, bytes: include_bytes!("../../assets/fonts/PlusJakartaSans-ExtraBoldItalic.ttf") },
+];
+
 #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
 pub fn setup_style(ctx: &egui::Context) {
     apply_style(ctx, true);
@@ -408,25 +470,7 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
     }
     colors::set_ui_palette(!dark);
     let tokens = crate::ui::theme::tokens();
-    // Solo fuentes de Windows: las que trae egui pesaban 1,4 MB en el exe.
-    let mut fonts = egui::FontDefinitions::empty();
-    let mut add = |file: &str, tweak: egui::FontTweak| {
-        let data = windows_font(file)?;
-        fonts.font_data.insert(file.into(), egui::FontData::from_static(data).tweak(tweak));
-        Some(file.to_string())
-    };
-    // Arial, solo si no se puede leer Segoe UI: sin ninguna fuente, egui no dibuja texto.
-    let main = add("segoeui.ttf", segoe_tweak()).or_else(|| add("arial.ttf", egui::FontTweak::default()));
-    let bold = add("seguisb.ttf", segoe_tweak());
-    // Para nombres de clips, carpetas, juegos y micrófonos con lo que Segoe UI no tiene: emojis y símbolos, chino y
-    // japonés, coreano, tailandés y alfabetos de la India.
-    let rest = ["seguisym.ttf", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"].map(|f| add(f, egui::FontTweak::default()));
-    let regular: Vec<String> = main.into_iter().chain(rest.into_iter().flatten()).collect();
-    fonts.families.insert(FontFamily::Proportional, regular.clone());
-    // egui pide la monoespaciada aunque Clippy no la use.
-    fonts.families.insert(FontFamily::Monospace, regular.clone());
-    fonts.families.insert(self::bold(), bold.into_iter().chain(regular).collect());
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(font_definitions());
 
     let mut style = (*ctx.style()).clone();
     let v = &mut style.visuals;
@@ -482,8 +526,52 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
     ctx.request_repaint();
 }
 
-/// Segoe UI dibuja las letras un poco bajas dentro de su línea: subirlas un poco para que el texto
-/// quede centrado en botones, selectores y campos.
+/// Fuentes de la app: Plus Jakarta Sans incrustada (14 caras) y los respaldos de Windows para símbolos, emoji y CJK.
+fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::empty();
+    let mut add = |file: &str, tweak: egui::FontTweak| {
+        let data = windows_font(file)?;
+        fonts.font_data.insert(file.into(), egui::FontData::from_static(data).tweak(tweak));
+        Some(file.to_string())
+    };
+    // Arial, solo si no se puede leer Segoe UI: sin ninguna fuente, egui no dibuja texto.
+    let main = add("segoeui.ttf", egui::FontTweak::default()).or_else(|| add("arial.ttf", egui::FontTweak::default()));
+    // Para nombres de clips, carpetas, juegos y micrófonos con lo que Plus Jakarta Sans no tiene: emojis y símbolos,
+    // chino y japonés, coreano, tailandés y alfabetos de la India. Van sin el tweak de Segoe: comparten la línea base
+    // de Jakarta, y el corrimiento vertical que se le aplicaba a Segoe cuando era la fuente principal los desalinearía.
+    let rest = ["seguisym.ttf", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"].map(|f| add(f, egui::FontTweak::default()));
+    let fallbacks: Vec<String> = main.into_iter().chain(rest.into_iter().flatten()).collect();
+    add_jakarta_fonts(&mut fonts, &fallbacks);
+    fonts
+}
+
+/// Registra las 14 caras de Plus Jakarta Sans y las familias que usa la app (las nombradas por peso y las de egui),
+/// cada una seguida de `fallbacks`. Los tests que verifican los glifos de Jakarta lo llaman con `fallbacks` vacío.
+fn add_jakarta_fonts(fonts: &mut egui::FontDefinitions, fallbacks: &[String]) {
+    for face in JAKARTA_FACES {
+        let key = jakarta_key(face.weight, face.italic);
+        fonts.font_data.insert(key.into(), egui::FontData::from_static(face.bytes).tweak(jakarta_tweak()));
+    }
+    let chain = |face: &str| std::iter::once(face.to_owned()).chain(fallbacks.iter().cloned()).collect::<Vec<_>>();
+    // Cada peso tiene su propia familia nombrada (`jakarta-200` ... `jakarta-800` y `...i`), siempre con los
+    // respaldos de Windows detrás si los hay.
+    for face in JAKARTA_FACES {
+        fonts.families.insert(jakarta_weight(face.weight, face.italic), chain(jakarta_key(face.weight, face.italic)));
+    }
+    // egui pide la proporcional y la monoespaciada aunque Clippy no use la mono; `bold()` es el semibold de siempre.
+    let regular = chain(jakarta_key(400, false));
+    fonts.families.insert(FontFamily::Proportional, regular.clone());
+    fonts.families.insert(FontFamily::Monospace, regular);
+    fonts.families.insert(self::bold(), chain(jakarta_key(600, false)));
+    fonts.families.insert(italic(), chain(jakarta_key(400, true)));
+}
+
+/// Plus Jakarta Sans no necesita el corrimiento vertical que se le aplicaba a Segoe UI: arranca con los valores
+/// por defecto y solo se ajusta si las capturas muestran el texto desalineado.
+fn jakarta_tweak() -> egui::FontTweak {
+    egui::FontTweak::default()
+}
+
 /// Una fuente de `%WINDIR%\Fonts` mapeada en memoria mientras corre Clippy: Windows lee solo lo que se usa y lo
 /// comparte con los demás programas, así que los respaldos grandes (chino y coreano pesan 20 MB) casi no gastan RAM.
 fn windows_font(file: &str) -> Option<&'static [u8]> {
@@ -503,10 +591,6 @@ fn windows_font(file: &str) -> Option<&'static [u8]> {
         let _ = CloseHandle(map?);
         (!view.Value.is_null()).then(|| std::slice::from_raw_parts(view.Value as *const u8, size as usize))
     }
-}
-
-fn segoe_tweak() -> egui::FontTweak {
-    egui::FontTweak { y_offset_factor: -0.11, ..Default::default() }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1144,6 +1228,12 @@ pub fn fmt_clock(s: u64) -> String {
     }
 }
 
+/// Reemplaza cada dígito ASCII por '0' (el más ancho en Plus Jakarta Sans) y conserva separadores y el resto:
+/// sirve para medir una plantilla de ancho estable mientras cambian los números de un tiempo.
+pub fn digit_template(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect()
+}
+
 /// Bytes -> "850 MB" o "2.05 GB"
 pub fn fmt_bytes(b: f64) -> String {
     if b >= 1e9 {
@@ -1507,6 +1597,113 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+
+    /// Tildes, ñ, ç y ã/õ de los tres idiomas.
+    const ACENTOS: &str = "ÁÉÍÓÚÜÑáéíóúüñÇçÃãÕõÂâÊêÔôÀà";
+
+    #[test]
+    fn registra_las_catorce_caras_de_jakarta() {
+        let fonts = font_definitions();
+        let mut caras = 0;
+        for face in JAKARTA_FACES {
+            let key = jakarta_key(face.weight, face.italic);
+            let family = jakarta_weight(face.weight, face.italic);
+            assert_eq!(family, FontFamily::Name(key.into()));
+            assert!(fonts.font_data.contains_key(key), "falta la cara {key}");
+            let chain = fonts.families.get(&family).unwrap_or_else(|| panic!("falta la familia {key}"));
+            assert_eq!(chain.first().map(String::as_str), Some(key));
+            caras += 1;
+        }
+        assert_eq!(caras, 14);
+        assert_eq!(fonts.families.get(&FontFamily::Proportional).unwrap().first().map(String::as_str), Some("jakarta-400"));
+        assert_eq!(fonts.families.get(&FontFamily::Monospace).unwrap().first().map(String::as_str), Some("jakarta-400"));
+        assert_eq!(fonts.families.get(&bold()).unwrap().first().map(String::as_str), Some("jakarta-600"));
+        assert_eq!(fonts.families.get(&italic()).unwrap().first().map(String::as_str), Some("jakarta-400i"));
+        if windows_font("segoeui.ttf").is_some() {
+            let chain = &fonts.families[&FontFamily::Proportional];
+            assert!(chain.iter().any(|f| f == "segoeui.ttf"), "los respaldos de Windows tienen que seguir al final");
+            assert_eq!(chain.last().map(String::as_str), Some("Nirmala.ttc"));
+        }
+    }
+
+    #[test]
+    fn peso_mas_cercano_de_jakarta() {
+        let name = |w: u16, i: bool| match jakarta_weight(w, i) {
+            FontFamily::Name(n) => n.to_string(),
+            other => panic!("familia inesperada: {other:?}"),
+        };
+        assert_eq!(name(200, false), "jakarta-200");
+        assert_eq!(name(250, false), "jakarta-200");
+        assert_eq!(name(450, false), "jakarta-400");
+        assert_eq!(name(451, false), "jakarta-500");
+        assert_eq!(name(650, true), "jakarta-600i");
+        assert_eq!(name(900, false), "jakarta-800");
+        assert_eq!(name(0, true), "jakarta-200i");
+    }
+
+    #[test]
+    fn jakarta_dibuja_los_acentos_en_todas_las_familias() {
+        // Solo caras de Jakarta, sin respaldos de Windows: si faltara un glifo en Jakarta, este test lo detecta.
+        let mut fonts = egui::FontDefinitions::empty();
+        add_jakarta_fonts(&mut fonts, &[]);
+        assert_eq!(fonts.families.len(), 18);
+        for chain in fonts.families.values() {
+            assert_eq!(chain.len(), 1, "este test no tiene que tener respaldos");
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut families: Vec<FontFamily> = JAKARTA_FACES.iter().map(|f| jakarta_weight(f.weight, f.italic)).collect();
+        families.extend([FontFamily::Proportional, FontFamily::Monospace, bold(), italic()]);
+        assert_eq!(families.len(), 18);
+        ctx.fonts(|f| {
+            for family in &families {
+                let id = FontId::new(16.0, family.clone());
+                assert!(f.has_glyphs(&id, ACENTOS), "faltan glifos en {family:?}");
+                let galley = f.layout_no_wrap(ACENTOS.to_owned(), id, Color32::WHITE);
+                assert!(galley.size().x > 0.0 && galley.size().y > 0.0);
+            }
+        });
+    }
+
+    #[test]
+    fn respaldos_de_windows_siguen_para_simbolos_y_cjk() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions());
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx.fonts(|f| {
+            if windows_font("seguisym.ttf").is_some() {
+                assert!(f.has_glyph(&FontId::new(16.0, FontFamily::Proportional), '→'));
+            }
+            if windows_font("msyh.ttc").is_some() {
+                assert!(f.has_glyph(&FontId::new(16.0, bold()), '中'));
+            }
+        });
+    }
+
+    #[test]
+    fn plantilla_de_digitos_y_cero_mas_ancho() {
+        assert_eq!(digit_template("0:00.00"), "0:00.00");
+        assert_eq!(digit_template("11:11.11  /  2:05.09"), "00:00.00  /  0:00.00");
+        assert_eq!(digit_template("sin números 1:05"), "sin números 0:00");
+        let mut fonts = egui::FontDefinitions::empty();
+        add_jakarta_fonts(&mut fonts, &[]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx.fonts(|f| {
+            let id = FontId::new(15.0, FontFamily::Proportional);
+            let width = |s: &str| f.layout_no_wrap(s.to_owned(), id.clone(), Color32::WHITE).size().x;
+            let zero = width("0");
+            for d in '0'..='9' {
+                let w = width(&d.to_string());
+                assert!(zero + 0.01 >= w, "el dígito {d} ({w}) es más ancho que 0 ({zero})");
+            }
+            let time = "11:11.11  /  2:05.09";
+            assert!(width(&digit_template(time)) + 0.01 >= width(time));
+        });
+    }
 
     fn glass_rect(fill: Color32, stroke: Stroke) -> Shape {
         Shape::Rect(egui::epaint::RectShape::new(

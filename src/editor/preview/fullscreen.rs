@@ -89,12 +89,22 @@ impl EditorApp {
         if play_button(&mut ui, self.playing, 40.0).on_hover_text(tip).clicked() {
             self.toggle_play();
         }
-        // El ancho del tiempo más largo, así la barra no se mueve mientras cambian los números.
+        // El ancho del tiempo más largo, así la barra no se mueve mientras cambian los números. Los dígitos de
+        // Jakarta son proporcionales: la plantilla de ceros del total a ambos lados es el peor caso.
         let total = self.total();
         let font = FontId::proportional(15.0);
-        let widest = ui.painter().layout_no_wrap(format!("{0}  /  {0}", fmt_time(total)), font, on_video()).size().x;
         let time = format!("{}  /  {}", fmt_time(self.pos()), fmt_time(total));
+        let zeros = format!("{0}  /  {0}", digit_template(&fmt_time(total)));
+        let widest = ui
+            .painter()
+            .layout_no_wrap(time.clone(), font.clone(), on_video())
+            .size()
+            .x
+            .max(ui.painter().layout_no_wrap(zeros, font, on_video()).size().x);
         ui.allocate_ui_with_layout(egui::vec2(widest, 40.0), Layout::left_to_right(Align::Center), |ui| {
+            // `allocate_ui_with_layout` asigna el tamaño final del contenido: sin fijar el mínimo, el tiempo
+            // más corto achica la caja y corre la barra de tiempo.
+            ui.set_min_width(widest);
             ui.label(RichText::new(time).size(15.0).color(on_video()));
         });
         let mut exit = false;

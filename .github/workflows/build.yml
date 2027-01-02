@@ -113,10 +113,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
+          # La licencia OFL de Plus Jakarta Sans viaja como asset del release, junto con el exe que la incrusta.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" ClipEz.exe --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" ClipEz.exe assets/fonts/OFL.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
             # Como borrador: la app muestra el texto del release como novedades, así que nadie tiene que
             # verlo hasta que tenga texto (se publica a mano después de escribirlo).
-            gh release create "$TAG" ClipEz.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ClipEz ${TAG#v}" --notes "" --draft
+            gh release create "$TAG" ClipEz.exe assets/fonts/OFL.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ClipEz ${TAG#v}" --notes "" --draft
           fi

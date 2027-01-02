@@ -19,7 +19,7 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.vertical(|ui| {
         ui.add_space(ROW_GAP);
         ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(RichText::new(tr!("Salida", "Outbox", "Saída")).family(bold()).size(22.0).color(text()));
+        ui.label(RichText::new(tr!("Exportados", "Exported", "Exportados")).family(bold()).size(22.0).color(text()));
         let dir_txt = app.export_output_dir().display().to_string();
         ui.add(egui::Label::new(RichText::new(trf!("Carpeta: {}", "Folder: {}", "Pasta: {}", dir_txt)).size(12.5).color(muted())).truncate());
         let cap = app.discord_copy_cap_bytes();

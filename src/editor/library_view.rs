@@ -1,22 +1,22 @@
-//! Vista Biblioteca completa: sidebar de filtros, grilla central e inspector del clip elegido.
+//! Vista Mis clips (Biblioteca): filtros, carpetas, grilla central e inspector del clip elegido.
 
-use eframe::egui::{self, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::i18n::{tr, trf};
 use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::{open_folder, open_recycle_bin};
 
-use super::browser::{Dragged, LibraryDo};
+use super::browser::{Dragged, LibraryDo, Target};
 use super::library::{self, Asset, LibFilter, LibSort};
 use super::shortcuts::{self, Act};
 use super::EditorApp;
 
-const SIDEBAR_W: f32 = 200.0;
 const INSPECTOR_W: f32 = 280.0;
+const TITLE_W: f32 = 136.0;
 const HEADER_CONTROL_GAP: f32 = 7.0;
-/// Debajo de este ancho para la columna central, orden e Importar bajan a una segunda fila.
-const HEADER_COMPACT_W: f32 = 520.0;
+/// Si al buscador y los controles de arriba no les queda este ancho, orden e Importar bajan a una segunda fila.
+const HEADER_COMPACT_W: f32 = 390.0;
 
 pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     if ui.input(|i| i.pointer.any_pressed()) {
@@ -28,51 +28,86 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let prev_sort = app.browser.lib_sort;
 
     let row_w = ui.available_width();
-    let usable = (row_w - SIDEBAR_W - 2.0 * COLUMN_GAP).max(0.0);
-    let insp_cap = (usable - 160.0).max(0.0).max(200.0);
-    let insp_w = INSPECTOR_W.min(usable * 0.38).max(200.0).min(insp_cap);
+    let usable = (row_w - COLUMN_GAP).max(0.0);
+    let insp_w = INSPECTOR_W.min(usable * 0.36).clamp(200.0, INSPECTOR_W);
     let center_w = (usable - insp_w).max(160.0);
     let header_h = CONTROL_HEIGHT;
-    let compact_header = center_w < HEADER_COMPACT_W;
+    let mid_w = (row_w - TITLE_W - 2.0 * COLUMN_GAP - insp_w).max(120.0);
+    let compact_header = mid_w < HEADER_COMPACT_W;
 
-    // Fila superior: Biblioteca (izq), búsqueda/controles (centro) y Detalles (der), con los anchos
-    // exactos de cada columna. En ventana angosta, orden e Importar bajan a una segunda fila.
-    ui.allocate_ui_with_layout(Vec2::new(row_w, header_h), Layout::left_to_right(egui::Align::Center), |ui| {
+    // Fila superior: título, buscador/controles y «Detalles» sobre la columna del inspector.
+    ui.allocate_ui_with_layout(Vec2::new(row_w, header_h), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.set_width(row_w);
-        ui.allocate_ui_with_layout(Vec2::new(SIDEBAR_W, header_h), Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_width(SIDEBAR_W);
-            ui.add(egui::Label::new(RichText::new(tr!("Biblioteca", "Library", "Biblioteca")).family(bold()).size(17.0).color(text())).truncate());
+        ui.allocate_ui_with_layout(Vec2::new(TITLE_W, header_h), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_width(TITLE_W);
+            ui.add(egui::Label::new(RichText::new(tr!("Mis clips", "My clips", "Meus clipes")).family(bold()).size(17.0).color(text())).truncate());
         });
         ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(center_w, header_h), Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_width(center_w);
+        ui.allocate_ui_with_layout(Vec2::new(mid_w, header_h), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_width(mid_w);
             if compact_header {
-                search_box(ui, app, (center_w - 2.0).max(120.0));
+                search_box(ui, app, (mid_w - 2.0).max(100.0));
             } else {
                 center_bar(ui, app);
             }
         });
         ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(insp_w, header_h), Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(insp_w, header_h), Layout::left_to_right(Align::Center), |ui| {
             ui.set_width(insp_w);
             ui.label(RichText::new(tr!("Detalles", "Details", "Detalhes")).family(bold()).size(17.0).color(text()));
         });
     });
     ui.add_space(ROW_GAP);
+    filters_row(ui, app);
+    ui.add_space(6.0);
+    folders_row(ui, app, &mut actions);
+
+    // Pie: Papelera y espacio libre, siempre a la vista debajo de la grilla.
+    egui::TopBottomPanel::bottom("lib_footer")
+        .frame(egui::Frame::none().inner_margin(Margin { top: 4.0, bottom: 0.0, left: 0.0, right: 0.0 }))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            divider(ui);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if icon_button(
+                    ui,
+                    Glyph::Trash,
+                    tr!("Papelera de reciclaje", "Recycle Bin", "Lixeira"),
+                    Kind::Secondary,
+                    Vec2::new(0.0, CONTROL_HEIGHT),
+                )
+                .on_hover_text(tr!("Abrir la Papelera de Windows", "Open the Windows Recycle Bin", "Abrir a Lixeira do Windows"))
+                .clicked()
+                {
+                    open_recycle_bin();
+                }
+                if let Some(d) = app.disk_space {
+                    let free = fmt_bytes(d.free as f64);
+                    let total = fmt_bytes(d.total as f64);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(trf!("{free} libres de {total}", "{free} free of {total}", "{free} livres de {total}"))
+                                .size(12.0)
+                                .color(muted()),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+            ui.add_space(2.0);
+        });
 
     let cols_h = ui.available_height().max(80.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(Vec2::new(SIDEBAR_W, cols_h), Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(SIDEBAR_W);
-            sidebar(ui, app, &mut actions);
-        });
-        ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(center_w, cols_h), Layout::top_down(egui::Align::Min), |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(center_w, cols_h), Layout::top_down(Align::Min), |ui| {
             ui.set_width(center_w);
             if compact_header {
-                ui.allocate_ui_with_layout(Vec2::new(center_w, header_h), Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.allocate_ui_with_layout(Vec2::new(center_w, header_h), Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = HEADER_CONTROL_GAP;
                     sort_import_controls(ui, app);
                 });
@@ -84,7 +119,7 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| app.draw_catalog_grid(ui, &mut actions));
         });
         ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(insp_w, cols_h), Layout::top_down(egui::Align::Min), |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(insp_w, cols_h), Layout::top_down(Align::Min), |ui| {
             ui.set_width(insp_w);
             egui::ScrollArea::vertical()
                 .id_salt("lib_inspector_scroll")
@@ -100,131 +135,98 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.finish_library_actions(actions);
 }
 
-/// Alto de una fila de la barra lateral y aire entre filas.
-const SIDEBAR_ROW: f32 = 32.0;
-const SIDEBAR_ROW_GAP: f32 = 2.0;
-
-/// Fila de la barra lateral, de todo el ancho: el nombre a la izquierda y cuántos hay a la derecha. La elegida lleva el
-/// acento, como en Ajustes.
-fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, count: usize) -> egui::Response {
-    const PAD: f32 = 12.0;
-    let tok = crate::ui::theme::tokens();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SIDEBAR_ROW), Sense::click());
-    let (fg, sub) = if selected { (tok.nav_active_fg, tok.nav_active_fg) } else { (text(), muted()) };
-    let count = one_line(ui.painter(), if count == 0 { String::new() } else { fmt_count(count) }, egui::FontId::proportional(12.5), f32::INFINITY);
-    let font = if selected { bold() } else { egui::FontFamily::Proportional };
-    let name = one_line(ui.painter(), label.to_owned(), egui::FontId::new(14.0, font), rect.width() - 3.0 * PAD - count.size().x);
-    let elided = name.elided;
-    if ui.is_rect_visible(rect) {
-        let mut shapes = Vec::new();
-        if selected || resp.hovered() || resp.has_focus() {
-            shapes.push(egui::Shape::rect_filled(rect, tok.corner_radius_sm, if selected { tok.nav_active } else { control_hover() }));
-        }
-        // Con el teclado, además un borde: el relleno solo no se distingue en la fila elegida.
-        if resp.has_focus() {
-            let ring = if selected { text() } else { tok.accent };
-            shapes.push(egui::Shape::rect_stroke(rect.shrink(1.0), tok.corner_radius_sm, Stroke::new(2.0_f32, ring)));
-        }
-        let y = |h: f32| rect.center().y - h / 2.0;
-        shapes.push(egui::Shape::galley(Pos2::new(rect.right() - PAD - count.size().x, y(count.size().y)), count, sub));
-        shapes.push(egui::Shape::galley(Pos2::new(rect.left() + PAD, y(name.size().y)), name, fg));
-        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
-    }
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if elided { resp.on_hover_text(label) } else { resp }
-}
-
-fn sidebar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
-    // Contadores del sidebar y por carpeta, ambos cacheados en la vista (se recalculan solo si cambia la
-    // clave: catálogo, favoritos, línea de tiempo, filtro, búsqueda u orden). Antes se recorría el catálogo
-    // entero y se clonaban TODAS las rutas de la línea de tiempo en cada cuadro.
+fn filters_row(ui: &mut egui::Ui, app: &mut EditorApp) {
     let (c_all, c_ed, c_imp, c_fav) = app.catalog_view().filter_counts;
-    // Contadores por carpeta de la vista cacheada (si no, serían O(catálogo) por carpeta y por cuadro).
-    let folder_counts = app.catalog_view().folder_counts.clone();
-    // El pie queda siempre visible y con aire abajo; el resto de la columna se desplaza arriba.
-    // Se reserva el alto exacto del pie (incluido un margen inferior limpio de 12 px) y se anula el
-    // espaciado automático de la columna para que el botón y el texto libre no empujen el contenido
-    // fuera de la tarjeta.
-    ui.spacing_mut().item_spacing.y = 0.0;
-    const FOOTER_BOTTOM_PAD: f32 = 12.0;
-    let footer_h = CONTROL_HEIGHT + 6.0 + 16.0 + FOOTER_BOTTOM_PAD;
-    let list_h = (ui.available_height() - footer_h - ROW_GAP).max(40.0);
-    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), list_h), Layout::top_down(egui::Align::Min), |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("lib_sidebar")
-            .auto_shrink([false; 2])
-            .max_height(list_h)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = SIDEBAR_ROW_GAP;
-                let all_l = tr!("Todos", "All", "Todos");
-                filter_item(ui, app, LibFilter::All, all_l, c_all);
-                let ed_l = tr!("Editados", "Edited", "Editados");
-                filter_item(ui, app, LibFilter::Edited, ed_l, c_ed);
-                let imp_l = tr!("Importados", "Imported", "Importados");
-                filter_item(ui, app, LibFilter::Imported, imp_l, c_imp);
-                let fav_l = tr!("Favoritos", "Favorites", "Favoritos");
-                filter_item(ui, app, LibFilter::Favorites, fav_l, c_fav);
-                let folders = app.browser.folders.clone();
-                if !folders.is_empty() {
-                    ui.add_space(12.0);
-                    caption(ui, tr!("Carpetas", "Folders", "Pastas"));
-                }
-                for f in folders {
-                    let n = folder_counts.get(&f.path).copied().unwrap_or(0);
-                    folder_sidebar_row(ui, app, &f, n, actions);
-                }
-            });
-    });
-    ui.add_space(ROW_GAP);
-    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), footer_h), Layout::top_down(egui::Align::Min), |ui| {
-        let w = ui.available_width();
-        if button_sized(ui, tr!("Papelera de reciclaje", "Recycle Bin", "Lixeira"), Kind::Secondary, egui::vec2(w, CONTROL_HEIGHT))
-            .on_hover_text(tr!("Abrir la Papelera de Windows", "Open the Windows Recycle Bin", "Abrir a Lixeira do Windows"))
-            .clicked()
-        {
-            open_recycle_bin();
-        }
-        if let Some(d) = app.disk_space {
-            ui.add_space(6.0);
-            let free = fmt_bytes(d.free as f64);
-            let total = fmt_bytes(d.total as f64);
-            ui.add(egui::Label::new(RichText::new(trf!("{free} libres de {total}", "{free} free of {total}", "{free} livres de {total}")).size(11.5).color(muted())).wrap());
+    let items = [
+        (LibFilter::All, tr!("Todos", "All", "Todos"), c_all),
+        (LibFilter::Edited, tr!("Editados", "Edited", "Editados"), c_ed),
+        (LibFilter::Imported, tr!("Importados", "Imported", "Importados"), c_imp),
+        (LibFilter::Favorites, tr!("Favoritos", "Favorites", "Favoritos"), c_fav),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        for (want, label, count) in items {
+            let active = matches!(
+                (&app.browser.lib_filter, &want),
+                (LibFilter::All, LibFilter::All)
+                    | (LibFilter::Edited, LibFilter::Edited)
+                    | (LibFilter::Imported, LibFilter::Imported)
+                    | (LibFilter::Favorites, LibFilter::Favorites)
+            );
+            if chip(ui, label, Some(count), active).clicked() {
+                app.browser.lib_filter = want;
+                app.browser.set_scroll = Some(0.0);
+            }
         }
     });
 }
 
-fn filter_item(ui: &mut egui::Ui, app: &mut EditorApp, want: LibFilter, label: &str, count: usize) {
-    let selected = match (&app.browser.lib_filter, &want) {
-        (LibFilter::All, LibFilter::All)
-        | (LibFilter::Edited, LibFilter::Edited)
-        | (LibFilter::Imported, LibFilter::Imported)
-        | (LibFilter::Favorites, LibFilter::Favorites) => true,
-        (LibFilter::Folder(a), LibFilter::Folder(b)) => a == b,
-        _ => false,
-    };
-    if sidebar_row(ui, selected, label, count).clicked() {
-        app.browser.lib_filter = want;
-        app.browser.set_scroll = Some(0.0);
+/// Carpetas en el bloque central: se tocan para filtrar y reciben clips arrastrados.
+fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
+    let folders = app.browser.folders.clone();
+    if folders.is_empty() {
+        return;
     }
+    let counts = app.catalog_view().folder_counts.clone();
+    caption(ui, tr!("Carpetas", "Folders", "Pastas"));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        for f in &folders {
+            let n = counts.get(&f.path).copied().unwrap_or(0);
+            if folder_chip(ui, app, f, n, actions) {
+                app.browser.lib_filter = LibFilter::Folder(f.path.clone());
+                app.browser.set_scroll = Some(0.0);
+            }
+        }
+    });
+    ui.add_space(6.0);
 }
 
-fn folder_sidebar_row(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, count: usize, actions: &mut Vec<LibraryDo>) {
+fn folder_chip(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, count: usize, actions: &mut Vec<LibraryDo>) -> bool {
+    const H: f32 = 32.0;
+    const PAD: f32 = 11.0;
+    let t = crate::ui::theme::tokens();
     let selected = matches!(&app.browser.lib_filter, LibFilter::Folder(p) if p == &f.path);
     let dragged = Dragged::get(ui.ctx());
-    let row = sidebar_row(ui, selected, &f.name, count);
-    if row.clicked() {
-        app.browser.lib_filter = LibFilter::Folder(f.path.clone());
-        app.browser.set_scroll = Some(0.0);
-    }
-    let drop = dragged.is_some() && row.contains_pointer();
+    let font = if selected { egui::FontId::new(13.0, bold()) } else { egui::FontId::proportional(13.0) };
+    let name = one_line(ui.painter(), f.name.clone(), font.clone(), 160.0);
+    let name_w = name.size().x;
+    let count_g = ui.painter().layout_no_wrap(fmt_count(count), egui::FontId::proportional(12.0), Color32::PLACEHOLDER);
+    let w = (2.0 * PAD + 14.0 + 6.0 + name_w + 6.0 + count_g.size().x).max(72.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H), Sense::click());
+    let drop = dragged.as_ref().is_some_and(|d| d.from.as_ref() != Some(&f.path)) && resp.contains_pointer();
     if drop {
-        ui.painter().rect_stroke(row.rect.shrink(1.0), crate::ui::theme::tokens().corner_radius_sm, Stroke::new(2.0_f32, accent()));
-        if let Some(d) = row.dnd_release_payload::<Dragged>() {
+        app.browser.target = Some(Target::Dir(Some(f.path.clone())));
+        if let Some(d) = resp.dnd_release_payload::<Dragged>() {
             if d.from.as_ref() != Some(&f.path) {
                 actions.push(LibraryDo::Move(d.paths.clone(), f.path.clone()));
             }
         }
+    }
+    if ui.is_rect_visible(rect) {
+        let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md.min(10.0) };
+        let mut shapes = Vec::new();
+        let fill = if selected { t.nav_active } else if drop || resp.hovered() { t.control_hover } else { t.card_fill };
+        shapes.push(egui::Shape::rect_filled(rect, radius, fill));
+        let stroke = if drop { Stroke::new(2.0_f32, t.accent) } else { Stroke::new(t.border_width.min(1.0), t.panel_stroke_top) };
+        shapes.push(egui::Shape::rect_stroke(rect.shrink(0.5), radius, stroke));
+        let fg = if selected { t.nav_active_fg } else if resp.hovered() || drop { t.text_primary } else { t.text_secondary };
+        let icon_col = if selected { t.nav_active_icon } else if drop { t.accent } else { t.text_muted };
+        shapes.extend(glyph(Glyph::Folder, Pos2::new(rect.left() + PAD + 7.0, rect.center().y), 14.0, icon_col));
+        let name_x = rect.left() + PAD + 14.0 + 6.0;
+        shapes.push(egui::Shape::galley(Pos2::new(name_x, rect.center().y - name.size().y / 2.0), name.clone(), fg));
+        shapes.push(egui::Shape::galley(
+            Pos2::new(name_x + name_w + 6.0, rect.center().y - count_g.size().y / 2.0),
+            count_g,
+            if selected { t.accent } else { t.text_faint },
+        ));
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if name.elided {
+        resp.on_hover_text(&f.name).clicked()
+    } else {
+        resp.clicked()
     }
 }
 
@@ -266,10 +268,11 @@ fn sort_import_controls(ui: &mut egui::Ui, app: &mut EditorApp) {
 }
 
 fn center_bar(ui: &mut egui::Ui, app: &mut EditorApp) {
-    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = HEADER_CONTROL_GAP;
         sort_import_controls(ui, app);
-        search_box(ui, app, 200.0);
+        let rest = ui.available_width().max(100.0);
+        search_box(ui, app, rest);
     });
 }
 

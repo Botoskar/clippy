@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, Align, Layout, Margin, RichText};
+use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::appearance::{self, UiPrefs};
 use crate::app::autostart;
@@ -22,7 +22,7 @@ mod news;
 mod pages;
 use pages::{SUBNAV_GAP, SUBNAV_SIDE_MIN, SUBNAV_W};
 
-use crate::ui::theme::{CONTENT_WIDTH, OUTER_MARGIN, SECTION_GAP, SIDEBAR_WIDTH};
+use crate::ui::theme::{CONTENT_WIDTH, OUTER_MARGIN, SECTION_GAP};
 
 /// Tamaño mínimo de la ventana: entra en lo que deja maximizada una pantalla de 1366×768 al 125 % (1093×543).
 const MIN_SIZE: [f32; 2] = [760.0, 520.0];
@@ -231,6 +231,31 @@ impl SettingsApp {
         }
     }
 
+    /// Atiende lo que pidió la barra lateral compartida.
+    fn handle_nav(&mut self, action: crate::ui::nav::Action) {
+        use crate::app::nav_request::{self, Dest};
+        use crate::ui::nav::Action;
+        match action {
+            Action::Go(section) => match section {
+                crate::ui::nav::Section::MisClips => nav_request::open_editor(Dest::MisClips),
+                crate::ui::nav::Section::Editor => nav_request::open_editor(Dest::Editor),
+                crate::ui::nav::Section::Exported => nav_request::open_editor(Dest::Exported),
+                crate::ui::nav::Section::Settings => {}
+            },
+            Action::StartRecorder => crate::app::mode::Mode::Tray { background: false }.launch(),
+            Action::ToggleRecording => {
+                self.cfg.enabled = !self.cfg.enabled;
+            }
+            Action::Update => {
+                if let Some((v, _)) = self.update.clone() {
+                    self.ask_update(&v);
+                }
+            }
+            Action::OpenClipsFolder => crate::ui_kit::window::open_folder(&self.cfg.output_dir),
+            Action::Quit => self.confirm_quit = true,
+        }
+    }
+
     pub(super) fn save_ui(&mut self, ctx: &egui::Context) {
         appearance::save(&self.ui);
         self.ui_saved = self.ui.clone();
@@ -357,6 +382,7 @@ impl SettingsApp {
             return;
         }
         if ev.app {
+            let _ = crate::app::nav_request::take(Window::Settings);
             self.main_running = find_tray().is_some();
             self.recorder = status::load();
             // La grabadora escribe update.json cuando encuentra una versión nueva: el botón aparece al toque,
@@ -602,17 +628,22 @@ impl eframe::App for SettingsApp {
         self.page_anim.set_target(1.0);
         let page_p = crate::ui::motion::smoothstep(self.page_anim.update(crate::ui::motion::frame_dt(ctx)).clamp(0.0, 1.0));
 
-        egui::SidePanel::left("nav")
-            .exact_width(SIDEBAR_WIDTH)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::none().inner_margin(Margin::same(OUTER_MARGIN)))
-            .show(ctx, |ui| {
-                crate::ui::widgets::glass_card(ui, |ui| self.nav(ui));
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().inner_margin(Margin::same(OUTER_MARGIN)))
-            .show(ctx, |ui| {
+        let nav_actions = {
+            let update_error = self.update_status.lock().unwrap().as_ref().and_then(|r| r.as_ref().err().cloned());
+            let state = crate::ui::nav::State {
+                active: crate::ui::nav::Section::Settings,
+                main_running: self.main_running,
+                recording_enabled: self.cfg.enabled,
+                cfg: &self.cfg,
+                recorder: &self.recorder,
+                update: self.update.clone(),
+                update_busy: self.update_busy(),
+                update_error,
+            };
+            crate::ui::nav::side_panel(ctx, &state)
+        };
+        crate::ui::nav::central_panel(ctx, |ui| {
+            crate::ui_kit::theme::content_panel(ui, |ui| {
                 let side_nav = ui.available_width() >= SUBNAV_SIDE_MIN;
                 if side_nav {
                     // El bloque subnavegación + página se centra entero cuando sobra ancho (1920).
@@ -658,6 +689,10 @@ impl eframe::App for SettingsApp {
                         });
                 }
             });
+        });
+        for action in nav_actions {
+            self.handle_nav(action);
+        }
 
         if self.cfg != self.prev {
             self.prev = self.cfg.clone();

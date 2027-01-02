@@ -5,8 +5,10 @@ use std::sync::atomic::Ordering;
 use eframe::egui::{self, Align, Layout, Margin, RichText, Sense, Vec2};
 
 use crate::app::keys::hotkey_name;
-use crate::app::mode::{find_tray, Mode};
+use crate::app::mode::{find_tray, post_tray, Window, WM_ACTION};
 use crate::app::status::{self, LiveState};
+use crate::app::update;
+use crate::config::GlobalAction;
 use crate::i18n::{tr, trf};
 use crate::ui_kit::theme::*;
 
@@ -40,13 +42,6 @@ impl View {
         }
     }
 
-    fn labels() -> [(View, &'static str); 3] {
-        [
-            (View::Library, tr!("Biblioteca", "Library", "Biblioteca")),
-            (View::Edit, tr!("Editar", "Edit", "Editar")),
-            (View::Outbox, tr!("Salida", "Outbox", "Saída")),
-        ]
-    }
 }
 
 pub fn initial_view(has_open_file: bool, session_has_content: bool) -> View {
@@ -72,6 +67,16 @@ impl EditorApp {
             self.reload_ui();
             self.main_running = find_tray().is_some();
             self.recorder = status::load();
+            if !self.updating {
+                self.update = update::available();
+            }
+            if let Some(dest) = crate::app::nav_request::take(Window::Editor) {
+                if self.modal_open() || self.fullscreen.is_some() {
+                    crate::log::log("navegación: pedido descartado (hay un modal abierto)");
+                } else {
+                    self.apply_nav_dest(dest);
+                }
+            }
         }
         if ev.clips || self.cfg.output_dir != prev_dir {
             self.request_scan();
@@ -82,19 +87,63 @@ impl EditorApp {
         if self.view == View::Edit && v != View::Edit && self.playing {
             self.toggle_play();
         }
+        if self.view != v {
+            self.style_popup = false;
+        }
         self.view = v;
     }
 
-    fn modal_open(&self) -> bool {
+    pub(super) fn modal_open(&self) -> bool {
         self.export_dlg.is_some()
             || self.crop.is_some()
             || self.confirm_close
+            || self.confirm_update.is_some()
+            || self.confirm_quit
             || self.library_dialog_open()
             || self.help.is_some()
     }
 
-    /// Barra superior glass: todos los controles comparten la misma altura y línea central.
-    pub(super) fn shell_bar(&mut self, ui: &mut egui::Ui) {
+    fn recorder_live(&self) -> LiveState {
+        status::live(self.main_running, self.cfg.enabled, &self.recorder)
+    }
+
+    fn style_button(&mut self, ui: &mut egui::Ui, width: f32) {
+        let style_tip = tr!(
+            "Apariencia: tema, acabado y color de la interfaz.",
+            "Appearance: theme, finish and interface color.",
+            "Aparência: tema, acabamento e cor da interface."
+        );
+        let kind = if self.style_popup { Kind::Selected } else { Kind::Secondary };
+        if crate::ui::widgets::glass_button(ui, None, tr!("Estilo", "Style", "Estilo"), kind, egui::vec2(width, CONTROL_HEIGHT))
+            .on_hover_text(style_tip)
+            .clicked()
+        {
+            self.style_popup = !self.style_popup;
+        }
+    }
+
+    /// Cabecera de Mis clips y Exportados (sobre el panel de contenido): píldora de estado,
+    /// "Guardar clip [tecla]" y los accesos de apariencia y ajustes del editor.
+    pub(super) fn editor_header(&mut self, ui: &mut egui::Ui) {
+        let screen_w = ui.ctx().screen_rect().width();
+        let compact = screen_w < 880.0;
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(egui::vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(14.0);
+            self.recorder_pill(ui, compact);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let kind = if self.recorder_live() == LiveState::Closed { Kind::Secondary } else { Kind::Primary };
+                self.save_clip_button(ui, kind, false);
+                self.gear_menu(ui);
+                self.style_button(ui, 88.0);
+                ui.add_space(8.0);
+            });
+        });
+    }
+
+    /// Barra superior de Editar: sin barra lateral, "← Mis clips", herramientas y Exportar como único primario.
+    pub(super) fn edit_bar(&mut self, ui: &mut egui::Ui) {
         let screen_w = ui.ctx().screen_rect().width();
         let tight_bar = screen_w <= 1100.0;
         let narrow_bar = screen_w <= 880.0;
@@ -105,12 +154,8 @@ impl EditorApp {
         {
             let p = ui.painter();
             p.rect_filled(bar_rect, rad, tok.panel_fill);
-            // Un solo stroke fino y translúcido en glass; sin líneas especulares duras arriba/abajo.
             p.rect_stroke(bar_rect.shrink(tok.border_width * 0.5), rad, egui::Stroke::new(tok.border_width, if brutal { tok.panel_stroke_bottom } else { tok.panel_stroke_top }));
         }
-        // El contenido de la barra va embebido con el margen exterior uniforme: el logo queda
-        // centrado verticalmente en una caja fija de 26×26, sin tocar los bordes ni las pills.
-        // El grupo derecho lleva un poco más de aire para que Exportar/engranaje/Estilo no queden apretados.
         const RIGHT_EXTRA_PAD: f32 = 6.0;
         let inner = egui::Rect::from_min_max(
             egui::pos2(bar_rect.left() + OUTER_MARGIN, bar_rect.top()),
@@ -119,80 +164,106 @@ impl EditorApp {
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut row;
         ui.spacing_mut().item_spacing.x = 0.0;
-        app_mark(ui, 26.0);
-        ui.add_space(if narrow_bar { 8.0 } else { 10.0 });
-        let opts: Vec<(View, &str)> = View::labels().to_vec();
-        let tabs_w = if narrow_bar { 228.0 } else if tight_bar { 268.0 } else { 306.0 };
-        ui.allocate_ui_with_layout(egui::vec2(tabs_w, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
-            let mut v = self.view;
-            if crate::ui::widgets::animated_segmented_control(ui, &mut v, &opts) {
-                self.set_view(v);
+        let back_label = tr!("Mis clips", "My clips", "Meus clipes");
+        let back_tip = tr!("Volver a Mis clips", "Back to My clips", "Voltar para Meus clipes");
+        if icon_button(ui, Glyph::Back, back_label, Kind::Ghost, Vec2::ZERO).on_hover_text(back_tip).clicked() {
+            self.set_view(View::Library);
+        }
+        ui.add_space(if narrow_bar { 4.0 } else { 8.0 });
+        ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
+            let tip = format!("{} ({})", tr!("Deshacer", "Undo", "Desfazer"), shortcuts::short(&self.prefs.keys, Act::Undo));
+            if icon_only_button(ui, Glyph::Undo, Kind::Ghost, &tip).clicked() {
+                self.undo();
             }
         });
-        ui.add_space(if narrow_bar { 8.0 } else { 12.0 });
-        self.recorder_pill(ui, tight_bar);
-        if self.view == View::Edit {
-            ui.add_space(if narrow_bar { 6.0 } else { 12.0 });
-            ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                let tip = format!("{} ({})", tr!("Deshacer", "Undo", "Desfazer"), shortcuts::short(&self.prefs.keys, Act::Undo));
-                if icon_only_button(ui, Glyph::Undo, Kind::Ghost, &tip).clicked() {
-                    self.undo();
-                }
-            });
-            ui.add_space(if narrow_bar { 2.0 } else { 4.0 });
-            ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                let tip = format!("{} ({})", tr!("Rehacer", "Redo", "Refazer"), shortcuts::short(&self.prefs.keys, Act::Redo));
-                if icon_only_button(ui, Glyph::Redo, Kind::Ghost, &tip).clicked() {
-                    self.redo();
-                }
-            });
-            ui.add_space(if narrow_bar { 2.0 } else { 4.0 });
-            ui.add_enabled_ui(!self.is_blank(), |ui| {
-                let tip = format!(
-                    "{} ({})",
-                    tr!("Vaciar la línea de tiempo para empezar otra (se puede deshacer)", "Clear the timeline to start another one (can be undone)", "Esvaziar a linha do tempo para começar outra (dá para desfazer)"),
-                    shortcuts::short(&self.prefs.keys, Act::NewEdit)
-                );
-                if tight_bar {
-                    if icon_only_button(ui, Glyph::Plus, Kind::Ghost, &tip).clicked() {
-                        self.new_edit();
-                    }
-                } else if button(ui, tr!("Nueva edición", "New edit", "Nova edição"), Kind::Ghost).on_hover_text(tip).clicked() {
+        ui.add_space(2.0);
+        ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
+            let tip = format!("{} ({})", tr!("Rehacer", "Redo", "Refazer"), shortcuts::short(&self.prefs.keys, Act::Redo));
+            if icon_only_button(ui, Glyph::Redo, Kind::Ghost, &tip).clicked() {
+                self.redo();
+            }
+        });
+        ui.add_space(2.0);
+        ui.add_enabled_ui(!self.is_blank(), |ui| {
+            let tip = format!(
+                "{} ({})",
+                tr!("Vaciar la línea de tiempo para empezar otra (se puede deshacer)", "Clear the timeline to start another one (can be undone)", "Esvaziar a linha do tempo para começar outra (dá para desfazer)"),
+                shortcuts::short(&self.prefs.keys, Act::NewEdit)
+            );
+            if tight_bar {
+                if icon_only_button(ui, Glyph::Plus, Kind::Ghost, &tip).clicked() {
                     self.new_edit();
                 }
-            });
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = if narrow_bar { 6.0 } else { 8.0 };
-            let style_tip = tr!(
-                "Apariencia: tema, acabado y color de la interfaz.",
-                "Appearance: theme, finish and interface color.",
-                "Aparência: tema, acabamento e cor da interface."
-            );
-            let kind = if self.style_popup { Kind::Selected } else { Kind::Secondary };
-            if crate::ui::widgets::glass_button(ui, None, tr!("Estilo", "Style", "Estilo"), kind, egui::vec2(if narrow_bar { 86.0 } else { 96.0 }, CONTROL_HEIGHT))
-                .on_hover_text(style_tip)
-                .clicked()
-            {
-                self.style_popup = !self.style_popup;
-            }
-            self.gear_menu(ui);
-            if self.view == View::Edit {
-                let enabled = !self.is_empty();
-                let export_tip = tr!("Exportar video", "Export video", "Exportar vídeo");
-                let r = if tight_bar {
-                    ui.add_enabled_ui(enabled, |ui| icon_only_button(ui, Glyph::Export, Kind::Secondary, export_tip)).inner
-                } else {
-                    ui.add_enabled_ui(enabled, |ui| icon_button(ui, Glyph::Export, export_tip, Kind::Secondary, egui::vec2(148.0, CONTROL_HEIGHT))).inner
-                };
-                if r.clicked() {
-                    self.export();
-                }
-                if !enabled {
-                    r.on_disabled_hover_text(tr!("Agregá al menos un clip a la línea de tiempo", "Add at least one clip to the timeline", "Adicione pelo menos um clipe à linha do tempo"));
-                }
+            } else if button(ui, tr!("Nueva edición", "New edit", "Nova edição"), Kind::Ghost).on_hover_text(tip).clicked() {
+                self.new_edit();
             }
         });
+        ui.add_space(if narrow_bar { 5.0 } else { 10.0 });
+        self.recorder_pill(ui, tight_bar);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = if narrow_bar { 6.0 } else { 8.0 };
+            let enabled = !self.is_empty();
+            let export_label = tr!("Exportar", "Export", "Exportar");
+            let export_tip = tr!("Exportar video", "Export video", "Exportar vídeo");
+            let r = if tight_bar {
+                ui.add_enabled_ui(enabled, |ui| icon_only_button(ui, Glyph::Export, Kind::Primary, export_tip)).inner
+            } else {
+                ui.add_enabled_ui(enabled, |ui| icon_button(ui, Glyph::Export, export_label, Kind::Primary, egui::vec2(118.0, CONTROL_HEIGHT))).inner
+            };
+            if r.clicked() {
+                self.export();
+            }
+            if !enabled {
+                r.on_disabled_hover_text(tr!("Agregá al menos un clip a la línea de tiempo", "Add at least one clip to the timeline", "Adicione pelo menos um clipe à linha do tempo"));
+            } else {
+                r.on_hover_text(export_tip);
+            }
+            self.save_clip_button(ui, Kind::Secondary, tight_bar);
+            self.gear_menu(ui);
+            self.style_button(ui, if narrow_bar { 86.0 } else { 96.0 });
+        });
+    }
+
+    /// "Guardar clip [tecla]": pide a la bandeja (otro proceso) que guarde como el atajo.
+    /// Deshabilitado con su motivo si la grabadora está cerrada o en pausa.
+    fn save_clip_button(&self, ui: &mut egui::Ui, preferred: Kind, compact: bool) -> egui::Response {
+        let (enabled, why) = match self.recorder_live() {
+            LiveState::Closed => (
+                false,
+                tr!(
+                    "Iniciá la grabadora para guardar clips.",
+                    "Start the recorder to save clips.",
+                    "Inicie o gravador para salvar clipes."
+                ),
+            ),
+            LiveState::Paused => (
+                false,
+                tr!(
+                    "La grabadora está en pausa. Reanudala para guardar clips.",
+                    "The recorder is paused. Resume it to save clips.",
+                    "O gravador está pausado. Retome-o para salvar clipes."
+                ),
+            ),
+            _ => (true, ""),
+        };
+        let key = hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods);
+        let label = tr!("Guardar clip", "Save clip", "Salvar clipe");
+        let tip = if enabled { format!("{label} ({key})") } else { why.to_string() };
+        let resp = if compact {
+            if enabled {
+                icon_only_button(ui, Glyph::Save, preferred, &tip)
+            } else {
+                ui.add_enabled_ui(false, |ui| icon_only_button(ui, Glyph::Save, preferred, &tip)).inner
+            }
+        } else if enabled && preferred == Kind::Primary {
+            primary_key_button(ui, Some(Glyph::Save), label, &key)
+        } else {
+            key_button(ui, Some(Glyph::Save), label, Some(&key), preferred, enabled)
+        };
+        if enabled && resp.clicked() {
+            post_tray(WM_ACTION, GlobalAction::SaveClip.id() as usize);
+        }
+        resp.on_hover_text(&tip).on_disabled_hover_text(&tip)
     }
 
     fn recorder_pill(&self, ui: &mut egui::Ui, compact: bool) -> egui::Response {
@@ -335,7 +406,7 @@ impl EditorApp {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                         let w = ui.available_width();
                         if button_sized(ui, tr!("Ajustes de ClipEz", "ClipEz settings", "Ajustes do ClipEz"), Kind::Secondary, egui::vec2(w, 0.0)).clicked() {
-                            Mode::Settings.launch();
+                            crate::app::nav_request::open_settings();
                             close = true;
                         }
                         if button_sized(ui, tr!("Atajos y ayuda", "Shortcuts and help", "Atalhos e ajuda"), Kind::Secondary, egui::vec2(w, 0.0)).clicked() {

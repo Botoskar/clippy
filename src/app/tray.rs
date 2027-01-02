@@ -18,7 +18,7 @@ use super::autostart;
 use super::hotkeys::{HotkeyEvent, Hotkeys};
 use super::keys::hotkey_name;
 use super::status::{self, Status};
-use super::mode::{tray_class, tray_mutex, tray_running, Mode, Window, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE, WM_VERSION};
+use super::mode::{tray_class, tray_mutex, tray_running, Mode, Window, WM_ACTION, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE, WM_VERSION};
 use super::update;
 use crate::config::{self, Config, GlobalAction};
 use crate::easter::{self, Event as EasterEvent};
@@ -444,11 +444,19 @@ fn set_wstr(dst: &mut [u16], s: &str) {
 }
 
 fn open_settings() {
-    Mode::Settings.launch();
+    super::nav_request::open_settings();
 }
 
 fn open_editor() {
     Mode::Editor(None).launch();
+}
+
+/// La bandeja solo acepta `SaveClip` por `WM_ACTION`; cualquier otro id se ignora.
+fn accepted_action(wp: usize) -> Option<GlobalAction> {
+    match GlobalAction::from_id(wp as i32) {
+        Some(GlobalAction::SaveClip) => Some(GlobalAction::SaveClip),
+        _ => None,
+    }
 }
 
 fn show_menu(hwnd: HWND) {
@@ -623,6 +631,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_ACTION => {
+            if let Some(action) = accepted_action(wp.0) {
+                run_action(action);
+            }
+            LRESULT(0)
+        }
         // wparam 0: se canceló el apagado de Windows, así que se sigue grabando.
         WM_ENDSESSION if wp.0 == 0 => LRESULT(0),
         WM_CLOSE | WM_ENDSESSION => {
@@ -643,5 +657,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wm_action_only_accepts_save_clip() {
+        assert_eq!(accepted_action(GlobalAction::SaveClip.id() as usize), Some(GlobalAction::SaveClip));
+        assert_eq!(accepted_action(GlobalAction::ToggleRecording.id() as usize), None);
+        assert_eq!(accepted_action(GlobalAction::OpenEditor.id() as usize), None);
+        assert_eq!(accepted_action(GlobalAction::OpenFolder.id() as usize), None);
+        assert_eq!(accepted_action(0), None);
+        assert_eq!(accepted_action(99), None);
+        assert_eq!(accepted_action(usize::MAX), None);
     }
 }

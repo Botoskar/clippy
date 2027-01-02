@@ -664,6 +664,31 @@ impl SettingsApp {
                     self.save_ui(ui.ctx());
                 }
             });
+            // Fila de swatches en vivo, igual que la del popup Estilo del editor.
+            // Si la ventana queda angosta, el margen izquierdo se achica para que entren los seis.
+            let n = crate::ui::theme::ColorSkin::ALL.len() as f32;
+            let swatches_w = n * crate::ui::widgets::SKIN_SWATCH + (n - 1.0) * 8.0;
+            let indent = (LABEL_W + COLUMN_GAP).min((ui.available_width() - swatches_w).max(0.0));
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let dark = crate::ui::theme::active_dark();
+                for s in crate::ui::theme::ColorSkin::ALL {
+                    if crate::ui::widgets::skin_swatch(ui, s, dark, s == self.ui.color_skin).on_hover_text(s.label()).clicked() && self.ui.color_skin != s {
+                        self.ui.color_skin = s;
+                        self.save_ui(ui.ctx());
+                    }
+                }
+            });
+            hint(
+                ui,
+                LABEL_W + COLUMN_GAP,
+                tr!(
+                    "Ónix, Perla y Aurora usan negro con degradado en Oscuro y blanco con degradado en Claro.",
+                    "Onyx, Pearl and Aurora use black with a gradient in Dark and white with a gradient in Light.",
+                    "Ônix, Pérola e Aurora usam preto com degradê no Escuro e branco com degradê no Claro."
+                ),
+            );
             hint(
                 ui,
                 LABEL_W + COLUMN_GAP,

@@ -305,10 +305,13 @@ fn slider_impl(ui: &mut Ui, value: &mut f32, min: f32, max: f32, suffix: &str) -
     resp
 }
 
+/// Lado del círculo de cada swatch de skin (compartido con la fila de Ajustes).
+pub const SKIN_SWATCH: f32 = 26.0;
+
 /// Fila de swatches para vista previa de skins (usada en Apariencia y selector rápido).
 pub fn skin_swatch(ui: &mut Ui, skin: ColorSkin, dark: bool, selected: bool) -> Response {
     let t = tok();
-    let size = 26.0;
+    let size = SKIN_SWATCH;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if ui.is_rect_visible(rect) {
         let (c1, c2) = skin.swatch(dark);

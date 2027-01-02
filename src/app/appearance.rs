@@ -202,16 +202,36 @@ mod tests {
   fn ui_json_roundtrip_uses_test_app_dir() {
     let p = ui_path();
     let _ = fs::remove_file(&p);
-    let prefs = UiPrefs {
-      theme: ThemeMode::Light,
-      reduce_animations: true,
-      surface_finish: crate::ui::theme::SurfaceFinish::Obsidian,
-      color_skin: crate::ui::theme::ColorSkin::Oxid,
-    };
-    save(&prefs);
-    assert!(p.starts_with(std::env::temp_dir()));
-    assert_eq!(load(), prefs);
+    // Todos los skins (los tres nuevos incluidos) hacen roundtrip por ui.json.
+    for (i, skin) in crate::ui::theme::ColorSkin::ALL.into_iter().enumerate() {
+      let prefs = UiPrefs {
+        theme: if i % 2 == 0 { ThemeMode::Light } else { ThemeMode::Dark },
+        reduce_animations: i % 2 == 0,
+        surface_finish: crate::ui::theme::SurfaceFinish::Obsidian,
+        color_skin: skin,
+      };
+      save(&prefs);
+      assert!(p.starts_with(std::env::temp_dir()));
+      assert_eq!(load(), prefs, "roundtrip de {skin:?}");
+    }
     let _ = fs::remove_file(&p);
+  }
+
+  #[test]
+  fn legacy_ui_json_keeps_loading_old_skin_names() {
+    // Un ui.json de antes (solo skins viejos en snake_case) sigue cargando igual.
+    let old: UiPrefs = serde_json::from_str(r#"{"theme":"light","reduce_animations":false,"surface_finish":"obsidian","color_skin":"oxid"}"#).unwrap();
+    assert_eq!(old.color_skin, crate::ui::theme::ColorSkin::Oxid);
+    assert_eq!(old.surface_finish, crate::ui::theme::SurfaceFinish::Obsidian);
+    assert_eq!(old.theme, ThemeMode::Light);
+    let ruby: UiPrefs = serde_json::from_str(r#"{"color_skin":"ruby"}"#).unwrap();
+    assert_eq!(ruby.color_skin, crate::ui::theme::ColorSkin::Ruby);
+    // Y los skins nuevos se leen por su nombre.
+    for (name, skin) in [("onyx", crate::ui::theme::ColorSkin::Onyx), ("pearl", crate::ui::theme::ColorSkin::Pearl), ("aurora", crate::ui::theme::ColorSkin::Aurora)] {
+      let p: UiPrefs = serde_json::from_str(&format!(r#"{{"color_skin":"{name}"}}"#)).unwrap();
+      assert_eq!(p.color_skin, skin);
+      assert_eq!(p.surface_finish, crate::ui::theme::SurfaceFinish::Liquid);
+    }
   }
 
   #[test]

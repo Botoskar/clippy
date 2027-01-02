@@ -56,6 +56,12 @@ pub enum ColorSkin {
     Ruby,
     /// Acento cobre oxidado / ámbar.
     Oxid,
+    /// Negro con degradado a violeta y acento violeta.
+    Onyx,
+    /// Blanco con degradado a celeste y acento celeste.
+    Pearl,
+    /// Verde azulado con degradado y acento turquesa.
+    Aurora,
 }
 
 impl SurfaceFinish {
@@ -85,13 +91,16 @@ impl SurfaceFinish {
 }
 
 impl ColorSkin {
-    pub const ALL: [ColorSkin; 3] = [ColorSkin::Default, ColorSkin::Ruby, ColorSkin::Oxid];
+    pub const ALL: [ColorSkin; 6] = [ColorSkin::Default, ColorSkin::Ruby, ColorSkin::Oxid, ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora];
 
     pub fn label(self) -> &'static str {
         match self {
             ColorSkin::Default => crate::i18n::tr!("Neutro", "Default", "Neutro"),
             ColorSkin::Ruby => "Ruby",
             ColorSkin::Oxid => "Oxid",
+            ColorSkin::Onyx => crate::i18n::tr!("Ónix", "Onyx", "Ônix"),
+            ColorSkin::Pearl => crate::i18n::tr!("Perla", "Pearl", "Pérola"),
+            ColorSkin::Aurora => "Aurora",
         }
     }
 
@@ -103,6 +112,9 @@ impl ColorSkin {
             ColorSkin::Default => rgb((124, 92, 255)),
             ColorSkin::Ruby => rgb((255, 140, 160)),
             ColorSkin::Oxid => rgb((255, 196, 120)),
+            ColorSkin::Onyx => rgb((99, 102, 241)),
+            ColorSkin::Pearl => rgb((165, 180, 252)),
+            ColorSkin::Aurora => rgb((139, 92, 246)),
         };
         (accent, if dark { secondary } else { mix(secondary, rgb((20, 20, 24)), 0.25) })
     }
@@ -135,7 +147,41 @@ fn skin_colors(skin: ColorSkin, dark: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
         (ColorSkin::Ruby, false) => ((250, 240, 244), (190, 24, 63)),
         (ColorSkin::Oxid, true) => ((16, 11, 7), (238, 142, 75)),
         (ColorSkin::Oxid, false) => ((250, 243, 235), (176, 78, 25)),
+        (ColorSkin::Onyx, true) => ((6, 6, 9), (167, 139, 250)),
+        (ColorSkin::Onyx, false) => ((250, 250, 252), (109, 40, 217)),
+        (ColorSkin::Pearl, true) => ((5, 7, 11), (125, 196, 245)),
+        (ColorSkin::Pearl, false) => ((248, 251, 255), (3, 105, 161)),
+        (ColorSkin::Aurora, true) => ((4, 8, 9), (45, 212, 191)),
+        (ColorSkin::Aurora, false) => ((247, 252, 251), (15, 118, 110)),
     }
+}
+
+/// Degradado de fondo de las skins nuevas (inicio arriba a la izquierda, fin abajo a la derecha):
+/// negro con degradado en oscuro y blanco con degradado en claro. Las skins clásicas no tienen (`None`).
+pub fn skin_gradient(skin: ColorSkin, dark: bool) -> Option<([u32; 3], [u32; 3])> {
+    let (a, b) = match (skin, dark) {
+        (ColorSkin::Onyx, true) => ([0, 0, 0], [38, 30, 58]),
+        (ColorSkin::Onyx, false) => ([255, 255, 255], [222, 218, 238]),
+        (ColorSkin::Pearl, true) => ([0, 0, 0], [18, 36, 58]),
+        (ColorSkin::Pearl, false) => ([255, 255, 255], [206, 222, 244]),
+        (ColorSkin::Aurora, true) => ([0, 0, 0], [8, 44, 46]),
+        (ColorSkin::Aurora, false) => ([255, 255, 255], [204, 236, 231]),
+        _ => return None,
+    };
+    Some((a, b))
+}
+
+fn rgb3(c: [u32; 3]) -> Color32 {
+    Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)
+}
+
+/// Color premultiplicado en gamma (sRGB), como lo espera `Color32`.
+/// `from_rgba_unmultiplied` premultiplica en lineal: en tema claro los paneles blanquecinos
+/// se saturaban a blanco puro y se perdía el tinte y el degradado de atrás.
+fn rgba_premul_gamma(c: (u8, u8, u8), a: u8) -> Color32 {
+    let af = a as f32 / 255.0;
+    let m = |v: u8| (v as f32 * af).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_premultiplied(m(c.0), m(c.1), m(c.2), a)
 }
 
 /// Todos los tokens visuales derivados de (modo, skin, acabado).
@@ -163,7 +209,6 @@ pub struct ThemeTokens {
 
     pub accent: Color32,
     pub accent_hover: Color32,
-    pub accent_glow: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
     pub success: Color32,
@@ -256,10 +301,22 @@ impl ThemeTokens {
                 }
             };
 
-        let panel_fill = rgba(panel_rgb, panel_alpha);
-        let panel_elevated_fill = rgba(mix(rgb(panel_rgb), white, 0.07).to_tuple(), panel_alpha.saturating_add(12));
-
-        let overlay_fill = rgba(mix(rgb(panel_rgb), white, 0.07).to_tuple(), panel_alpha.max(250));
+        // En oscuro, `rgba()` (unmultiplied) funciona bien. En claro premultiplicamos en gamma y
+        // subimos el alfa mínimo de los paneles glass: así no se saturan a blanco y se ve el degradado.
+        let elevated_rgb = mix(rgb(panel_rgb), white, 0.07).to_tuple();
+        let (panel_fill, panel_elevated_fill, overlay_fill) = if dark {
+            (
+                rgba(panel_rgb, panel_alpha),
+                rgba(elevated_rgb, panel_alpha.saturating_add(12)),
+                rgba(elevated_rgb, panel_alpha.max(250)),
+            )
+        } else {
+            (
+                rgba_premul_gamma(panel_rgb, panel_alpha.max(244)),
+                rgba_premul_gamma(elevated_rgb, panel_alpha.saturating_add(12).max(250)),
+                rgba_premul_gamma(elevated_rgb, panel_alpha.max(250)),
+            )
+        };
 
         // Bordes suaves y translúcidos para los acabados glass: sin filos blancos ni líneas negras.
         // Brutalist conserva su borde duro y esquinas rectas.
@@ -278,7 +335,6 @@ impl ThemeTokens {
         };
 
         let accent_hover = mix(accent, if dark { white } else { black }, if dark { 0.18 } else { 0.14 });
-        let accent_glow = with_alpha(accent, if dark { 0.40 } else { 0.28 });
         let on_accent = if dark { rgb((12, 12, 18)) } else { rgb((255, 255, 255)) };
 
         let text_primary = text_color(dark, 0);
@@ -307,6 +363,9 @@ impl ThemeTokens {
                     ColorSkin::Default => rgb((124, 92, 255)),
                     ColorSkin::Ruby => rgb((255, 128, 190)),
                     ColorSkin::Oxid => rgb((255, 196, 110)),
+                    ColorSkin::Onyx => rgb((99, 102, 241)),
+                    ColorSkin::Pearl => rgb((165, 180, 252)),
+                    ColorSkin::Aurora => rgb((139, 92, 246)),
                 };
                 let third = rgb((45, 212, 191));
                 if dark {
@@ -320,6 +379,9 @@ impl ThemeTokens {
                     ColorSkin::Default => rgb((82, 130, 255)),
                     ColorSkin::Ruby => rgb((255, 110, 150)),
                     ColorSkin::Oxid => rgb((255, 170, 90)),
+                    ColorSkin::Onyx => rgb((99, 102, 241)),
+                    ColorSkin::Pearl => rgb((165, 180, 252)),
+                    ColorSkin::Aurora => rgb((139, 92, 246)),
                 };
                 if dark {
                     [with_alpha(accent, 0.22), with_alpha(second, 0.14), with_alpha(white, 0.05)]
@@ -334,6 +396,24 @@ impl ThemeTokens {
                     [with_alpha(accent, 0.08), with_alpha(accent, 0.04), with_alpha(white, 0.0)]
                 }
             }
+        };
+        // Las skins con degradado llevan los orbes más tenues para que el fondo no se lave.
+        // Aurora en oscuro tiene un acento muy luminoso y, sobre el extremo claro del degradado
+        // (#082C2E) con el panel Liquid, el texto atenuado sobre controles quedaba en 4.0 justo:
+        // con 0.08 quedan 4.06 de mínimo (el resto de las combinaciones, 4.09 o más).
+        let orb_factor = match (skin_gradient(skin, dark).is_some(), skin, dark) {
+            (false, _, _) => 1.0,
+            (true, ColorSkin::Aurora, true) => 0.08,
+            (true, _, true) => 0.22,
+            (true, _, false) => 0.30,
+        };
+        let orbs = if orb_factor < 1.0 {
+            orbs.map(|c| {
+                let [r, g, b, a] = c.to_srgba_unmultiplied();
+                with_alpha(rgb((r, g, b)), a as f32 / 255.0 * orb_factor)
+            })
+        } else {
+            orbs
         };
 
         let control_fill = match finish {
@@ -378,7 +458,6 @@ impl ThemeTokens {
             text_muted,
             accent,
             accent_hover,
-            accent_glow,
             on_accent,
             danger,
             success,
@@ -528,6 +607,8 @@ fn cached_ambient_mesh(key: AmbientKey, t: &ThemeTokens, rect: Rect) -> Mesh {
     match cache.as_mut() {
         Some((cached_key, mesh)) if *cached_key == key => mesh.clone(),
         _ => {
+            #[cfg(test)]
+            AMBIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mesh = build_ambient_mesh(t, rect);
             *cache = Some((key, mesh.clone()));
             mesh
@@ -546,6 +627,8 @@ fn rect_min_size(rect: Rect) -> [u32; 4] {
     [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()]
 }
 
+/// Cuántas veces se construyó el mesh en un cache miss (solo tests; las llamadas directas a
+/// `build_ambient_mesh` no lo mueven, así los tests de contraste no corren al de la caché).
 #[cfg(test)]
 static AMBIENT_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -554,10 +637,19 @@ fn ambient_cache() -> &'static RwLock<Option<(AmbientKey, Mesh)>> {
     CACHE.get_or_init(|| RwLock::new(None))
 }
 
+/// Color base del fondo ambiental en (u, v) normalizados: el degradado de las skins nuevas
+/// (smoothstep de 0.35u + 0.65v) o el canvas liso de siempre. Brutalist queda siempre plano.
+fn ambient_base(t: &ThemeTokens, u: f32, v: f32) -> Color32 {
+    let gradient = if t.finish == SurfaceFinish::Brutalist { None } else { skin_gradient(t.skin, t.dark) };
+    let Some((a, b)) = gradient else {
+        return t.bg_canvas;
+    };
+    let k = (0.35 * u + 0.65 * v).clamp(0.0, 1.0);
+    mix(rgb3(a), rgb3(b), k * k * (3.0 - 2.0 * k))
+}
+
 /// Construye el mesh del fondo ambiental (28×16 vértices con gaussianas por orbe).
 fn build_ambient_mesh(t: &ThemeTokens, rect: Rect) -> Mesh {
-    #[cfg(test)]
-    AMBIENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Centros y radios (fracciones del viewport) de los tres orbes.
     let spec = [
         (0.16, 0.12, 0.62),
@@ -572,7 +664,7 @@ fn build_ambient_mesh(t: &ThemeTokens, rect: Rect) -> Mesh {
         for i in 0..=COLS {
             let u = i as f32 / COLS as f32;
             let pos = Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height());
-            let mut col = t.bg_canvas;
+            let mut col = ambient_base(t, u, v);
             for (k, &(cx, cy, rad)) in spec.iter().enumerate() {
                 let dx = (u - cx) / rad;
                 let dy = (v - cy) / rad;
@@ -718,6 +810,119 @@ mod tests {
         assert_eq!(serde_json::to_string(&ColorSkin::Oxid).unwrap(), "\"oxid\"");
         assert_eq!(SurfaceFinish::default(), SurfaceFinish::Liquid);
         assert_eq!(ColorSkin::default(), ColorSkin::Default);
+    }
+
+    #[test]
+    fn new_skins_serialize_and_roundtrip() {
+        for (skin, name) in [(ColorSkin::Onyx, "onyx"), (ColorSkin::Pearl, "pearl"), (ColorSkin::Aurora, "aurora")] {
+            assert_eq!(serde_json::to_string(&skin).unwrap(), format!("\"{name}\""));
+            let back: ColorSkin = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(back, skin);
+        }
+        for skin in ColorSkin::ALL {
+            let json = serde_json::to_string(&skin).unwrap();
+            assert_eq!(serde_json::from_str::<ColorSkin>(&json).unwrap(), skin);
+        }
+        // Los seis skins son distintos y están todos en ALL.
+        let mut names: Vec<String> = ColorSkin::ALL.iter().map(|s| serde_json::to_string(s).unwrap()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), ColorSkin::ALL.len());
+        assert_eq!(ColorSkin::ALL.len(), 6);
+        for skin in ColorSkin::ALL {
+            assert!(!skin.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn new_skins_use_their_own_palette() {
+        // (skin, canvas oscuro, acento oscuro, canvas claro, acento claro)
+        let cases = [
+            (ColorSkin::Onyx, (6, 6, 9), (167, 139, 250), (250, 250, 252), (109, 40, 217)),
+            (ColorSkin::Pearl, (5, 7, 11), (125, 196, 245), (248, 251, 255), (3, 105, 161)),
+            (ColorSkin::Aurora, (4, 8, 9), (45, 212, 191), (247, 252, 251), (15, 118, 110)),
+        ];
+        for (skin, dc, da, lc, la) in cases {
+            let dark = ThemeTokens::new(true, skin, SurfaceFinish::Liquid);
+            let light = ThemeTokens::new(false, skin, SurfaceFinish::Liquid);
+            assert_eq!((dark.bg_canvas.r(), dark.bg_canvas.g(), dark.bg_canvas.b()), dc, "canvas oscuro de {skin:?}");
+            assert_eq!((dark.accent.r(), dark.accent.g(), dark.accent.b()), da, "acento oscuro de {skin:?}");
+            assert_eq!((light.bg_canvas.r(), light.bg_canvas.g(), light.bg_canvas.b()), lc, "canvas claro de {skin:?}");
+            assert_eq!((light.accent.r(), light.accent.g(), light.accent.b()), la, "acento claro de {skin:?}");
+            assert_ne!(skin.swatch(true), skin.swatch(false), "swatch de {skin:?}");
+        }
+    }
+
+    #[test]
+    fn gradient_base_only_for_new_skins_and_flat_on_brutalist() {
+        for dark in [true, false] {
+            for skin in ColorSkin::ALL {
+                let new = matches!(skin, ColorSkin::Onyx | ColorSkin::Pearl | ColorSkin::Aurora);
+                assert_eq!(skin_gradient(skin, dark).is_some(), new, "degradado de {skin:?}/dark={dark}");
+                let liquid = ThemeTokens::new(dark, skin, SurfaceFinish::Liquid);
+                if let Some((a, b)) = skin_gradient(skin, dark) {
+                    // Las esquinas del degradado son el inicio (arriba-izquierda) y el fin (abajo-derecha);
+                    // el medio pasa por smoothstep(0.5) = 0.5.
+                    assert_eq!(ambient_base(&liquid, 0.0, 0.0), rgb3(a));
+                    assert_eq!(ambient_base(&liquid, 1.0, 1.0), rgb3(b));
+                    assert_eq!(ambient_base(&liquid, 0.5, 0.5), mix(rgb3(a), rgb3(b), 0.5));
+                    // Brutalist mantiene el fondo plano.
+                    let brutal = ThemeTokens::new(dark, skin, SurfaceFinish::Brutalist);
+                    assert_eq!(ambient_base(&brutal, 0.0, 0.0), brutal.bg_canvas);
+                    assert_eq!(ambient_base(&brutal, 1.0, 1.0), brutal.bg_canvas);
+                } else {
+                    // Las skins de siempre no tienen degradado.
+                    assert_eq!(ambient_base(&liquid, 0.0, 0.0), liquid.bg_canvas);
+                    assert_eq!(ambient_base(&liquid, 1.0, 1.0), liquid.bg_canvas);
+                }
+            }
+        }
+        // El mesh real de una skin con degradado usa el degradado (el vértice final difiere del canvas).
+        let t = ThemeTokens::new(true, ColorSkin::Onyx, SurfaceFinish::Classic);
+        let mesh = build_ambient_mesh(&t, Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+        assert_ne!(mesh.vertices.last().unwrap().color, t.bg_canvas);
+        assert!(mesh.vertices.last().unwrap().color.b() > t.bg_canvas.b());
+        // Brutalist: sin orbes ni degradado, todos los vértices son el canvas.
+        let b = ThemeTokens::new(true, ColorSkin::Onyx, SurfaceFinish::Brutalist);
+        let mesh = build_ambient_mesh(&b, Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+        assert!(mesh.vertices.iter().all(|v| v.color == b.bg_canvas));
+    }
+
+    #[test]
+    fn gradient_skins_keep_contrast_over_ambient_mesh() {
+        let over = |c: Color32, bg: Color32| {
+            // Color32 ya viene premultiplicado: se suma lo que el fondo deja pasar.
+            let m = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - c.a() as f32 / 255.0)).min(255.0) as u8;
+            Color32::from_rgb(m(c.r(), bg.r()), m(c.g(), bg.g()), m(c.b(), bg.b()))
+        };
+        let cr = |a: Color32, b: Color32| {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        for dark in [true, false] {
+            for skin in [ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora] {
+                for finish in SurfaceFinish::ALL {
+                    let t = ThemeTokens::new(dark, skin, finish);
+                    let mesh = build_ambient_mesh(&t, rect);
+                    let (mut muted_panel, mut muted_ctrl, mut accent_panel, mut text_ctrl) = (f32::MAX, f32::MAX, f32::MAX, f32::MAX);
+                    for v in &mesh.vertices {
+                        let bg = Color32::from_rgb(v.color.r(), v.color.g(), v.color.b());
+                        let panel = over(t.panel_fill, bg);
+                        let ctrl = over(t.control_fill, panel);
+                        muted_panel = muted_panel.min(cr(t.text_muted, panel));
+                        muted_ctrl = muted_ctrl.min(cr(t.text_muted, ctrl));
+                        accent_panel = accent_panel.min(cr(t.accent, panel));
+                        text_ctrl = text_ctrl.min(cr(t.text_primary, ctrl));
+                    }
+                    let tag = format!("{skin:?}/{finish:?}/dark={dark}");
+                    assert!(muted_panel >= 4.0, "texto atenuado sobre panel: {muted_panel:.2} en {tag}");
+                    assert!(muted_ctrl >= 4.0, "texto atenuado sobre control: {muted_ctrl:.2} en {tag}");
+                    assert!(accent_panel >= 4.0, "acento sobre panel: {accent_panel:.2} en {tag}");
+                    assert!(text_ctrl >= 4.0, "texto principal sobre control: {text_ctrl:.2} en {tag}");
+                }
+            }
+        }
     }
 
     #[test]

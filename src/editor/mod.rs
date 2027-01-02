@@ -824,6 +824,9 @@ impl EditorApp {
         let discord_copy_limit_mb = cfg.discord_limit_mb;
         let imported = library::load_imported();
         let favorites = library::load_favorites();
+        let prefs = Prefs::load();
+        let mut browser = Browser::default();
+        browser.lib_sort = prefs.lib_sort;
         let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), true);
         browser::drag_cursor_hook(&ctx);
         let mut app = Self {
@@ -831,7 +834,7 @@ impl EditorApp {
             ctx,
             _mf: Mf::init(),
             cfg,
-            prefs: Prefs::load(),
+            prefs,
             assets: Vec::new(),
             catalog: Vec::new(),
             catalog_view: None,
@@ -844,7 +847,7 @@ impl EditorApp {
             scan_job: None,
             imported,
             favorites,
-            browser: Browser::default(),
+            browser,
             disk_space: None,
             discord_copy_limit_mb,
             watcher,

@@ -306,6 +306,13 @@ impl EditorApp {
                 t.clips.retain(|p| !gone.contains(&p.path));
             }
         }
+        // Un archivo borrado no conserva la estrella: si un número se reutiliza, no la hereda.
+        let before = self.favorites.len();
+        self.favorites.retain(|p| !gone.contains(p));
+        if self.favorites.len() != before {
+            library::save_favorites(&self.favorites);
+            self.favorites_gen += 1;
+        }
         let pos = self.pos();
         self.after_edit(pos);
     }
@@ -332,6 +339,11 @@ impl EditorApp {
         for s in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             fix(&mut s.tracks);
         }
+        // La estrella de favorito acompaña al archivo (mover un clip o renombrar su carpeta no la pierde).
+        if library::rekey_favorites(&mut self.favorites, from, to) {
+            library::save_favorites(&self.favorites);
+            self.favorites_gen += 1;
+        }
         let pos = self.pos();
         self.after_edit(pos);
     }
@@ -349,6 +361,32 @@ mod tests {
         #[cfg(feature = "devtools")]
         app.wait_scan();
         app
+    }
+
+    #[test]
+    fn moved_file_keeps_favorite() {
+        let mut app = test_app();
+        let from = PathBuf::from("C:/clips/clip.mp4");
+        let to = PathBuf::from("C:/clips/Juego/clip.mp4");
+        app.favorites.clear();
+        app.favorites.insert(from.clone());
+        let gen = app.favorites_gen;
+        app.moved_file(&from, &to);
+        assert!(!app.favorites.contains(&from));
+        assert!(app.favorites.contains(&to));
+        assert!(app.favorites_gen > gen);
+    }
+
+    #[test]
+    fn forget_files_removes_favorite() {
+        let mut app = test_app();
+        let gone = PathBuf::from("C:/clips/VALORANT 3.mp4");
+        app.favorites.clear();
+        app.favorites.insert(gone.clone());
+        let gen = app.favorites_gen;
+        app.forget_files(&[gone.clone()]);
+        assert!(!app.favorites.contains(&gone));
+        assert!(app.favorites_gen > gen);
     }
 
     #[test]

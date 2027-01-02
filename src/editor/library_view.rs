@@ -7,16 +7,23 @@ use crate::ui::theme::{COLUMN_GAP, CONTROL_HEIGHT, ROW_GAP};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::{open_folder, open_recycle_bin};
 
-use super::browser::{Dragged, LibraryDo, Target};
-use super::library::{self, Asset, LibFilter, LibSort};
+use super::browser::{Dialog, Dragged, LibraryDo, Target};
+use super::library::{self, Asset, GameSel, LibFilter, LibSort};
 use super::shortcuts::{self, Act};
 use super::EditorApp;
 
 const INSPECTOR_W: f32 = 280.0;
 const TITLE_W: f32 = 136.0;
-const HEADER_CONTROL_GAP: f32 = 7.0;
-/// Si al buscador y los controles de arriba no les queda este ancho, orden e Importar bajan a una segunda fila.
-const HEADER_COMPACT_W: f32 = 390.0;
+/// Chip de juego: alto, cuadrado de la inicial, aire y separación con el contador.
+const GAME_CHIP_H: f32 = 30.0;
+const GAME_SQ: f32 = 20.0;
+const GAME_PAD_L: f32 = 5.0;
+const GAME_PAD_R: f32 = 11.0;
+const GAME_SQ_GAP: f32 = 7.0;
+const GAME_COUNT_GAP: f32 = 6.0;
+const GAME_GAP: f32 = 8.0;
+const GAME_NAME_MAX: f32 = 120.0;
+const GAMES_MORE_W: f32 = 84.0;
 
 pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     if ui.input(|i| i.pointer.any_pressed()) {
@@ -25,17 +32,17 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut actions: Vec<LibraryDo> = Vec::new();
     let prev_q = app.browser.query.clone();
     let prev_filter = app.browser.lib_filter.clone();
+    let prev_facets = app.browser.facets.clone();
     let prev_sort = app.browser.lib_sort;
 
     let row_w = ui.available_width();
     let usable = (row_w - COLUMN_GAP).max(0.0);
-    let insp_w = INSPECTOR_W.min(usable * 0.36).clamp(200.0, INSPECTOR_W);
-    let center_w = (usable - insp_w).max(160.0);
+    let details = app.prefs.lib_details;
+    let insp_w = if details { INSPECTOR_W.min(usable * 0.36).clamp(200.0, INSPECTOR_W) } else { 0.0 };
+    let center_w = if details { (usable - insp_w).max(160.0) } else { row_w };
     let header_h = CONTROL_HEIGHT;
-    let mid_w = (row_w - TITLE_W - 2.0 * COLUMN_GAP - insp_w).max(120.0);
-    let compact_header = mid_w < HEADER_COMPACT_W;
 
-    // Fila superior: título, buscador/controles y «Detalles» sobre la columna del inspector.
+    // Fila superior: título y filtro de texto.
     ui.allocate_ui_with_layout(Vec2::new(row_w, header_h), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.set_width(row_w);
@@ -44,23 +51,14 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.add(egui::Label::new(RichText::new(tr!("Mis clips", "My clips", "Meus clipes")).family(bold()).size(17.0).color(text())).truncate());
         });
         ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(mid_w, header_h), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_width(mid_w);
-            if compact_header {
-                search_box(ui, app, (mid_w - 2.0).max(100.0));
-            } else {
-                center_bar(ui, app);
-            }
-        });
-        ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(insp_w, header_h), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_width(insp_w);
-            ui.label(RichText::new(tr!("Detalles", "Details", "Detalhes")).family(bold()).size(17.0).color(text()));
-        });
+        search_box(ui, app, (row_w - TITLE_W - COLUMN_GAP).max(120.0));
     });
     ui.add_space(ROW_GAP);
-    filters_row(ui, app);
+    controls_row(ui, app);
     ui.add_space(6.0);
+    if games_row(ui, app, &mut actions) {
+        ui.add_space(6.0);
+    }
     folders_row(ui, app, &mut actions);
 
     // Pie: Papelera y espacio libre, siempre a la vista debajo de la grilla.
@@ -106,59 +104,294 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(Vec2::new(center_w, cols_h), Layout::top_down(Align::Min), |ui| {
             ui.set_width(center_w);
-            if compact_header {
-                ui.allocate_ui_with_layout(Vec2::new(center_w, header_h), Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = HEADER_CONTROL_GAP;
-                    sort_import_controls(ui, app);
-                });
-            }
             selection_bar(ui, app, &mut actions);
-            egui::ScrollArea::vertical()
-                .id_salt("lib_center_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| app.draw_catalog_grid(ui, &mut actions));
+            app.draw_catalog_grid(ui, &mut actions);
         });
-        ui.add_space(COLUMN_GAP);
-        ui.allocate_ui_with_layout(Vec2::new(insp_w, cols_h), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(insp_w);
-            egui::ScrollArea::vertical()
-                .id_salt("lib_inspector_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| inspector(ui, app, &mut actions));
-        });
+        if details {
+            ui.add_space(COLUMN_GAP);
+            ui.allocate_ui_with_layout(Vec2::new(insp_w, cols_h), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(insp_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("lib_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| inspector(ui, app, &mut actions));
+            });
+        }
     });
 
-    if app.browser.query != prev_q || app.browser.lib_filter != prev_filter || app.browser.lib_sort != prev_sort {
+    if app.browser.query != prev_q || app.browser.lib_filter != prev_filter || app.browser.facets != prev_facets || app.browser.lib_sort != prev_sort {
         app.clear_shift_anchor();
         app.prune_catalog_selection();
+    }
+    if app.browser.lib_sort != prev_sort {
+        app.prefs.lib_sort = app.browser.lib_sort;
+        app.prefs.save();
     }
     app.finish_library_actions(actions);
 }
 
-fn filters_row(ui: &mut egui::Ui, app: &mut EditorApp) {
-    let (c_all, c_ed, c_imp, c_fav) = app.catalog_view().filter_counts;
-    let items = [
-        (LibFilter::All, tr!("Todos", "All", "Todos"), c_all),
-        (LibFilter::Edited, tr!("Editados", "Edited", "Editados"), c_ed),
-        (LibFilter::Imported, tr!("Importados", "Imported", "Importados"), c_imp),
-        (LibFilter::Favorites, tr!("Favoritos", "Favorites", "Favoritos"), c_fav),
-    ];
+/// Fila 1: tipo, Favoritos, orden, Detalles e Importar.
+fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
+    let counts = app.catalog_view().filter_counts;
+    const TYPES: [LibFilter; 5] = [LibFilter::All, LibFilter::Clips, LibFilter::Imported, LibFilter::Exported, LibFilter::Edited];
+    let mut new_filter: Option<LibFilter> = None;
+    let mut toggle_fav = false;
+    let mut toggle_details = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        for (want, label, count) in items {
-            let active = matches!(
-                (&app.browser.lib_filter, &want),
-                (LibFilter::All, LibFilter::All)
-                    | (LibFilter::Edited, LibFilter::Edited)
-                    | (LibFilter::Imported, LibFilter::Imported)
-                    | (LibFilter::Favorites, LibFilter::Favorites)
-            );
-            if chip(ui, label, Some(count), active).clicked() {
-                app.browser.lib_filter = want;
-                app.browser.set_scroll = Some(0.0);
+        for want in TYPES {
+            let count = counts.for_filter(&want);
+            let active = app.browser.lib_filter == want;
+            if want != LibFilter::All && count == 0 {
+                continue;
+            }
+            if chip(ui, want.label(), Some(count), active).clicked() && !active {
+                new_filter = Some(want);
             }
         }
+        if chip(ui, tr!("Favoritos", "Favorites", "Favoritos"), Some(counts.favorites), app.browser.facets.favorites).clicked() {
+            toggle_fav = true;
+        }
+        egui::ComboBox::from_id_salt("lib_sort")
+            .selected_text(app.browser.lib_sort.label())
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for s in LibSort::CHOICES {
+                    if ui.selectable_label(app.browser.lib_sort == s, s.label()).clicked() {
+                        app.browser.lib_sort = s;
+                    }
+                }
+            });
+        let details = app.prefs.lib_details;
+        let details_label = tr!("Detalles", "Details", "Detalhes");
+        let details_tip = tr!("Mostrar u ocultar el panel de detalles", "Show or hide the details panel", "Mostrar ou ocultar o painel de detalhes");
+        if button_sized(ui, details_label, if details { Kind::Secondary } else { Kind::Ghost }, Vec2::new(0.0, CONTROL_HEIGHT))
+            .on_hover_text(details_tip)
+            .clicked()
+        {
+            toggle_details = true;
+        }
+        let key = shortcuts::short(&app.prefs.keys, Act::Import);
+        let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
+        if icon_button(ui, Glyph::Plus, tr!("Importar", "Import", "Importar"), Kind::Secondary, Vec2::new(0.0, CONTROL_HEIGHT))
+            .on_hover_text(tip)
+            .clicked()
+        {
+            app.import_dialog();
+        }
     });
+    if let Some(f) = new_filter {
+        app.browser.lib_filter = f;
+        app.browser.set_scroll = Some(0.0);
+    }
+    if toggle_fav {
+        app.browser.facets.favorites = !app.browser.facets.favorites;
+        app.browser.set_scroll = Some(0.0);
+    }
+    if toggle_details {
+        app.prefs.lib_details = !app.prefs.lib_details;
+        app.prefs.save();
+    }
+}
+
+struct GameItem {
+    sel: GameSel,
+    key: Option<String>,
+    label: String,
+    count: usize,
+    active: bool,
+    /// Carpeta de juego que representa (destino de arrastre y acciones de carpeta).
+    folder: Option<library::Folder>,
+}
+
+fn game_chip_width(ui: &egui::Ui, label: &str, count: usize, active: bool) -> f32 {
+    let font = if active { egui::FontId::new(13.0, bold()) } else { egui::FontId::proportional(13.0) };
+    let g = one_line(ui.painter(), label.to_owned(), font, GAME_NAME_MAX);
+    let c = ui.painter().layout_no_wrap(fmt_count(count), egui::FontId::proportional(12.0), Color32::PLACEHOLDER);
+    (GAME_PAD_L + GAME_SQ + GAME_SQ_GAP + g.size().x + GAME_COUNT_GAP + c.size().x + GAME_PAD_R).max(56.0)
+}
+
+fn game_chip(ui: &mut egui::Ui, app: &mut EditorApp, it: &GameItem, width: f32, actions: &mut Vec<LibraryDo>) -> bool {
+    let t = crate::ui::theme::tokens();
+    let key = it.key.as_deref();
+    let label = it.label.as_str();
+    let active = it.active;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, GAME_CHIP_H), Sense::click());
+    let dragged = Dragged::get(ui.ctx());
+    let folder = it.folder.as_ref();
+    let drop = dragged.as_ref().is_some_and(|d| folder.is_some_and(|f| d.from.as_ref() != Some(&f.path))) && resp.contains_pointer();
+    if drop {
+        if let Some(f) = folder {
+            app.browser.target = Some(Target::Dir(Some(f.path.clone())));
+            if let Some(d) = resp.dnd_release_payload::<Dragged>() {
+                if d.from.as_ref() != Some(&f.path) {
+                    actions.push(LibraryDo::Move(d.paths.clone(), f.path.clone()));
+                }
+            }
+        }
+    }
+    let name = one_line(ui.painter(), label.to_owned(), if active { egui::FontId::new(13.0, bold()) } else { egui::FontId::proportional(13.0) }, GAME_NAME_MAX);
+    let elided = name.elided;
+    if ui.is_rect_visible(rect) {
+        let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md.min(10.0) };
+        let mut shapes = Vec::new();
+        let fill = if active { t.nav_active } else if drop || resp.hovered() { t.control_hover } else { t.card_fill };
+        shapes.push(egui::Shape::rect_filled(rect, radius, fill));
+        let stroke = if drop { Stroke::new(2.0_f32, t.accent) } else if active { Stroke::new(t.border_width.min(1.0), t.accent) } else { Stroke::new(t.border_width.min(1.0), t.panel_stroke_top) };
+        shapes.push(egui::Shape::rect_stroke(rect.shrink(0.5), radius, stroke));
+        let sq = Rect::from_min_size(Pos2::new(rect.left() + GAME_PAD_L, rect.center().y - GAME_SQ / 2.0), Vec2::splat(GAME_SQ));
+        let sq_rad = (radius * 0.6).min(6.0);
+        if let Some(k) = key {
+            shapes.push(egui::Shape::rect_filled(sq, sq_rad, game_color(k)));
+            let initial = label.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().next().unwrap_or(c)).unwrap_or('?');
+            let g = ui.painter().layout_no_wrap(initial.to_string(), egui::FontId::new(11.5, bold()), Color32::WHITE);
+            shapes.push(egui::Shape::galley(sq.center() - g.size() / 2.0, g, Color32::WHITE));
+        } else {
+            shapes.push(egui::Shape::rect_filled(sq, sq_rad, t.control_hover));
+            shapes.extend(glyph(Glyph::Minus, sq.center(), 10.0, t.text_muted));
+        }
+        let name_x = sq.right() + GAME_SQ_GAP;
+        let fg = if active { t.nav_active_fg } else if resp.hovered() || drop { t.text_primary } else { t.text_secondary };
+        shapes.push(egui::Shape::galley(Pos2::new(name_x, rect.center().y - name.size().y / 2.0), name, fg));
+        let count_g = ui.painter().layout_no_wrap(fmt_count(it.count), egui::FontId::proportional(12.0), Color32::PLACEHOLDER);
+        shapes.push(egui::Shape::galley(
+            Pos2::new(rect.right() - GAME_PAD_R - count_g.size().x, rect.center().y - count_g.size().y / 2.0),
+            count_g,
+            if active { t.accent } else { t.text_faint },
+        ));
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if elided { resp.on_hover_text(label) } else { resp };
+    if let Some(f) = folder {
+        resp.context_menu(|ui| folder_menu(ui, f, actions));
+    }
+    resp.clicked()
+}
+
+/// Menú contextual de una carpeta (fila Carpetas, chip de juego o tarjeta): abrir, renombrar, Explorador y borrar.
+fn folder_menu(ui: &mut egui::Ui, f: &library::Folder, actions: &mut Vec<LibraryDo>) {
+    if ui.button(tr!("Abrir", "Open", "Abrir")).clicked() {
+        actions.push(LibraryDo::Open(Some(f.path.clone())));
+        ui.close_menu();
+    }
+    if ui.button(tr!("Cambiar el nombre…", "Rename…", "Renomear…")).clicked() {
+        actions.push(LibraryDo::Dialog(Dialog::Name { name: f.name.clone(), files: Vec::new(), rename: Some(f.path.clone()), error: None }));
+        ui.close_menu();
+    }
+    if ui.button(tr!("Abrir en el Explorador", "Open in File Explorer", "Abrir no Explorador")).clicked() {
+        open_folder(&f.path);
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button(RichText::new(tr!("Eliminar carpeta…", "Delete folder…", "Excluir pasta…")).color(danger())).clicked() {
+        actions.push(LibraryDo::Dialog(Dialog::DeleteFolder(f.path.clone())));
+        ui.close_menu();
+    }
+}
+
+/// Fila 2: juegos con contador e inicial en un cuadrado de color; si no entran, van a «Más».
+/// Cada juego con carpeta propia es también el destino de arrastre (y el menú contextual) de esa carpeta.
+fn games_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) -> bool {
+    let (games, no_game, selected) = {
+        let v = app.catalog_view();
+        (v.game_counts.games.clone(), v.game_counts.no_game, app.browser.facets.game.clone())
+    };
+    let folders = app.browser.folders.clone();
+    let folder_for = |key: &str| folders.iter().find(|f| f.is_game && f.name.eq_ignore_ascii_case(key)).cloned();
+    let mut items: Vec<GameItem> = Vec::new();
+    for g in games {
+        let sel = GameSel::Game(g.key.clone());
+        let active = selected == sel;
+        if g.count == 0 && !active {
+            continue;
+        }
+        let folder = folder_for(&g.key);
+        items.push(GameItem { sel, key: Some(g.key), label: g.name, count: g.count, active, folder });
+    }
+    if let GameSel::Game(k) = &selected {
+        if !items.iter().any(|it| matches!(&it.sel, GameSel::Game(x) if x == k)) {
+            let folder = folder_for(k);
+            items.push(GameItem { sel: selected.clone(), key: Some(k.clone()), label: k.clone(), count: 0, active: true, folder });
+        }
+    }
+    let no_active = selected == GameSel::NoGame;
+    if no_game > 0 || no_active {
+        items.push(GameItem {
+            sel: GameSel::NoGame,
+            key: None,
+            label: tr!("Sin juego", "No game", "Sem jogo").into(),
+            count: no_game,
+            active: no_active,
+            folder: None,
+        });
+    }
+    if items.is_empty() {
+        return false;
+    }
+    let avail = ui.available_width();
+    let mut widths: Vec<f32> = items.iter().map(|it| game_chip_width(ui, &it.label, it.count, it.active)).collect();
+    let total: f32 = widths.iter().sum::<f32>() + GAME_GAP * widths.len().saturating_sub(1) as f32;
+    let fits_all = total <= avail;
+    // Si la fila desborda y el juego elegido quedaba en «Más», se pasa al principio para que se vea y se pueda soltar.
+    if !fits_all {
+        if let Some(pos) = items.iter().position(|it| it.active) {
+            if pos > 0 {
+                let active = items.remove(pos);
+                items.insert(0, active);
+                widths = items.iter().map(|it| game_chip_width(ui, &it.label, it.count, it.active)).collect();
+            }
+        }
+    }
+    let mut chosen: Option<GameSel> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAME_GAP;
+        let mut pick = |item: &GameItem| {
+            chosen = Some(if item.active { GameSel::Any } else { item.sel.clone() });
+        };
+        if fits_all {
+            for (it, &w) in items.iter().zip(widths.iter()) {
+                if game_chip(ui, app, it, w, actions) {
+                    pick(it);
+                }
+            }
+        } else {
+            let mut used = 0.0;
+            let mut fit = 0usize;
+            for (i, &w) in widths.iter().enumerate() {
+                let gap = if fit > 0 { GAME_GAP } else { 0.0 };
+                if used + gap + w + GAME_GAP + GAMES_MORE_W <= avail {
+                    used += gap + w;
+                    fit = i + 1;
+                } else {
+                    break;
+                }
+            }
+            for (it, &w) in items.iter().take(fit).zip(widths.iter()) {
+                if game_chip(ui, app, it, w, actions) {
+                    pick(it);
+                }
+            }
+            egui::ComboBox::from_id_salt("lib_games_more")
+                .selected_text(RichText::new(tr!("Más", "More", "Mais")).size(13.0))
+                .width(GAMES_MORE_W)
+                .show_ui(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for it in &items[fit..] {
+                            let text = format!("{} ({})", it.label, fmt_count(it.count));
+                            if ui.selectable_label(it.active, text).clicked() {
+                                pick(it);
+                            }
+                        }
+                    });
+                });
+        }
+    });
+    if let Some(g) = chosen {
+        app.browser.facets.game = g;
+        app.browser.set_scroll = Some(0.0);
+    }
+    true
 }
 
 /// Alto del chip de carpeta, separación vertical entre filas y filas visibles antes de desplazarse.
@@ -166,9 +399,10 @@ const FOLDER_CHIP_H: f32 = 32.0;
 const FOLDER_GAP: f32 = 6.0;
 const FOLDER_ROWS: f32 = 3.0;
 
-/// Carpetas en el bloque central: se tocan para filtrar y reciben clips arrastrados.
+/// Carpetas en el bloque central: se tocan para filtrar y reciben clips arrastrados. Las que son de juego
+/// no se repiten acá: las representa su chip en la fila de juegos. Si no queda ninguna, no se dibuja la fila.
 fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
-    let folders = app.browser.folders.clone();
+    let folders: Vec<_> = app.browser.folders.iter().filter(|f| !f.is_game).cloned().collect();
     if folders.is_empty() {
         return;
     }
@@ -185,7 +419,11 @@ fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<Library
                 for f in &folders {
                     let n = counts.get(&f.path).copied().unwrap_or(0);
                     if folder_chip(ui, app, f, n, actions) {
-                        app.browser.lib_filter = LibFilter::Folder(f.path.clone());
+                        if app.browser.facets.folder.as_deref() == Some(f.path.as_path()) {
+                            app.browser.facets.folder = None;
+                        } else {
+                            app.browser.facets.folder = Some(f.path.clone());
+                        }
                         app.browser.set_scroll = Some(0.0);
                     }
                 }
@@ -197,7 +435,7 @@ fn folders_row(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<Library
 fn folder_chip(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, count: usize, actions: &mut Vec<LibraryDo>) -> bool {
     const PAD: f32 = 11.0;
     let t = crate::ui::theme::tokens();
-    let selected = matches!(&app.browser.lib_filter, LibFilter::Folder(p) if p == &f.path);
+    let selected = app.browser.facets.folder.as_deref() == Some(f.path.as_path());
     let dragged = Dragged::get(ui.ctx());
     let font = if selected { egui::FontId::new(13.0, bold()) } else { egui::FontId::proportional(13.0) };
     let name = one_line(ui.painter(), f.name.clone(), font.clone(), 160.0);
@@ -234,11 +472,9 @@ fn folder_chip(ui: &mut egui::Ui, app: &mut EditorApp, f: &library::Folder, coun
         paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if name.elided {
-        resp.on_hover_text(&f.name).clicked()
-    } else {
-        resp.clicked()
-    }
+    let resp = if name.elided { resp.on_hover_text(&f.name) } else { resp };
+    resp.context_menu(|ui| folder_menu(ui, f, actions));
+    resp.clicked()
 }
 
 fn search_box(ui: &mut egui::Ui, app: &mut EditorApp, width: f32) {
@@ -255,36 +491,6 @@ fn search_box(ui: &mut egui::Ui, app: &mut EditorApp, width: f32) {
         app.browser.find_focus = false;
         edit.request_focus();
     }
-}
-
-fn sort_import_controls(ui: &mut egui::Ui, app: &mut EditorApp) {
-    let key = shortcuts::short(&app.prefs.keys, Act::Import);
-    let tip = trf!("Agregar videos de cualquier carpeta ({key})", "Add videos from any folder ({key})", "Adicionar vídeos de qualquer pasta ({key})");
-    if icon_button(ui, Glyph::Plus, tr!("Importar", "Import", "Importar"), Kind::Secondary, Vec2::new(0.0, CONTROL_HEIGHT))
-        .on_hover_text(tip)
-        .clicked()
-    {
-        app.import_dialog();
-    }
-    egui::ComboBox::from_id_salt("lib_sort")
-        .selected_text(app.browser.lib_sort.label())
-        .width(160.0)
-        .show_ui(ui, |ui| {
-            for s in LibSort::CHOICES {
-                if ui.selectable_label(app.browser.lib_sort == s, s.label()).clicked() {
-                    app.browser.lib_sort = s;
-                }
-            }
-        });
-}
-
-fn center_bar(ui: &mut egui::Ui, app: &mut EditorApp) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = HEADER_CONTROL_GAP;
-        sort_import_controls(ui, app);
-        let rest = ui.available_width().max(100.0);
-        search_box(ui, app, rest);
-    });
 }
 
 fn selection_bar(ui: &mut egui::Ui, app: &mut EditorApp, actions: &mut Vec<LibraryDo>) {
@@ -405,17 +611,18 @@ fn inspector_one(ui: &mut egui::Ui, app: &mut EditorApp, asset: &Asset, actions:
     // La estrella va primero desde la derecha: el nombre usa lo que queda y se corta con «…».
     ui.allocate_ui_with_layout(Vec2::new(w, 26.0), Layout::right_to_left(egui::Align::Center), |ui| {
         let fav = app.is_favorite(&asset.path);
-        let star = if fav { "★" } else { "☆" };
         let tip = if fav {
             tr!("Quitar de favoritos", "Remove from favorites", "Remover dos favoritos")
         } else {
             tr!("Marcar favorito", "Mark favorite", "Marcar favorito")
         };
-        if ui
-            .add(egui::Button::new(RichText::new(star).size(18.0).color(if fav { accent() } else { muted() })).frame(false))
-            .on_hover_text(tip)
-            .clicked()
-        {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let col = if fav { accent() } else if resp.hovered() { text() } else { muted() };
+            let shapes = glyph(if fav { Glyph::StarFilled } else { Glyph::Star }, rect.center(), 17.0, col);
+            paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH_ICON, shapes);
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
             app.toggle_favorite(&asset.path);
         }
         ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {

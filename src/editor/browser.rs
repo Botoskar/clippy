@@ -114,7 +114,21 @@ pub(super) struct Browser {
     /// Pedir foco en el campo de búsqueda (Ctrl+F).
     pub(super) find_focus: bool,
     pub(super) lib_filter: library::LibFilter,
+    /// Filtros combinables (carpeta, juego, favoritos, día); no se persisten.
+    pub(super) facets: library::Facets,
     pub(super) lib_sort: library::LibSort,
+}
+
+impl Browser {
+    pub(super) fn has_active_filters(&self) -> bool {
+        !self.query.trim().is_empty() || self.lib_filter != library::LibFilter::All || !self.facets.is_empty()
+    }
+
+    pub(super) fn clear_library_filters(&mut self) {
+        self.query.clear();
+        self.lib_filter = library::LibFilter::All;
+        self.facets = library::Facets::default();
+    }
 }
 
 /// Clave de invalidez de la vista derivada del catálogo.
@@ -123,6 +137,7 @@ struct CatalogKey {
     /// Búsqueda (ya recortada; vacía = todas).
     query: String,
     filter: library::LibFilter,
+    facets: library::Facets,
     sort: library::LibSort,
     /// Versión del catálogo: sube en cada escaneo (altas, bajas, cambios de carpeta o de importados).
     catalog_gen: u64,
@@ -172,6 +187,44 @@ fn timeline_hash_of(paths: &[&std::path::Path]) -> u64 {
     timeline_hash_of_iter(paths.iter().copied())
 }
 
+/// Contadores de la fila de tipos y de Favoritos (cada grupo aplica los demás filtros menos el propio).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FilterCounts {
+    pub(super) all: usize,
+    pub(super) clips: usize,
+    pub(super) imported: usize,
+    pub(super) exported: usize,
+    pub(super) edited: usize,
+    pub(super) favorites: usize,
+}
+
+impl FilterCounts {
+    pub(super) fn for_filter(&self, f: &library::LibFilter) -> usize {
+        match f {
+            library::LibFilter::All => self.all,
+            library::LibFilter::Clips => self.clips,
+            library::LibFilter::Imported => self.imported,
+            library::LibFilter::Exported => self.exported,
+            library::LibFilter::Edited => self.edited,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GameCount {
+    pub(super) key: String,
+    pub(super) name: String,
+    pub(super) count: usize,
+}
+
+/// Contadores de la fila de juegos: cualquiera (sin filtrar por juego), sin juego y por juego.
+#[derive(Clone, Debug, Default)]
+pub(super) struct GameCounts {
+    pub(super) any: usize,
+    pub(super) no_game: usize,
+    pub(super) games: Vec<GameCount>,
+}
+
 /// Lo que la vista Biblioteca usa del catálogo, precalculado y cacheado hasta que cambie su clave.
 #[derive(Clone)]
 pub(super) struct CatalogView {
@@ -180,13 +233,14 @@ pub(super) struct CatalogView {
     pub(super) cells: std::sync::Arc<Vec<GridCell>>,
     /// Rutas en el orden visible (elegir lo seleccionado, recortar la selección).
     pub(super) pick_order: std::sync::Arc<Vec<PathBuf>>,
-    /// Clips por carpeta (contadores de la barra lateral, sin releer el catálogo por carpeta).
+    /// Clips por carpeta (contadores de las carpetas, sin releer el catálogo por carpeta).
     pub(super) folder_counts: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
     /// De la ruta al índice del catálogo: el inspector la consulta por cuadro sin recorrer todo.
     pub(super) by_path: std::sync::Arc<std::collections::HashMap<PathBuf, usize>>,
-    /// Contadores del sidebar (todos, editados, importados, favoritos) sobre el catálogo entero, cacheados
-    /// con la misma clave: el sidebar NO recorre el catálogo por cuadro.
-    pub(super) filter_counts: (usize, usize, usize, usize),
+    /// Contadores de tipos y favoritos sobre el catálogo, cacheados con la misma clave.
+    pub(super) filter_counts: FilterCounts,
+    /// Contadores de juegos, cacheados con la misma clave.
+    pub(super) game_counts: GameCounts,
 }
 
 impl CatalogView {
@@ -197,31 +251,80 @@ impl CatalogView {
         on_timeline: &HashSet<PathBuf>,
         favorites: &HashSet<PathBuf>,
     ) -> Self {
-        let mut idx = library::filter_indices(catalog, &key.query);
-        idx = library::filter_section(catalog, idx, &key.filter, on_timeline, favorites);
-        library::sort_indices(catalog, &mut idx, key.sort);
-        let cells = std::sync::Arc::new(library::build_catalog_cells(catalog, &idx, key.sort));
-        let pick_order = std::sync::Arc::new(idx.iter().map(|&i| catalog[i].path.clone()).collect::<Vec<_>>());
-        let mut folder_counts = std::collections::HashMap::new();
-        let mut filter_counts = (0usize, 0usize, 0usize, 0usize);
+        let offset = library::local_offset_secs();
+        let mut qhits = vec![false; catalog.len()];
+        for i in library::filter_indices(catalog, &key.query) {
+            qhits[i] = true;
+        }
+        let mut selected: Vec<usize> = Vec::new();
+        let mut counts = FilterCounts::default();
+        let mut folder_counts: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+        let mut game_map: std::collections::HashMap<String, GameCount> = std::collections::HashMap::new();
         for a in catalog {
-            if let Some(p) = a.path.parent() {
-                *folder_counts.entry(p.to_path_buf()).or_insert(0) += 1;
-            }
-            filter_counts.0 += 1;
-            if on_timeline.contains(&a.path) {
-                filter_counts.1 += 1;
-            }
-            if a.imported {
-                filter_counts.2 += 1;
-            }
-            if favorites.contains(&a.path) {
-                filter_counts.3 += 1;
+            if let Some(g) = &a.game {
+                let k = g.to_lowercase();
+                game_map.entry(k.clone()).or_insert_with(|| GameCount { key: k, name: g.clone(), count: 0 });
             }
         }
+        let mut game_counts = GameCounts::default();
+        for (i, a) in catalog.iter().enumerate() {
+            let qm = qhits[i];
+            let kind_ok = key.filter.matches(a, on_timeline);
+            let folder_ok = library::folder_matches(a, key.facets.folder.as_deref());
+            let game_ok = key.facets.game.matches(a.game.as_deref());
+            let fav_ok = !key.facets.favorites || favorites.contains(&a.path);
+            let day_ok = library::day_matches(a, key.facets.day, offset);
+            if qm && kind_ok && folder_ok && game_ok && fav_ok && day_ok {
+                selected.push(i);
+            }
+            // Tipos y «En edición»: los demás filtros, sin el tipo elegido. Lo que viene de la carpeta de
+            // exportación solo cuenta como Exportado, no como «Todos» ni en el resto.
+            if qm && folder_ok && game_ok && fav_ok && day_ok {
+                if a.export_only {
+                    counts.exported += 1;
+                } else {
+                    counts.all += 1;
+                    match a.kind {
+                        library::ClipKind::Clip => counts.clips += 1,
+                        library::ClipKind::Imported => counts.imported += 1,
+                        library::ClipKind::Exported => counts.exported += 1,
+                    }
+                    if on_timeline.contains(&a.path) {
+                        counts.edited += 1;
+                    }
+                }
+            }
+            // Favoritos: los favoritos con los demás filtros, sin el de favoritos.
+            if qm && kind_ok && folder_ok && game_ok && day_ok && favorites.contains(&a.path) {
+                counts.favorites += 1;
+            }
+            // Carpetas: por carpeta, con los demás filtros, sin el de carpeta.
+            if qm && kind_ok && game_ok && fav_ok && day_ok {
+                if let Some(p) = a.path.parent() {
+                    *folder_counts.entry(p.to_path_buf()).or_insert(0) += 1;
+                }
+            }
+            // Juegos: por juego, con los demás filtros, sin el de juego.
+            if qm && kind_ok && folder_ok && fav_ok && day_ok {
+                game_counts.any += 1;
+                match &a.game {
+                    Some(g) => {
+                        if let Some(e) = game_map.get_mut(&g.to_lowercase()) {
+                            e.count += 1;
+                        }
+                    }
+                    None => game_counts.no_game += 1,
+                }
+            }
+        }
+        game_counts.games = game_map.into_values().collect();
+        game_counts.games.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        library::sort_indices(catalog, &mut selected, key.sort);
+        let cells = std::sync::Arc::new(library::build_catalog_cells(catalog, &selected, key.sort));
+        let pick_order = std::sync::Arc::new(selected.iter().map(|&i| catalog[i].path.clone()).collect::<Vec<_>>());
+        let by_path = std::sync::Arc::new(selected.iter().map(|&i| (catalog[i].path.clone(), i)).collect());
         let folder_counts = std::sync::Arc::new(folder_counts);
-        let by_path = std::sync::Arc::new(idx.iter().map(|&i| (catalog[i].path.clone(), i)).collect());
-        CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path, filter_counts }
+        CatalogView { key: key.clone(), cells, pick_order, folder_counts, by_path, filter_counts: counts, game_counts }
     }
 
     /// La vista guardada si su clave sigue siendo `key`; si no, la rehace. (En producción la vigencia
@@ -403,9 +506,8 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     let star_c = thumb.min + egui::vec2(16.0, 16.0);
     let star_r = ui.interact(Rect::from_center_size(star_c, Vec2::splat(22.0)), resp.id.with("fav"), Sense::click());
     p.circle_filled(star_c, 10.0, BADGE);
-    let star_txt = if favorite { "★" } else { "☆" };
     let star_col = if favorite { accent() } else { WHITE };
-    p.text(star_c, Align2::CENTER_CENTER, star_txt, FontId::proportional(14.0), star_col);
+    p.extend(glyph(if favorite { Glyph::StarFilled } else { Glyph::Star }, star_c, 12.0, star_col));
     let fav_click = star_r.clicked();
     // "+": sumarla a la línea de tiempo, con el mouse encima o elegida.
     let mut add = false;
@@ -469,6 +571,20 @@ fn folder_card(ui: &mut egui::Ui, rect: Rect, f: &Folder, drop: bool) -> egui::R
         let name = &f.name;
         trf!("{name}\nClic para abrirla", "{name}\nClick to open it", "{name}\nClique para abri-la")
     })
+}
+
+/// Si el filtro de carpeta apuntaba a `from`, lo pasa a la ruta nueva `to` (renombrar la carpeta filtrada).
+fn remap_folder_facet(facets: &mut library::Facets, from: &Path, to: &Path) {
+    if facets.folder.as_deref() == Some(from) {
+        facets.folder = Some(to.to_path_buf());
+    }
+}
+
+/// Si el filtro de carpeta apuntaba a `dir`, lo limpia (borrar la carpeta filtrada).
+fn clear_folder_facet(facets: &mut library::Facets, dir: &Path) {
+    if facets.folder.as_deref() == Some(dir) {
+        facets.folder = None;
+    }
 }
 
 /// Lo que se pidió desde la lista (se hace después de dibujarla).
@@ -543,7 +659,8 @@ impl EditorApp {
         let (tx, rx) = mpsc::channel();
         let (jdir, jroot, jexport) = (dir.clone(), root.clone(), export_dir.clone());
         match std::thread::Builder::new().name("clippy-scan".into()).spawn(move || {
-            let (folders, assets, catalog) = library::scan_library(&jroot, jdir.as_deref(), &jimported);
+            let (folders, assets, mut catalog) = library::scan_library(&jroot, jdir.as_deref(), &jimported);
+            library::add_exports_to_catalog(&mut catalog, &jexport, &jroot);
             let outbox = library::scan_exports(&jexport, &jroot);
             let disk = crate::ui_kit::window::disk_space(&jroot);
             let _ = tx.send(ScanResult { folders, assets, catalog, outbox, disk });
@@ -660,11 +777,12 @@ impl EditorApp {
             self.open_dir(None);
             return;
         }
-        let (folders, assets, catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
+        let (folders, assets, mut catalog) = library::scan_library(&self.cfg.output_dir, self.browser.dir.as_deref(), &self.imported);
+        let export_dir = self.export_output_dir();
+        library::add_exports_to_catalog(&mut catalog, &export_dir, &self.cfg.output_dir);
         self.browser.folders = folders;
         self.assets = assets;
         replace_catalog(&mut self.catalog, &mut self.catalog_gen, catalog);
-        let export_dir = self.export_output_dir();
         self.outbox_assets = library::scan_exports(&export_dir, &self.cfg.output_dir);
         self.disk_space = crate::ui_kit::window::disk_space(&self.cfg.output_dir);
         self.prune_scan_selection();
@@ -696,6 +814,7 @@ impl EditorApp {
             && k.favorites_gen == self.favorites_gen
             && k.sort == self.browser.lib_sort
             && k.filter == self.browser.lib_filter
+            && k.facets == self.browser.facets
             && k.local_day == local_day_key()
             && k.query == self.browser.query.trim()
             && k.timeline_hash == self.timeline_hash()
@@ -705,6 +824,7 @@ impl EditorApp {
         CatalogKey {
             query: self.browser.query.trim().to_owned(),
             filter: self.browser.lib_filter.clone(),
+            facets: self.browser.facets.clone(),
             sort: self.browser.lib_sort,
             catalog_gen: self.catalog_gen,
             favorites_gen: self.favorites_gen,
@@ -763,11 +883,11 @@ impl EditorApp {
         if cells.is_empty() {
             if self.scan_job.is_some() {
                 // El primer escaneo sigue en marcha: todavía no se sabe si está vacía.
-            } else if self.browser.query.trim().is_empty() && self.browser.lib_filter == library::LibFilter::All {
+            } else if !self.browser.has_active_filters() {
                 empty_state(ui, Glyph::Film, no_videos(), no_videos_hint());
-            } else {
-                let hint = tr!("Probá con otra búsqueda u otra sección.", "Try another search or section.", "Tente outra busca ou seção.");
-                empty_state(ui, Glyph::Film, tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde."), hint);
+            } else if filtered_empty_state(ui) {
+                self.browser.clear_library_filters();
+                self.browser.set_scroll = Some(0.0);
             }
         } else {
             let grid_w = (ui.available_width() - GRID_RIGHT_INSET).max(120.0);
@@ -775,10 +895,8 @@ impl EditorApp {
             let mut h = DefaultHasher::new();
             self.browser.query.hash(&mut h);
             self.browser.lib_sort.hash(&mut h);
-            std::mem::discriminant(&self.browser.lib_filter).hash(&mut h);
-            if let library::LibFilter::Folder(p) = &self.browser.lib_filter {
-                p.hash(&mut h);
-            }
+            self.browser.lib_filter.hash(&mut h);
+            self.browser.facets.hash(&mut h);
             self.library_grid(ui, &mut local, LibGridSource::Catalog, &cells[..], columns, ("lib_catalog", h.finish()));
         }
         for d in local {
@@ -1460,8 +1578,8 @@ impl EditorApp {
         let mut failed = Vec::new();
         self.browser.copies.retain(|c| match c.done.try_recv() {
             Err(mpsc::TryRecvError::Empty) => true,
-            Ok(Ok(_)) => {
-                copied.push(c.from.clone());
+            Ok(Ok(to)) => {
+                copied.push((c.from.clone(), to));
                 false
             }
             Ok(Err(e)) => {
@@ -1474,10 +1592,26 @@ impl EditorApp {
         if copied.is_empty() && failed.is_empty() {
             return;
         }
-        self.imported.retain(|p| !copied.contains(p));
-        library::save_imported(&self.imported);
+        self.finish_copies(&copied);
         self.request_scan();
         not_moved(self, &failed);
+    }
+
+    /// Copias de importados terminadas (`from` -> `to`): salen de la lista y la estrella de favorito pasa a la
+    /// ruta nueva (se guarda y sube `favorites_gen` para que la vista cacheada se entere).
+    fn finish_copies(&mut self, copied: &[(PathBuf, PathBuf)]) {
+        if !copied.is_empty() {
+            let mut fav_changed = false;
+            for (from, to) in copied {
+                fav_changed |= library::rekey_favorites(&mut self.favorites, from, to);
+            }
+            if fav_changed {
+                library::save_favorites(&self.favorites);
+                self.favorites_gen += 1;
+            }
+            self.imported.retain(|p| !copied.iter().any(|(from, _)| from == p));
+            library::save_imported(&self.imported);
+        }
     }
 
     fn delete_assets(&mut self, paths: Vec<PathBuf>) {
@@ -1532,6 +1666,7 @@ impl EditorApp {
         match library::recycle(dir) {
             Ok(()) => {
                 self.forget_files(&inside);
+                clear_folder_facet(&mut self.browser.facets, dir);
                 if self.browser.dir.as_deref() == Some(dir) {
                     self.open_dir(None);
                 }
@@ -1586,6 +1721,7 @@ impl EditorApp {
                 for (a, b) in moved {
                     self.moved_file(&a, &b);
                 }
+                remap_folder_facet(&mut self.browser.facets, &from, &to);
                 if self.browser.dir.as_deref() == Some(from.as_path()) {
                     self.open_dir(Some(to));
                 }
@@ -1759,6 +1895,36 @@ pub(super) fn drag_cursor_hook(ctx: &egui::Context) {
     );
 }
 
+/// Estado vacío con filtros activos: explica y ofrece «Limpiar filtros».
+fn filtered_empty_state(ui: &mut egui::Ui) -> bool {
+    const DISC: f32 = 64.0;
+    let mut clear = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.24).max(24.0));
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(DISC), Sense::hover());
+        let rounding = crate::ui::theme::tokens().pill_radius.min(DISC / 2.0);
+        ui.painter().rect_filled(r, rounding, control());
+        ui.painter().extend(glyph(Glyph::Film, r.center(), 24.0, icon()));
+        ui.add_space(6.0);
+        ui.label(RichText::new(tr!("Ningún video coincide.", "No videos match.", "Nenhum vídeo corresponde.")).family(bold()).size(16.0).color(text()));
+        ui.set_max_width(ui.available_width().min(420.0));
+        ui.label(
+            RichText::new(tr!(
+                "Probá con otra búsqueda o quitando algún filtro.",
+                "Try another search or clear a filter.",
+                "Tente outra busca ou remova algum filtro."
+            ))
+            .size(13.0)
+            .color(muted()),
+        );
+        ui.add_space(10.0);
+        if button_sized(ui, tr!("Limpiar filtros", "Clear filters", "Limpar filtros"), Kind::Secondary, Vec2::ZERO).clicked() {
+            clear = true;
+        }
+    });
+    clear
+}
+
 fn add_label() -> &'static str {
     tr!("Agregar a la línea de tiempo", "Add to the timeline", "Adicionar à linha do tempo")
 }
@@ -1833,6 +1999,9 @@ mod catalog_view_tests {
             size: 1_000,
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64 * 600),
             imported: false,
+            game: None,
+            kind: library::ClipKind::Clip,
+            export_only: false,
         }
     }
 
@@ -1841,12 +2010,26 @@ mod catalog_view_tests {
     }
 
     fn key(query: &str, filter: library::LibFilter, sort: library::LibSort, cat: u64, fav: u64, tl: u64) -> CatalogKey {
-        key_day(query, filter, sort, cat, fav, tl, 20_261_230)
+        key_facets(query, filter, library::Facets::default(), sort, cat, fav, tl)
     }
 
+    fn key_facets(
+        query: &str,
+        filter: library::LibFilter,
+        facets: library::Facets,
+        sort: library::LibSort,
+        cat: u64,
+        fav: u64,
+        tl: u64,
+    ) -> CatalogKey {
+        key_day(query, filter, facets, sort, cat, fav, tl, 20_261_230)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn key_day(
         query: &str,
         filter: library::LibFilter,
+        facets: library::Facets,
         sort: library::LibSort,
         cat: u64,
         fav: u64,
@@ -1856,6 +2039,7 @@ mod catalog_view_tests {
         CatalogKey {
             query: query.into(),
             filter,
+            facets,
             sort,
             catalog_gen: cat,
             favorites_gen: fav,
@@ -1877,13 +2061,15 @@ mod catalog_view_tests {
         let v = CatalogView::build(&cat, &k, &tl, &fav);
         // Orden por título: 000, 001, 002.
         assert_eq!(paths(&v), vec!["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"]);
-        // Título sin mayúsculas: la búsqueda no distingue.
-        let k = key("CLIP 001", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
-        let v = CatalogView::build(&cat, &k, &tl, &fav);
-        assert_eq!(paths(&v), vec!["clip_001.mp4"]);
         // Contadores por carpeta, sin releer el catálogo por carpeta.
         assert_eq!(v.folder_counts[&PathBuf::from("C:/c")], 2);
         assert_eq!(v.folder_counts[&PathBuf::from("C:/c/dia2")], 1);
+        // Título sin mayúsculas: la búsqueda no distingue; y el contador de carpeta aplica la búsqueda.
+        let k = key("CLIP 001", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
+        let v = CatalogView::build(&cat, &k, &tl, &fav);
+        assert_eq!(paths(&v), vec!["clip_001.mp4"]);
+        assert_eq!(v.folder_counts[&PathBuf::from("C:/c")], 1);
+        assert!(!v.folder_counts.contains_key(&PathBuf::from("C:/c/dia2")));
         // Con espacios de más, la búsqueda es la misma recortada.
         let k1 = key("clip 001", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
         let k2 = key("  clip 001  ", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0);
@@ -1916,9 +2102,25 @@ mod catalog_view_tests {
         let fav = HashSet::from([PathBuf::from("C:/c/dia2/clip_002.mp4")]);
         let k = key("", library::LibFilter::Edited, library::LibSort::TitleAsc, 1, 0, 0);
         assert_eq!(paths(&CatalogView::build(&cat, &k, &tl, &fav)), vec!["clip_001.mp4"]);
-        let k = key("", library::LibFilter::Favorites, library::LibSort::TitleAsc, 1, 0, 0);
+        let k = key_facets(
+            "",
+            library::LibFilter::All,
+            library::Facets { favorites: true, ..Default::default() },
+            library::LibSort::TitleAsc,
+            1,
+            0,
+            0,
+        );
         assert_eq!(paths(&CatalogView::build(&cat, &k, &tl, &fav)), vec!["clip_002.mp4"]);
-        let k = key("", library::LibFilter::Folder(PathBuf::from("C:/c")), library::LibSort::TitleAsc, 1, 0, 0);
+        let k = key_facets(
+            "",
+            library::LibFilter::All,
+            library::Facets { folder: Some(PathBuf::from("C:/c")), ..Default::default() },
+            library::LibSort::TitleAsc,
+            1,
+            0,
+            0,
+        );
         assert_eq!(paths(&CatalogView::build(&cat, &k, &tl, &fav)), vec!["clip_000.mp4", "clip_001.mp4"]);
         // La línea de tiempo cambió (otro hash): la clave se invalida.
         let tl2 = HashSet::from([PathBuf::from("C:/c/clip_000.mp4")]);
@@ -1943,49 +2145,188 @@ mod catalog_view_tests {
 
     #[test]
     fn la_clave_invalida_por_cada_campo() {
-        let base = key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1);
-        assert_eq!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1));
-        assert_ne!(base, key("x", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1));
-        assert_ne!(base, key("", library::LibFilter::Favorites, library::LibSort::TitleAsc, 1, 1, 1));
-        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleDesc, 1, 1, 1));
-        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 1, 1));
-        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 2, 1));
-        assert_ne!(base, key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 2));
-        // La carpeta del filtro también entra en la clave.
-        assert_ne!(
-            base,
-            key("", library::LibFilter::Folder(PathBuf::from("C:/c")), library::LibSort::TitleAsc, 1, 1, 1)
-        );
+        let f = library::Facets::default();
+        let base = key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 1, 1);
+        assert_eq!(base, key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key_facets("x", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key_facets("", library::LibFilter::Clips, f.clone(), library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key_facets("", library::LibFilter::Exported, f.clone(), library::LibSort::TitleAsc, 1, 1, 1));
+        assert_ne!(base, key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleDesc, 1, 1, 1));
+        assert_ne!(base, key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 2, 1, 1));
+        assert_ne!(base, key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 2, 1));
+        assert_ne!(base, key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 1, 2));
+        // Cada filtro combinable entra en la clave.
+        let with = |facets: library::Facets| key_facets("", library::LibFilter::All, facets, library::LibSort::TitleAsc, 1, 1, 1);
+        assert_ne!(base, with(library::Facets { folder: Some(PathBuf::from("C:/c")), ..Default::default() }));
+        assert_ne!(base, with(library::Facets { game: library::GameSel::NoGame, ..Default::default() }));
+        assert_ne!(base, with(library::Facets { game: library::GameSel::Game("valorant".into()), ..Default::default() }));
+        assert_ne!(base, with(library::Facets { favorites: true, ..Default::default() }));
+        assert_ne!(base, with(library::Facets { day: Some((2026, 12, 30)), ..Default::default() }));
         // Cambia el día local (cruzó medianoche o la zona): los encabezados «Hoy»/«Ayer» quedan viejos.
-        assert_ne!(base, key_day("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 1, 1, 20_261_231));
+        assert_ne!(base, key_day("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 1, 1, 20_261_231));
+        // La vista cacheada no se recalcula si la clave no cambió.
+        let cat = catalog();
+        let tl = HashSet::new();
+        let fav = HashSet::new();
+        let mut cache = None;
+        let mut builds = 0;
+        for _ in 0..3 {
+            let k = key_facets("", library::LibFilter::All, f.clone(), library::LibSort::TitleAsc, 1, 1, 1);
+            CatalogView::cached(&mut cache, k, |k| {
+                builds += 1;
+                CatalogView::build(&cat, k, &tl, &fav)
+            });
+        }
+        assert_eq!(builds, 1);
+        let k = key_facets("", library::LibFilter::All, library::Facets { favorites: true, ..Default::default() }, library::LibSort::TitleAsc, 1, 1, 1);
+        CatalogView::cached(&mut cache, k, |k| {
+            builds += 1;
+            CatalogView::build(&cat, k, &tl, &fav)
+        });
+        assert_eq!(builds, 2);
     }
 
     #[test]
     fn los_contadores_del_sidebar_se_cachean_con_la_clave() {
-        // Todos, editados, importados, favoritos: salen de la vista cacheada, sin recorrer el catálogo por
-        // cuadro. Cambian solo cuando cambia su entrada en la clave.
+        // Tipos, editados y favoritos: salen de la vista cacheada, sin recorrer el catálogo por cuadro.
         let mut cat = catalog(); // 3 clips, 0 importados
         let tl = HashSet::from([PathBuf::from("C:/c/clip_001.mp4")]);
         let mut fav = HashSet::from([PathBuf::from("C:/c/dia2/clip_002.mp4")]);
         let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 5);
         let v = CatalogView::build(&cat, &k, &tl, &fav);
-        assert_eq!(v.filter_counts, (3, 1, 0, 1));
+        assert_eq!(v.filter_counts, FilterCounts { all: 3, clips: 3, imported: 0, exported: 0, edited: 1, favorites: 1 });
         // Alta de un importado (catálogo cambió): suben «todos» e «importados».
         let mut nuevo = asset(3, "C:/c");
         nuevo.imported = true;
+        nuevo.kind = library::ClipKind::Imported;
         cat.push(nuevo);
         let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 0, 5);
-        assert_eq!(CatalogView::build(&cat, &k, &tl, &fav).filter_counts, (4, 1, 1, 1));
+        let c = CatalogView::build(&cat, &k, &tl, &fav).filter_counts;
+        assert_eq!(c, FilterCounts { all: 4, clips: 3, imported: 1, exported: 0, edited: 1, favorites: 1 });
         // Favorito nuevo (favoritos cambió): sube «favoritos».
         fav.insert(PathBuf::from("C:/c/clip_000.mp4"));
         let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 1, 5);
-        assert_eq!(CatalogView::build(&cat, &k, &tl, &fav).filter_counts, (4, 1, 1, 2));
+        let c = CatalogView::build(&cat, &k, &tl, &fav).filter_counts;
+        assert_eq!(c, FilterCounts { all: 4, clips: 3, imported: 1, exported: 0, edited: 1, favorites: 2 });
         // La línea de tiempo cambió (otro hash): cambia «editados».
         let tl2 = HashSet::from([PathBuf::from("C:/c/clip_003.mp4")]);
         let k = key("", library::LibFilter::All, library::LibSort::TitleAsc, 2, 1, 7);
-        assert_eq!(CatalogView::build(&cat, &k, &tl2, &fav).filter_counts, (4, 1, 1, 2));
+        assert_eq!(CatalogView::build(&cat, &k, &tl2, &fav).filter_counts.edited, 1);
         let tl3 = HashSet::from([PathBuf::from("C:/c/clip_000.mp4"), PathBuf::from("C:/c/clip_001.mp4")]);
-        assert_eq!(CatalogView::build(&cat, &k, &tl3, &fav).filter_counts, (4, 2, 1, 2));
+        let c = CatalogView::build(&cat, &k, &tl3, &fav).filter_counts;
+        assert_eq!(c, FilterCounts { all: 4, clips: 3, imported: 1, exported: 0, edited: 2, favorites: 2 });
+    }
+
+    fn facet_catalog() -> (Vec<Asset>, HashSet<PathBuf>, HashSet<PathBuf>) {
+        let mut a0 = asset(0, "C:/c");
+        a0.game = Some("VALORANT".into());
+        let mut a1 = asset(1, "C:/c");
+        a1.game = Some("VALORANT".into());
+        let mut a2 = asset(2, "C:/c/dia2");
+        a2.game = Some("Fortnite".into());
+        let a3 = Asset {
+            path: PathBuf::from("C:/ext/importado.mp4"),
+            title: "Importado".into(),
+            size: 1_000,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            imported: true,
+            game: None,
+            kind: library::ClipKind::Imported,
+            export_only: false,
+        };
+        let a4 = Asset {
+            path: PathBuf::from("C:/c/ClipEz_edit_x.mp4"),
+            title: "Exportado".into(),
+            size: 1_000,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            imported: false,
+            game: None,
+            kind: library::ClipKind::Exported,
+            export_only: false,
+        };
+        let tl = HashSet::from([PathBuf::from("C:/c/clip_001.mp4")]);
+        let fav = HashSet::from([PathBuf::from("C:/c/clip_000.mp4"), PathBuf::from("C:/c/dia2/clip_002.mp4")]);
+        (vec![a0, a1, a2, a3, a4], tl, fav)
+    }
+
+    #[test]
+    fn contadores_aplican_los_demas_filtros_menos_el_propio() {
+        let (cat, tl, fav) = facet_catalog();
+        let def = library::Facets::default();
+        let v = |filter: library::LibFilter, facets: library::Facets, query: &str| {
+            let k = key_facets(query, filter, facets, library::LibSort::TitleAsc, 1, 0, 0);
+            CatalogView::build(&cat, &k, &tl, &fav)
+        };
+        // Todos los filtros apagados.
+        let all = v(library::LibFilter::All, def.clone(), "");
+        assert_eq!(paths(&all).len(), 5);
+        assert_eq!(all.filter_counts, FilterCounts { all: 5, clips: 3, imported: 1, exported: 1, edited: 1, favorites: 2 });
+        assert_eq!(all.game_counts.any, 5);
+        assert_eq!(all.game_counts.no_game, 2);
+        let games: Vec<(&str, usize)> = all.game_counts.games.iter().map(|g| (g.name.as_str(), g.count)).collect();
+        assert_eq!(games, vec![("VALORANT", 2), ("Fortnite", 1)]);
+        assert_eq!(all.folder_counts[&PathBuf::from("C:/c")], 3);
+        assert_eq!(all.folder_counts[&PathBuf::from("C:/c/dia2")], 1);
+        assert_eq!(all.folder_counts[&PathBuf::from("C:/ext")], 1);
+
+        // Tipo Importado: el grupo de tipos no cambia; favoritos, juegos y carpetas aplican el tipo.
+        let imp = v(library::LibFilter::Imported, def.clone(), "");
+        assert_eq!(paths(&imp), vec!["importado.mp4"]);
+        assert_eq!(imp.filter_counts, FilterCounts { all: 5, clips: 3, imported: 1, exported: 1, edited: 1, favorites: 0 });
+        assert_eq!(imp.game_counts.any, 1);
+        assert_eq!(imp.game_counts.no_game, 1);
+        assert!(imp.game_counts.games.iter().all(|g| g.count == 0));
+        assert_eq!(imp.folder_counts.len(), 1);
+        assert_eq!(imp.folder_counts[&PathBuf::from("C:/ext")], 1);
+
+        // Favoritos activo: tipos, juegos y carpetas aplican favoritos; el contador de favoritos no.
+        let fav_on = v(library::LibFilter::All, library::Facets { favorites: true, ..Default::default() }, "");
+        assert_eq!(paths(&fav_on), vec!["clip_000.mp4", "clip_002.mp4"]);
+        assert_eq!(fav_on.filter_counts, FilterCounts { all: 2, clips: 2, imported: 0, exported: 0, edited: 0, favorites: 2 });
+        assert_eq!(fav_on.game_counts.any, 2);
+        assert_eq!(fav_on.game_counts.no_game, 0);
+        assert!(fav_on.game_counts.games.iter().any(|g| g.name == "VALORANT" && g.count == 1));
+        assert!(fav_on.game_counts.games.iter().any(|g| g.name == "Fortnite" && g.count == 1));
+        assert_eq!(fav_on.folder_counts[&PathBuf::from("C:/c")], 1);
+        assert_eq!(fav_on.folder_counts[&PathBuf::from("C:/c/dia2")], 1);
+
+        // Juego VALORANT: tipos, favoritos y carpetas aplican el juego; los juegos no.
+        let val = v(library::LibFilter::All, library::Facets { game: library::GameSel::Game("valorant".into()), ..Default::default() }, "");
+        assert_eq!(paths(&val), vec!["clip_000.mp4", "clip_001.mp4"]);
+        assert_eq!(val.filter_counts, FilterCounts { all: 2, clips: 2, imported: 0, exported: 0, edited: 1, favorites: 1 });
+        assert_eq!(val.game_counts.any, 5);
+        assert_eq!(val.game_counts.no_game, 2);
+        assert!(val.game_counts.games.iter().any(|g| g.name == "VALORANT" && g.count == 2));
+        assert!(val.game_counts.games.iter().any(|g| g.name == "Fortnite" && g.count == 1));
+        assert_eq!(val.folder_counts[&PathBuf::from("C:/c")], 2);
+        assert!(!val.folder_counts.contains_key(&PathBuf::from("C:/c/dia2")));
+
+        // Carpeta C:/c: tipos, favoritos y juegos aplican la carpeta; las carpetas no.
+        let fold = v(library::LibFilter::All, library::Facets { folder: Some(PathBuf::from("C:/c")), ..Default::default() }, "");
+        assert_eq!(paths(&fold), vec!["clip_000.mp4", "clip_001.mp4", "ClipEz_edit_x.mp4"]);
+        assert_eq!(fold.filter_counts, FilterCounts { all: 3, clips: 2, imported: 0, exported: 1, edited: 1, favorites: 1 });
+        assert_eq!(fold.game_counts.any, 3);
+        assert_eq!(fold.game_counts.no_game, 1);
+        assert_eq!(fold.folder_counts[&PathBuf::from("C:/c")], 3);
+        assert_eq!(fold.folder_counts[&PathBuf::from("C:/c/dia2")], 1);
+        assert_eq!(fold.folder_counts[&PathBuf::from("C:/ext")], 1);
+
+        // Juego + favoritos + texto + tipo se combinan.
+        let combo = v(
+            library::LibFilter::Clips,
+            library::Facets { game: library::GameSel::Game("valorant".into()), favorites: true, ..Default::default() },
+            "clip_000",
+        );
+        assert_eq!(paths(&combo), vec!["clip_000.mp4"]);
+        assert_eq!(combo.filter_counts, FilterCounts { all: 1, clips: 1, imported: 0, exported: 0, edited: 0, favorites: 1 });
+        assert_eq!(combo.game_counts.any, 1);
+        assert_eq!(combo.folder_counts[&PathBuf::from("C:/c")], 1);
+        let combo2 = v(
+            library::LibFilter::All,
+            library::Facets { game: library::GameSel::NoGame, favorites: true, ..Default::default() },
+            "importado",
+        );
+        assert!(paths(&combo2).is_empty());
     }
 
     #[test]
@@ -2030,5 +2371,79 @@ mod catalog_view_tests {
         let v2 = CatalogView::build(&cat2, &k2, &tl, &fav);
         assert_eq!(paths(&v2), vec!["clip_001.mp4", "clip_002.mp4"]);
         assert_ne!(v1.key, v2.key);
+    }
+
+    #[test]
+    fn exportados_del_catalogo_solo_salen_en_su_filtro() {
+        let mut cat = catalog();
+        let mut exp = asset(9, "C:/c/Exportados");
+        exp.kind = library::ClipKind::Exported;
+        exp.export_only = true;
+        cat.push(exp);
+        let tl = HashSet::new();
+        let fav = HashSet::new();
+        let all = CatalogView::build(&cat, &key("", library::LibFilter::All, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav);
+        assert_eq!(paths(&all), vec!["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"]);
+        assert_eq!(all.filter_counts, FilterCounts { all: 3, clips: 3, imported: 0, exported: 1, edited: 0, favorites: 0 });
+        for f in [library::LibFilter::Clips, library::LibFilter::Imported, library::LibFilter::Edited] {
+            let p = paths(&CatalogView::build(&cat, &key("", f.clone(), library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav));
+            assert!(!p.iter().any(|n| n == "clip_009.mp4"), "el exportado no debe salir en {f:?}");
+        }
+        assert_eq!(
+            paths(&CatalogView::build(&cat, &key("", library::LibFilter::Clips, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav)),
+            vec!["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"]
+        );
+        assert!(paths(&CatalogView::build(&cat, &key("", library::LibFilter::Imported, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav)).is_empty());
+        assert!(paths(&CatalogView::build(&cat, &key("", library::LibFilter::Edited, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav)).is_empty());
+        let exported = CatalogView::build(&cat, &key("", library::LibFilter::Exported, library::LibSort::TitleAsc, 1, 0, 0), &tl, &fav);
+        assert_eq!(paths(&exported), vec!["clip_009.mp4"]);
+        assert_eq!(exported.filter_counts, FilterCounts { all: 3, clips: 3, imported: 0, exported: 1, edited: 0, favorites: 0 });
+    }
+
+    #[test]
+    fn filtro_de_carpeta_se_remap_al_renombrar_y_se_limpia_al_borrar() {
+        let mut facets = library::Facets { folder: Some(PathBuf::from("C:/c/Vieja")), ..Default::default() };
+        remap_folder_facet(&mut facets, Path::new("C:/c/Vieja"), Path::new("C:/c/Nueva"));
+        assert_eq!(facets.folder.as_deref(), Some(Path::new("C:/c/Nueva")));
+        // Otra carpeta distinta no toca el filtro.
+        remap_folder_facet(&mut facets, Path::new("C:/c/Otra"), Path::new("C:/c/X"));
+        assert_eq!(facets.folder.as_deref(), Some(Path::new("C:/c/Nueva")));
+        clear_folder_facet(&mut facets, Path::new("C:/c/Nueva"));
+        assert_eq!(facets.folder, None);
+    }
+
+    #[test]
+    fn mover_importado_favorito_conserva_estrella() {
+        let root = std::env::temp_dir().join(format!("clippy-copy-fav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("Destino");
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = root.join("importado.mp4");
+        std::fs::write(&src, b"x").unwrap();
+        let mut app = EditorApp::new(egui::Context::default(), None);
+        #[cfg(feature = "devtools")]
+        app.wait_scan();
+        app.favorites.clear();
+        app.favorites.insert(src.clone());
+        app.imported = vec![src.clone()];
+        library::save_imported(&app.imported);
+        library::save_favorites(&app.favorites);
+        let gen = app.favorites_gen;
+        app.copy_imported(src.clone(), &dest);
+        let start = Instant::now();
+        while !app.browser.copies.is_empty() && start.elapsed() < Duration::from_secs(10) {
+            app.poll_copies();
+            if !app.browser.copies.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(app.browser.copies.is_empty());
+        let to = dest.join("importado.mp4");
+        assert!(to.exists());
+        assert!(!app.imported.contains(&src));
+        assert!(!app.favorites.contains(&src));
+        assert!(app.favorites.contains(&to));
+        assert!(app.favorites_gen > gen);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

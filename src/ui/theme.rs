@@ -15,7 +15,6 @@ pub const CARD_PADDING: f32 = 18.0;
 pub const SECTION_GAP: f32 = 16.0;
 pub const ROW_GAP: f32 = 10.0;
 pub const CONTROL_HEIGHT: f32 = 34.0;
-pub const SIDEBAR_WIDTH: f32 = 304.0;
 pub const TOPBAR_HEIGHT: f32 = 64.0;
 pub const OUTER_MARGIN: f32 = 14.0;
 pub const COLUMN_GAP: f32 = 16.0;

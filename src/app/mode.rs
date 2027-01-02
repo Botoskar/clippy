@@ -209,6 +209,8 @@ pub const WM_UPDATE: u32 = WM_APP + 6;
 /// Pregunta la versión de la grabadora: contesta `update::version_code` (las anteriores a 0.4.8 no lo conocen y
 /// contestan 0).
 pub const WM_VERSION: u32 = WM_APP + 7;
+/// Otra ventana pide una acción global: en wparam va el id de `GlobalAction` (la bandeja solo acepta `SaveClip`).
+pub const WM_ACTION: u32 = WM_APP + 8;
 
 /// ¿Está abierta la grabadora? (aunque su ventana todavía no exista).
 pub fn tray_running() -> bool {

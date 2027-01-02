@@ -734,6 +734,15 @@ pub enum Glyph {
     Palette,
     /// Avión de papel (Discord: enviar clips).
     Send,
+    /// Tuerca (Ajustes).
+    Gear,
+    /// Disquete (guardar el clip ahora).
+    Save,
+    /// Tres puntos (menú).
+    More,
+    /// Pausa y reproducir (la grabadora).
+    Pause,
+    Play,
 }
 
 /// Ancho del ícono y espacio hasta el texto.
@@ -892,6 +901,26 @@ fn glyph_shapes(g: Glyph, c: Pos2, col: Color32) -> Vec<Shape> {
             Shape::closed_line(vec![p(1.0, -0.9), p(0.34, 0.95), p(0.0, 0.25), p(-0.95, -0.1)], st),
             Shape::line_segment([p(1.0, -0.9), p(0.0, 0.25)], st),
         ],
+        Glyph::Gear => {
+            let mut v = vec![Shape::circle_stroke(c, 0.42 * s, st), Shape::circle_stroke(c, 0.16 * s, st)];
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = egui::vec2(a.cos(), a.sin());
+                v.push(Shape::line_segment([c + d * 0.58 * s, c + d * 0.95 * s], Stroke::new(1.6_f32, col)));
+            }
+            v
+        }
+        Glyph::Save => vec![
+            Shape::closed_line(vec![p(-0.85, -0.9), p(0.45, -0.9), p(0.9, -0.45), p(0.9, 0.9), p(-0.85, 0.9)], st),
+            Shape::line(vec![p(-0.45, -0.9), p(-0.45, -0.35), p(0.3, -0.35), p(0.3, -0.9)], st),
+            Shape::closed_line(vec![p(-0.45, 0.55), p(-0.45, 0.15), p(0.5, 0.15), p(0.5, 0.9), p(-0.45, 0.9)], st),
+        ],
+        Glyph::More => ([-0.62, 0.0, 0.62] as [f32; 3]).into_iter().map(|x| Shape::circle_filled(p(x, 0.0), 0.17 * s, col)).collect(),
+        Glyph::Pause => vec![
+            Shape::rect_filled(Rect::from_center_size(p(-0.38, 0.0), egui::vec2(0.36 * s, 1.15 * s)), 1.0, col),
+            Shape::rect_filled(Rect::from_center_size(p(0.38, 0.0), egui::vec2(0.36 * s, 1.15 * s)), 1.0, col),
+        ],
+        Glyph::Play => vec![Shape::convex_polygon(vec![p(-0.55, -0.85), p(-0.55, 0.85), p(0.75, 0.0)], col, Stroke::NONE)],
     }
 }
 
@@ -1154,6 +1183,26 @@ pub fn card_panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 /// Tarjeta destacada (lo principal de una página): glass elevado con más aire que `card`.
 pub fn hero_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     crate::ui::widgets::glass_card_elevated(ui, add);
+}
+
+/// Panel de contenido del estilo Estudio: superficie opaca con borde de 1 px y radio grande.
+/// Ocupa todo el alto que le queda a la ventana para que el borde cierre contra el fondo.
+pub fn content_panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    const PAD: f32 = 22.0;
+    let t = crate::ui::theme::tokens();
+    let avail = ui.available_size();
+    let inner = (avail - Vec2::splat(2.0 * PAD)).max(Vec2::new(120.0, 80.0));
+    let frame = egui::Frame::none()
+        .fill(t.panel_fill)
+        .stroke(Stroke::new(t.border_width, t.panel_stroke_top))
+        .rounding(t.corner_radius_lg)
+        .inner_margin(Margin::same(PAD));
+    frame
+        .show(ui, |ui| {
+            ui.set_min_size(inner);
+            add(ui);
+        })
+        .response
 }
 
 pub fn caption(ui: &mut egui::Ui, title: &str) {
@@ -1652,6 +1701,122 @@ pub fn button_fit(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kin
     }
     let shown: String = g.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect();
     button_impl(ui, glyph, &shown, kind, size).on_hover_text(text)
+}
+
+/// Píldora de filtro con texto y, si hay, un contador a la derecha. La activa se destaca.
+pub fn chip(ui: &mut egui::Ui, label: &str, count: Option<usize>, active: bool) -> egui::Response {
+    const H: f32 = 30.0;
+    const PAD: f32 = 13.0;
+    let t = crate::ui::theme::tokens();
+    let font = if active { FontId::new(13.0, bold()) } else { FontId::proportional(13.0) };
+    let text = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let text_w = text.size().x;
+    let count_g = count.map(|n| ui.painter().layout_no_wrap(crate::ui_kit::theme::fmt_count(n), FontId::proportional(12.0), Color32::PLACEHOLDER));
+    let count_w = count_g.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
+    let w = (2.0 * PAD + text_w + count_w).max(44.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md.min(10.0) };
+        let mut shapes = Vec::new();
+        let fill = if active { t.nav_active } else if resp.hovered() { t.control_hover } else { t.card_fill };
+        shapes.push(Shape::rect_filled(rect, radius, fill));
+        shapes.push(Shape::rect_stroke(rect.shrink(0.5), radius, Stroke::new(t.border_width.min(1.0), t.panel_stroke_top)));
+        let fg = if active { t.nav_active_fg } else if resp.hovered() { t.text_primary } else { t.text_secondary };
+        shapes.push(Shape::galley(Pos2::new(rect.left() + PAD, rect.center().y - text.size().y / 2.0), text, fg));
+        if let Some(g) = count_g {
+            let col = if active { t.accent } else { t.text_faint };
+            shapes.push(Shape::galley(Pos2::new(rect.left() + PAD + text_w + 6.0, rect.center().y - g.size().y / 2.0), g, col));
+        }
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH, shapes);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn key_button_impl(ui: &mut egui::Ui, glyph: Option<Glyph>, label: &str, key: Option<&str>, kind: Kind, enabled: bool) -> egui::Response {
+    let t = crate::ui::theme::tokens();
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(14.0), Color32::PLACEHOLDER);
+    let key_g = key.map(|k| ui.painter().layout_no_wrap(k.to_owned(), FontId::new(11.5, bold()), Color32::PLACEHOLDER));
+    let key_w = key_g.as_ref().map_or(0.0, |g| g.size().x + 14.0);
+    let key_gap = if key_g.is_some() { 9.0 } else { 0.0 };
+    let icon_w = glyph.map_or(0.0, |_| GLYPH_W + GLYPH_GAP);
+    let h = CONTROL_HEIGHT;
+    let w = (2.0 * 12.0 + icon_w + galley.size().x + key_gap + key_w).max(h);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let (fill, fg) = kind_colors(kind, enabled, resp.hovered(), resp.is_pointer_button_down_on());
+        let radius = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.corner_radius_sm.min(2.0) } else { t.corner_radius_md.min(h * 0.5) };
+        let primary = matches!(kind, Kind::Primary | Kind::Selected | Kind::Accent);
+        let mut shapes = Vec::new();
+        if primary && enabled && t.finish != crate::ui::theme::SurfaceFinish::Brutalist {
+            let glow = egui::epaint::Shadow {
+                offset: egui::vec2(0.0, 2.0),
+                blur: 10.0,
+                spread: 0.0,
+                color: Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), if resp.hovered() { 56 } else { 34 }),
+            };
+            shapes.push(Shape::from(glow.as_shape(rect, radius)));
+        }
+        if fill != Color32::TRANSPARENT {
+            shapes.push(Shape::rect_filled(rect, radius, fill));
+        }
+        if kind == Kind::Secondary || kind == Kind::Ghost || kind == Kind::Danger || t.finish == crate::ui::theme::SurfaceFinish::Brutalist {
+            let c = if enabled { t.panel_stroke_top } else { line() };
+            let bw = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist && enabled { t.border_width } else { t.border_width.min(1.0) };
+            shapes.push(Shape::rect_stroke(rect.shrink(bw * 0.5), radius, Stroke::new(bw, c)));
+        }
+        let content_w = icon_w + galley.size().x + key_gap + key_w;
+        let left = rect.center().x - content_w / 2.0;
+        if let Some(g) = glyph {
+            shapes.extend(glyph_shapes(g, Pos2::new(left + GLYPH_W / 2.0, rect.center().y), fg));
+        }
+        let text_x = left + icon_w;
+        shapes.push(Shape::galley(Pos2::new(text_x, rect.center().y - galley.size().y / 2.0), galley.clone(), fg));
+        if let Some(kg) = key_g {
+            let kr = Rect::from_min_size(Pos2::new(text_x + galley.size().x + key_gap, rect.center().y - 10.0), Vec2::new(key_w, 20.0));
+            let kfill = if enabled { Color32::from_rgba_unmultiplied(0, 0, 0, if t.dark { 58 } else { 30 }) } else { Color32::TRANSPARENT };
+            shapes.push(Shape::rect_filled(kr, t.corner_radius_sm.min(6.0), kfill));
+            if !enabled {
+                shapes.push(Shape::rect_stroke(kr.shrink(0.5), t.corner_radius_sm.min(6.0), Stroke::new(1.0_f32, fg.gamma_multiply(0.35))));
+            }
+            shapes.push(Shape::galley(Pos2::new(kr.center().x - kg.size().x / 2.0, kr.center().y - kg.size().y / 2.0), kg, fg));
+        }
+        let dt = crate::ui::motion::frame_dt(ui.ctx());
+        let hover_t = if enabled && resp.hovered() { 1.0 } else { 0.0 };
+        let hover = crate::ui::motion::animate_spring(ui.ctx(), resp.id.with("key_hover"), hover_t, dt, crate::ui::motion::SpringPreset::Hover);
+        let scale = 1.0 + 0.015 * hover;
+        if (scale - 1.0).abs() > 0.0001 {
+            let tr = scale_about(rect.center(), scale);
+            for sh in &mut shapes {
+                sh.transform(tr);
+            }
+        }
+        let mut painter = ui.painter().clone().with_layer_id(ui.layer_id());
+        painter.set_opacity(ui.painter().opacity());
+        let pressed = press(ui, &resp);
+        let s = 1.0 - PRESS_DEPTH * pressed;
+        if s < 1.0 {
+            let tr = scale_about(rect.center(), s);
+            for sh in &mut shapes {
+                sh.transform(tr);
+            }
+        }
+        painter.extend(shapes);
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Botón principal con el atajo dibujado como una tecla al lado ("Guardar clip [F9]").
+pub fn primary_key_button(ui: &mut egui::Ui, glyph: Option<Glyph>, label: &str, key: &str) -> egui::Response {
+    key_button_impl(ui, glyph, label, Some(key), Kind::Primary, true)
+}
+
+/// Botón con tecla (o sin ella) en el estilo pedido; puede estar deshabilitado.
+pub fn key_button(ui: &mut egui::Ui, glyph: Option<Glyph>, label: &str, key: Option<&str>, kind: Kind, enabled: bool) -> egui::Response {
+    key_button_impl(ui, glyph, label, key, kind, enabled)
 }
 
 /// Botón con una tuerca dibujada (ajustes del editor).

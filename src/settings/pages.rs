@@ -2,19 +2,16 @@
 
 use std::time::SystemTime;
 
-use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Sense, Stroke};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke};
 
 use crate::app::appearance::ThemeMode;
 use crate::app::autostart;
 use crate::app::keys::hotkey_name;
-use crate::app::mode::Mode;
-use crate::app::status::{self, LiveState};
-use crate::app::update;
 use crate::config::{CaptureMode, Codec, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS, MIN_SECONDS, RESOLUTIONS};
 use crate::i18n::{tr, trf, Lang, Language};
 use crate::log::app_dir;
 use crate::record::{audio, screen, supported_codecs, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
-use crate::ui::theme::{CONTROL_HEIGHT, ROW_GAP, SECTION_GAP};
+use crate::ui::theme::SECTION_GAP;
 use crate::ui_kit::sound;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::{disk_space, open_folder};
@@ -139,121 +136,6 @@ fn volume_row(ui: &mut egui::Ui, title: &str, desc: &str, on: &mut bool, vol: &m
 }
 
 impl SettingsApp {
-    /// Barra lateral: logo, estado de la grabación, secciones y acceso al editor.
-    pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
-        // El pie (actualizar, abrir el editor, la carpeta, salir) queda siempre abajo y entero; lo de arriba se desplaza
-        // si la ventana es baja, así nunca quedan uno encima del otro.
-        egui::TopBottomPanel::bottom("nav_foot")
-            .frame(egui::Frame::none().inner_margin(Margin { top: ROW_GAP, bottom: 1.0, ..Default::default() }))
-            .show_separator_line(false)
-            .show_inside(ui, |ui| self.nav_footer(ui));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.nav_top(ui));
-    }
-
-    /// Ventana baja: la barra lateral se compacta para que se vean todas las secciones.
-    fn nav_low(ui: &egui::Ui) -> bool {
-        ui.ctx().screen_rect().height() < 680.0
-    }
-
-    /// Lo de arriba de la barra lateral: logo y estado de la grabación.
-    fn nav_top(&mut self, ui: &mut egui::Ui) {
-        let low = Self::nav_low(ui);
-        // Fila fija de 40 px para que el logo de 26×26 quede centrado verticalmente contra el
-        // bloque de dos líneas (ClipEz + Studio), sin corrimiento óptico.
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            app_mark(ui, 26.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("ClipEz").family(bold()).size(20.0).color(text()));
-                ui.label(RichText::new("Studio").size(11.0).color(muted()));
-            });
-        });
-        let section_gap = if low { SECTION_GAP / 2.0 } else { SECTION_GAP };
-        ui.add_space(section_gap);
-
-        crate::ui::widgets::glass_card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let state = status::live(self.main_running, self.cfg.enabled, &self.recorder);
-            if state == LiveState::Closed {
-                ui.label(RichText::new(status::live_title(state)).color(text()));
-                if !low {
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods))).size(12.5).color(muted())).wrap());
-                    ui.add_space(ROW_GAP);
-                }
-                if wide_button(ui, tr!("Iniciar grabadora", "Start recorder", "Iniciar gravador"), Kind::Primary, CONTROL_HEIGHT + 2.0).clicked() {
-                    Mode::Tray { background: false }.launch();
-                }
-            } else {
-                let col = match state {
-                    LiveState::Recording => live(),
-                    LiveState::Starting => accent(),
-                    LiveState::GameHidden => warn(),
-                    LiveState::Error => danger(),
-                    LiveState::Paused => muted(),
-                    LiveState::Closed => muted(),
-                };
-                ui.horizontal(|ui| {
-                    status_dot(ui, col);
-                    ui.label(RichText::new(status::live_title(state)).family(bold()).color(col));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        toggle(ui, &mut self.cfg.enabled).on_hover_text(if self.cfg.enabled { tr!("Pausar", "Pause", "Pausar") } else { tr!("Reanudar", "Resume", "Retomar") });
-                    });
-                });
-                let sub = status::live_detail(state, &self.cfg, &self.recorder, || hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods));
-                ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(muted())).wrap());
-            }
-        });
-    }
-
-    /// Pie de la barra lateral, de arriba hacia abajo: actualizar (si hay versión nueva), abrir el editor, la carpeta
-    /// de clips y salir.
-    fn nav_footer(&mut self, ui: &mut egui::Ui) {
-        // Margen lateral de seguridad para que el hover/press de las píldoras no se recorte
-        // contra el clip_rect de la tarjeta de la sidebar.
-        egui::Frame::none()
-            .inner_margin(Margin { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 })
-            .show(ui, |ui| {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = ROW_GAP;
-                    // Altura dinámica (min_size + padding del botón): crece junto al texto/ícono.
-                    let w = ui.available_width();
-                    self.update_button(ui);
-                    // Un solo botón principal: con la grabadora cerrada, lo principal es abrirla.
-                    let editor = if self.main_running { Kind::Primary } else { Kind::Secondary };
-                    let (open, folder) = (tr!("Abrir editor", "Open editor", "Abrir editor"), tr!("Carpeta de clips", "Clips folder", "Pasta de clipes"));
-                    let (open, folder) = if Self::nav_low(ui) {
-                        ui.horizontal(|ui| {
-                            let open = icon_button(ui, Glyph::Film, open, editor, egui::vec2(w - ICON_BUTTON - ui.spacing().item_spacing.x, 0.0));
-                            (open, icon_only_button(ui, Glyph::Folder, Kind::Secondary, folder))
-                        })
-                        .inner
-                    } else {
-                        (icon_button(ui, Glyph::Film, open, editor, egui::vec2(w, 0.0)), icon_button(ui, Glyph::Folder, folder, Kind::Secondary, egui::vec2(w, 0.0)))
-                    };
-                    if open.clicked() {
-                        Mode::Editor(None).launch();
-                    }
-                    if folder.clicked() {
-                        open_folder(&self.cfg.output_dir);
-                    }
-                });
-                if !Self::nav_low(ui) {
-                    ui.add_space(ROW_GAP);
-                    divider(ui);
-                    ui.add_space(ROW_GAP);
-                }
-                let w = ui.available_width();
-                if button_sized(ui, tr!("Salir de ClipEz", "Quit ClipEz", "Sair do ClipEz"), Kind::Danger, egui::vec2(w, 0.0))
-                    .on_hover_text(tr!("Deja de grabar y cierra todo", "Stops recording and closes everything", "Para de gravar e fecha tudo"))
-                    .clicked()
-                {
-                    self.confirm_quit = true;
-                }
-            });
-    }
-
     /// Subnavegación de Ajustes al costado (216 px): grupos con íconos y el ítem activo resaltado.
     pub(super) fn subnav_side(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -400,29 +282,6 @@ impl SettingsApp {
         let found = supported_codecs();
         if !found.is_empty() {
             self.detected_codecs = found;
-        }
-    }
-
-    /// Versión nueva: un botón más al pie de la barra lateral, del tamaño de los otros (como en
-    /// Discord o Medal), no un cartel. La bandeja ya avisa con una notificación.
-    fn update_button(&mut self, ui: &mut egui::Ui) {
-        let Some((v, _)) = self.update.clone() else { return };
-        let busy = self.update_busy();
-        let label = if busy {
-            trf!("Bajando la {v}…", "Downloading {v}…", "Baixando a {v}…")
-        } else {
-            trf!("Actualizar a {v}", "Update to {v}", "Atualizar para {v}")
-        };
-        let cur = update::current();
-        let tip = trf!("Tenés la {cur}.", "You have {cur}.", "Você tem a {cur}.");
-        let size = egui::vec2(ui.available_width(), 36.0);
-        let r = ui.add_enabled_ui(!busy, |ui| icon_button(ui, Glyph::Download, &label, Kind::Secondary, size)).inner;
-        if r.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
-            self.ask_update(&v);
-        }
-        if let Some(Err(e)) = self.update_status.lock().unwrap().clone() {
-            let msg = trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}");
-            ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(danger())).wrap());
         }
     }
 

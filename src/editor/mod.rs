@@ -33,13 +33,14 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, RichTex
 use crate::app::appearance::{self, UiPrefs};
 use crate::app::mode::{find_tray, Window};
 use crate::app::status::{self, Status};
+use crate::app::update;
 use crate::config::{self, Config};
 use crate::i18n::{tr, trf};
 use crate::mf::Mf;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::watch::Watcher;
 use crate::ui_kit::window::{maximize_once, single_instance, window_options, DiskSpace};
-use crate::ui::theme::{OUTER_MARGIN, PANEL_GAP, SECTION_GAP, SHADOW_ALLOWANCE};
+use crate::ui::theme::{PANEL_GAP, SECTION_GAP, SHADOW_ALLOWANCE};
 
 use shortcuts::Act;
 use library::{Asset, Loader};
@@ -84,6 +85,36 @@ pub(super) struct DiscordUploadJob {
     pub(super) result: std::sync::Arc<std::sync::Mutex<Option<Result<(), crate::discord::DiscordError>>>>,
     pub(super) file: PathBuf,
     pub(super) from_library: bool,
+}
+
+/// Trabajo en segundo plano del editor (exportar o subir a Discord): actualizar o salir en el medio lo
+/// mataría, así que mientras haya algo de esto no se instala la actualización y el diálogo de salir avisa.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BusyWork {
+    None,
+    Export,
+    Discord,
+    Both,
+}
+
+impl BusyWork {
+    fn of(export: bool, discord: bool) -> Self {
+        match (export, discord) {
+            (true, true) => BusyWork::Both,
+            (true, false) => BusyWork::Export,
+            (false, true) => BusyWork::Discord,
+            (false, false) => BusyWork::None,
+        }
+    }
+
+    fn active(self) -> bool {
+        self != BusyWork::None
+    }
+
+    /// Se puede instalar la actualización (y cerrar la ventana) sin cortar nada.
+    fn allows_install(self) -> bool {
+        !self.active()
+    }
 }
 
 /// Pestañas de la ventana de la tuerca.
@@ -228,6 +259,22 @@ struct EditorApp {
     /// Transición entre vistas del editor.
     view_anim: crate::ui::motion::SpringState,
     prev_view: shell::View,
+    /// Versión nueva disponible para el botón "Actualizar" de la barra lateral.
+    update: Option<(String, String)>,
+    /// Confirmación de "Actualizar": versión y notas del release.
+    confirm_update: Option<(String, Option<String>)>,
+    updating: bool,
+    /// Resultado del hilo de descarga: la ruta del .exe nuevo o el error. La instalación se lanza
+    /// después, en el hilo de la interfaz, recién cuando no hay trabajo en curso (ver `finish_update`).
+    update_status: std::sync::Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
+    /// .exe nuevo ya descargado que espera a que termine una exportación o un envío a Discord.
+    update_ready: Option<PathBuf>,
+    /// Ya se avisó que la descarga quedó esperando a que termine el trabajo en curso.
+    update_ready_noticed: bool,
+    /// Se lanzó el instalador: no volver a lanzarlo mientras la ventana se cierra.
+    update_installing: bool,
+    /// Confirmación de "Salir" desde el menú de la barra lateral.
+    confirm_quit: bool,
 }
 
 impl eframe::App for EditorApp {
@@ -263,6 +310,8 @@ impl EditorApp {
         self.autosave();
         self.tick();
         self.update_texture();
+        // También en pantalla completa: si se lanzó una actualización antes, tiene que terminar (y cerrar) igual.
+        self.finish_update(ctx);
         if self.playing {
             // El hilo de video ya pide cuadro con cada imagen nueva; esto mueve el cursor entre una y otra.
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -284,114 +333,134 @@ impl EditorApp {
         let vp = self.view_anim.update(crate::ui::motion::frame_dt(ctx)).clamp(0.0, 1.0);
         let v_op = 0.35 + 0.65 * vp;
 
-        egui::TopBottomPanel::top("shell")
-            .exact_height(shell::BAR_H)
-            .show_separator_line(false)
-            .frame(egui::Frame::none().inner_margin(Margin { left: PANEL_GAP, right: PANEL_GAP, top: 8.0, bottom: 6.0 }))
-            .show(ctx, |ui| self.shell_bar(ui));
-        if self.banner_visible() {
-            egui::TopBottomPanel::top("banner")
+        if self.view == shell::View::Edit {
+            egui::TopBottomPanel::top("shell")
+                .exact_height(shell::BAR_H)
                 .show_separator_line(false)
-                .frame(egui::Frame::none().fill(Color32::TRANSPARENT).inner_margin(Margin::symmetric(14.0, 0.0)))
-                .show(ctx, |ui| self.shell_banner(ui));
-        }
-        forget_panel_size(ctx, "timeline");
-        let chrome = shell::BAR_H + if self.banner_visible() { 56.0 } else { 0.0 };
-        // Hasta un 60 % del alto, dejando siempre lugar para la vista previa. Lo menos es lo que necesitan sus pistas
-        // para que no se pisen sus nombres y botones (con muchas pistas crece; si la ventana es muy baja, gana la vista
-        // previa).
-        let timeline_max = (screen.height() * 0.6).min(screen.height() - chrome - PREVIEW_MIN_H).max(TIMELINE_MIN);
-        match self.view {
-            shell::View::Library => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
-                    .show(ctx, |ui| {
-                        crate::ui::widgets::glass_card(ui, |ui| {
-                            ui.multiply_opacity(v_op);
-                            self.library_view(ui);
-                        });
-                    });
+                .frame(egui::Frame::none().inner_margin(Margin { left: PANEL_GAP, right: PANEL_GAP, top: 8.0, bottom: 6.0 }))
+                .show(ctx, |ui| self.edit_bar(ui));
+            if self.banner_visible() {
+                egui::TopBottomPanel::top("banner")
+                    .show_separator_line(false)
+                    .frame(egui::Frame::none().fill(Color32::TRANSPARENT).inner_margin(Margin::symmetric(14.0, 0.0)))
+                    .show(ctx, |ui| self.shell_banner(ui));
             }
-            shell::View::Outbox => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::none().inner_margin(Margin::symmetric(OUTER_MARGIN, PANEL_GAP)))
-                    .show(ctx, |ui| {
+            forget_panel_size(ctx, "timeline");
+            let chrome = shell::BAR_H + if self.banner_visible() { 56.0 } else { 0.0 };
+            // Hasta un 60 % del alto, dejando siempre lugar para la vista previa. Lo menos es lo que necesitan sus pistas
+            // para que no se pisen sus nombres y botones (con muchas pistas crece; si la ventana es muy baja, gana la vista
+            // previa).
+            let timeline_max = (screen.height() * 0.6).min(screen.height() - chrome - PREVIEW_MIN_H).max(TIMELINE_MIN);
+            let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
+            let shown = egui::TopBottomPanel::bottom("timeline")
+                .resizable(true)
+                .default_height(self.prefs.timeline_h)
+                .height_range(timeline_min..=timeline_max)
+                .show_separator_line(false)
+                .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                .show(ctx, |ui| {
+                    crate::ui::widgets::glass_card_padded(ui, Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y), |ui| {
                         ui.multiply_opacity(v_op);
-                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            centered(ui, 1040.0, |ui| self.outbox_view(ui));
-                            ui.add_space(SECTION_GAP + SHADOW_ALLOWANCE);
-                        });
+                        self.timeline_panel(ui);
                     });
+                })
+                .response
+                .rect;
+            resized |= follow_panel_size(ctx, "timeline", &mut self.prefs.timeline_h, shown.height());
+            // El de la izquierda deja lugar para el de la derecha en su mínimo; el de la derecha, para lo que quedó.
+            let side_max = |other: f32| (screen.width() * 0.45).min(screen.width() - other - PREVIEW_MIN_W).max(SIDE_MIN);
+            forget_panel_size(ctx, "library");
+            let shown = egui::SidePanel::left("library")
+                .resizable(true)
+                .default_width(self.prefs.library_w)
+                .width_range(SIDE_MIN..=side_max(SIDE_MIN))
+                .show_separator_line(false)
+                .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                .show(ctx, |ui| {
+                    crate::ui::widgets::glass_card(ui, |ui| {
+                        ui.multiply_opacity(v_op);
+                        self.library_panel(ui);
+                    });
+                })
+                .response
+                .rect;
+            resized |= follow_panel_size(ctx, "library", &mut self.prefs.library_w, shown.width());
+            forget_panel_size(ctx, "props");
+            let shown = egui::SidePanel::right("props")
+                .resizable(true)
+                .default_width(self.prefs.props_w)
+                .width_range(SIDE_MIN..=side_max(shown.width()))
+                .show_separator_line(false)
+                .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                // Con la ventana baja no entra todo: se desplaza.
+                .show(ctx, |ui| {
+                    crate::ui::widgets::glass_card(ui, |ui| {
+                        ui.multiply_opacity(v_op);
+                        egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| self.props_panel(ui));
+                    });
+                })
+                .response
+                .rect;
+            resized |= follow_panel_size(ctx, "props", &mut self.prefs.props_w, shown.width());
+            if resized {
+                self.prefs.save();
             }
-            shell::View::Edit => {
-                let timeline_min = (self.tracks_min_h() + 2.0 * TIMELINE_PAD.y).clamp(TIMELINE_MIN, timeline_max);
-                let shown = egui::TopBottomPanel::bottom("timeline")
-                    .resizable(true)
-                    .default_height(self.prefs.timeline_h)
-                    .height_range(timeline_min..=timeline_max)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
-                    .show(ctx, |ui| {
-                        crate::ui::widgets::glass_card_padded(ui, Margin::symmetric(TIMELINE_PAD.x, TIMELINE_PAD.y), |ui| {
-                            ui.multiply_opacity(v_op);
-                            self.timeline_panel(ui);
-                        });
-                    })
-                    .response
-                    .rect;
-                resized |= follow_panel_size(ctx, "timeline", &mut self.prefs.timeline_h, shown.height());
-                // El de la izquierda deja lugar para el de la derecha en su mínimo; el de la derecha, para lo que quedó.
-                let side_max = |other: f32| (screen.width() * 0.45).min(screen.width() - other - PREVIEW_MIN_W).max(SIDE_MIN);
-                forget_panel_size(ctx, "library");
-                let shown = egui::SidePanel::left("library")
-                    .resizable(true)
-                    .default_width(self.prefs.library_w)
-                    .width_range(SIDE_MIN..=side_max(SIDE_MIN))
-                    .show_separator_line(false)
-                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
-                    .show(ctx, |ui| {
-                        crate::ui::widgets::glass_card(ui, |ui| {
-                            ui.multiply_opacity(v_op);
-                            self.library_panel(ui);
-                        });
-                    })
-                    .response
-                    .rect;
-                resized |= follow_panel_size(ctx, "library", &mut self.prefs.library_w, shown.width());
-                forget_panel_size(ctx, "props");
-                let shown = egui::SidePanel::right("props")
-                    .resizable(true)
-                    .default_width(self.prefs.props_w)
-                    .width_range(SIDE_MIN..=side_max(shown.width()))
-                    .show_separator_line(false)
-                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
-                    // Con la ventana baja no entra todo: se desplaza.
-                    .show(ctx, |ui| {
-                        crate::ui::widgets::glass_card(ui, |ui| {
-                            ui.multiply_opacity(v_op);
-                            egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| self.props_panel(ui));
-                        });
-                    })
-                    .response
-                    .rect;
-                resized |= follow_panel_size(ctx, "props", &mut self.prefs.props_w, shown.width());
-                if resized {
-                    self.prefs.save();
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
+                .show(ctx, |ui| {
+                    crate::ui::widgets::glass_card(ui, |ui| {
+                        ui.multiply_opacity(v_op);
+                        // `preview()` dibuja sobre el área disponible sin reservar layout:
+                        // reservamos ese alto para que la tarjeta glass lo envuelva de verdad
+                        // y no colapse en una píldora vacía arriba del video.
+                        let full = ui.available_rect_before_wrap();
+                        self.preview(ui);
+                        ui.allocate_space(full.size());
+                    });
+                });
+        } else {
+            let section = match self.view {
+                shell::View::Library => crate::ui::nav::Section::MisClips,
+                shell::View::Outbox => crate::ui::nav::Section::Exported,
+                shell::View::Edit => unreachable!(),
+            };
+            let nav_actions = {
+                let update_error = self.update_status.lock().unwrap().as_ref().and_then(|r| r.as_ref().err().cloned());
+                let state = crate::ui::nav::State {
+                    active: section,
+                    main_running: self.main_running,
+                    recording_enabled: self.cfg.enabled,
+                    cfg: &self.cfg,
+                    recorder: &self.recorder,
+                    update: self.update.clone(),
+                    update_busy: self.editor_update_busy(),
+                    update_error,
+                    update_block_reason: self.update_block_reason(),
+                };
+                crate::ui::nav::side_panel(ctx, &state)
+            };
+            crate::ui::nav::central_panel(ctx, |ui| {
+                self.editor_header(ui);
+                if self.banner_visible() {
+                    ui.add_space(4.0);
+                    self.shell_banner(ui);
                 }
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::none().inner_margin(Margin::same(PANEL_GAP)))
-                    .show(ctx, |ui| {
-                        crate::ui::widgets::glass_card(ui, |ui| {
-                            ui.multiply_opacity(v_op);
-                            // `preview()` dibuja sobre el área disponible sin reservar layout:
-                            // reservamos ese alto para que la tarjeta glass lo envuelva de verdad
-                            // y no colapse en una píldora vacía arriba del video.
-                            let full = ui.available_rect_before_wrap();
-                            self.preview(ui);
-                            ui.allocate_space(full.size());
-                        });
-                    });
-            }
+                ui.add_space(8.0);
+                crate::ui_kit::theme::content_panel(ui, |ui| {
+                    ui.multiply_opacity(v_op);
+                    match self.view {
+                        shell::View::Library => self.library_view(ui),
+                        shell::View::Outbox => {
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                                centered(ui, 1040.0, |ui| self.outbox_view(ui));
+                                ui.add_space(SECTION_GAP + SHADOW_ALLOWANCE);
+                            });
+                        }
+                        shell::View::Edit => {}
+                    }
+                });
+            });
+            self.handle_nav_actions(nav_actions);
         }
 
         self.draw_logo_snow(ctx);
@@ -400,8 +469,303 @@ impl EditorApp {
         self.help_window(ctx);
         self.export_dialog(ctx);
         self.library_dialogs(ctx);
+        self.update_confirm_modal(ctx);
+        self.quit_confirm_modal(ctx);
         self.close_guard(ctx);
         self.drop_files(ctx);
+    }
+
+    fn editor_update_busy(&self) -> bool {
+        (self.updating && self.update_status.lock().unwrap().is_none()) || self.update_installing
+    }
+
+    /// Qué trabajo está en curso ahora mismo (exportación y/o envío a Discord).
+    fn busy_work(&self) -> BusyWork {
+        BusyWork::of(self.job.is_some(), self.discord_job.is_some())
+    }
+
+    /// Por qué no se puede empezar a actualizar ahora (botón deshabilitado con este motivo).
+    fn update_block_reason(&self) -> Option<String> {
+        if self.update_ready.is_some() {
+            return Some(
+                tr!(
+                    "La actualización ya está descargada. Se instala apenas termine lo que está en curso.",
+                    "The update is already downloaded. It will install as soon as what's in progress finishes.",
+                    "A atualização já foi baixada. Ela instala assim que o que está em andamento terminar."
+                )
+                .to_string(),
+            );
+        }
+        match self.busy_work() {
+            BusyWork::None => None,
+            BusyWork::Export => Some(
+                tr!(
+                    "Hay una exportación en curso. Esperá a que termine para actualizar.",
+                    "An export is in progress. Wait for it to finish before updating.",
+                    "Há uma exportação em andamento. Espere ela terminar para atualizar."
+                )
+                .to_string(),
+            ),
+            BusyWork::Discord => Some(
+                tr!(
+                    "Hay un envío a Discord en curso. Esperá a que termine para actualizar.",
+                    "A Discord upload is in progress. Wait for it to finish before updating.",
+                    "Há um envio ao Discord em andamento. Espere ele terminar para atualizar."
+                )
+                .to_string(),
+            ),
+            BusyWork::Both => Some(
+                tr!(
+                    "Hay una exportación y un envío a Discord en curso. Esperá a que terminen para actualizar.",
+                    "An export and a Discord upload are in progress. Wait for them to finish before updating.",
+                    "Há uma exportação e um envio ao Discord em andamento. Espere eles terminarem para atualizar."
+                )
+                .to_string(),
+            ),
+        }
+    }
+
+    /// Aviso para el diálogo de "Salir" cuando hay una exportación o un envío a Discord en curso.
+    fn quit_work_note(&self) -> Option<&'static str> {
+        match self.busy_work() {
+            BusyWork::None => None,
+            BusyWork::Export => Some(tr!(
+                "Hay una exportación en curso: si salís ahora, se cancela.",
+                "An export is in progress: quitting now cancels it.",
+                "Há uma exportação em andamento: se sair agora, ela é cancelada."
+            )),
+            BusyWork::Discord => Some(tr!(
+                "Hay un envío a Discord en curso: si salís ahora, se cancela.",
+                "A Discord upload is in progress: quitting now cancels it.",
+                "Há um envio ao Discord em andamento: se sair agora, ele é cancelado."
+            )),
+            BusyWork::Both => Some(tr!(
+                "Hay una exportación y un envío a Discord en curso: si salís ahora, se cancelan.",
+                "An export and a Discord upload are in progress: quitting now cancels them.",
+                "Há uma exportação e um envio ao Discord em andamento: se sair agora, eles são cancelados."
+            )),
+        }
+    }
+
+    fn update_error_message(e: &str) -> String {
+        trf!("No se pudo actualizar: {e}", "Couldn't update: {e}", "Não foi possível atualizar: {e}")
+    }
+
+    fn start_update(&mut self) {
+        let Some((_, url)) = self.update.clone() else { return };
+        if self.editor_update_busy() {
+            return;
+        }
+        if let Some(reason) = self.update_block_reason() {
+            self.set_message(Some((false, reason, None)));
+            return;
+        }
+        self.updating = true;
+        self.update_ready = None;
+        self.update_ready_noticed = false;
+        let st = self.update_status.clone();
+        *st.lock().unwrap() = None;
+        // Solo se descarga: instalar (reemplazar el .exe y cerrar todo) se decide después en `finish_update`,
+        // cuando se puede volver a mirar si hay una exportación o un envío en curso.
+        std::thread::spawn(move || {
+            let r = update::download(&url).map_err(|e| e.to_string());
+            *st.lock().unwrap() = Some(r);
+        });
+    }
+
+    fn finish_update(&mut self, ctx: &egui::Context) {
+        if self.update_installing {
+            return;
+        }
+        if self.updating {
+            let status = self.update_status.lock().unwrap().clone();
+            match status {
+                Some(Ok(path)) => {
+                    self.updating = false;
+                    self.update_ready = Some(path);
+                }
+                Some(Err(e)) => {
+                    self.updating = false;
+                    self.confirm_update = None;
+                    let msg = Self::update_error_message(&e);
+                    self.set_message(Some((false, msg, None)));
+                    return;
+                }
+                None => {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                    return;
+                }
+            }
+        }
+        let Some(path) = self.update_ready.clone() else { return };
+        // Antes de instalar se vuelve a comprobar: si hay una exportación o un envío en curso, la descarga
+        // queda lista y se instala recién cuando termine (nunca se corta el trabajo a la mitad).
+        if !self.busy_work().allows_install() {
+            if !self.update_ready_noticed {
+                self.update_ready_noticed = true;
+                self.confirm_update = None;
+                let v = self.update.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+                let msg = trf!(
+                    "La {v} ya está descargada. Se instala apenas termine lo que está en curso.",
+                    "Version {v} is downloaded. It will install as soon as what's in progress finishes.",
+                    "A {v} já foi baixada. Ela instala assim que o que está em andamento terminar."
+                );
+                self.set_message(Some((true, msg, None)));
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        match update::start_install(&path) {
+            Ok(()) => {
+                self.update_installing = true;
+                self.update_ready = None;
+                self.confirm_update = None;
+                crate::app::mode::close_tray();
+                Window::Settings.close();
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.update_ready = None;
+                self.confirm_update = None;
+                let msg = Self::update_error_message(&e.to_string());
+                self.set_message(Some((false, msg, None)));
+            }
+        }
+    }
+
+    fn update_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some((v, notes)) = self.confirm_update.clone() else { return };
+        let (mut install, mut later) = (false, false);
+        let cur = update::current();
+        let blocked = self.update_block_reason();
+        let sub = trf!(
+            "Tenés la {cur}. ClipEz se cierra y vuelve a abrir solo.",
+            "You have {cur}. ClipEz closes and reopens by itself.",
+            "Você tem a {cur}. O ClipEz fecha e abre de novo sozinho."
+        );
+        let title = trf!("Actualizar a la {v}", "Update to {v}", "Atualizar para a {v}");
+        let x = modal(ctx, "editor_update", &title, &sub, 520.0, |ui| {
+            if let Some(body) = notes.as_deref() {
+                modal_body(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(body.replace("**", "").replace('`', "")).color(muted())).wrap());
+                    });
+                });
+            }
+            if let Some(reason) = blocked.as_deref() {
+                modal_body(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(warn())).wrap());
+                });
+            }
+            modal_footer(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(blocked.is_none(), |ui| {
+                        if button_sized(ui, tr!("Actualizar", "Update", "Atualizar"), Kind::Primary, egui::vec2(120.0, 38.0)).clicked() {
+                            install = true;
+                        }
+                    });
+                    if button_sized(ui, tr!("Ahora no", "Not now", "Agora não"), Kind::Secondary, egui::vec2(120.0, 38.0)).clicked() {
+                        later = true;
+                    }
+                });
+            });
+        });
+        if install {
+            self.start_update();
+        }
+        if x || install || later {
+            self.confirm_update = None;
+        }
+    }
+
+    fn quit_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_quit {
+            return;
+        }
+        let mut quit = false;
+        let work_note = self.quit_work_note();
+        let title = tr!("¿Salir de ClipEz?", "Quit ClipEz?", "Sair do ClipEz?");
+        let sub = tr!("Deja de grabar y se cierra todo.", "Recording stops and everything closes.", "A gravação para e tudo é fechado.");
+        let x = modal(ctx, "editor_quit", title, sub, 480.0, |ui| {
+            modal_body(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr!(
+                            "Se cierran la grabadora, el editor y Ajustes.\n\nSi solo querés cerrar esta ventana, usá la X: ClipEz sigue grabando en segundo plano.",
+                            "The recorder, the editor and Settings close.\n\nIf you only want to close this window, use the X: ClipEz keeps recording in the background.",
+                            "O gravador, o editor e Ajustes são fechados.\n\nSe quiser só fechar esta janela, use o X: o ClipEz continua gravando em segundo plano."
+                        ))
+                        .color(muted()),
+                    )
+                    .wrap(),
+                );
+                if let Some(note) = work_note {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(note).color(warn())).wrap());
+                }
+            });
+            modal_footer(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button_sized(ui, tr!("Salir", "Quit", "Sair"), Kind::Danger, egui::vec2(120.0, 38.0)).clicked() {
+                        quit = true;
+                    }
+                    if button_sized(ui, tr!("Cancelar", "Cancel", "Cancelar"), Kind::Secondary, egui::vec2(120.0, 38.0)).clicked() {
+                        self.confirm_quit = false;
+                    }
+                });
+            });
+        });
+        if x {
+            self.confirm_quit = false;
+        }
+        if quit {
+            self.confirm_quit = false;
+            if let Some(j) = &self.job {
+                j.progress.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(dj) = &self.discord_job {
+                if !dj.progress.is_waiting_response() {
+                    dj.progress.request_cancel();
+                }
+            }
+            crate::app::mode::close_tray();
+            Window::Settings.close();
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn handle_nav_actions(&mut self, actions: Vec<crate::ui::nav::Action>) {
+        use crate::ui::nav::{Action, Section};
+        for action in actions {
+            match action {
+                Action::Go(Section::MisClips) => self.set_view(shell::View::Library),
+                Action::Go(Section::Editor) => self.set_view(shell::View::Edit),
+                Action::Go(Section::Exported) => self.set_view(shell::View::Outbox),
+                Action::Go(Section::Settings) => crate::app::nav_request::open_settings(),
+                Action::StartRecorder => crate::app::mode::Mode::Tray { background: false }.launch(),
+                Action::ToggleRecording => self.toggle_recording(),
+                Action::Update => {
+                    if let Some((v, _)) = self.update.clone() {
+                        self.confirm_update = Some((v.clone(), update::notes(&v)));
+                    }
+                }
+                Action::OpenClipsFolder => crate::ui_kit::window::open_folder(&self.cfg.output_dir),
+                Action::Quit => self.confirm_quit = true,
+            }
+        }
+    }
+
+    /// Pausa o reanuda la grabación desde la barra lateral del editor: lo escribe en config.json y le avisa a la bandeja.
+    fn toggle_recording(&mut self) {
+        let mut c = self.cfg.clone();
+        c.enabled = !c.enabled;
+        if config::save(&c).is_ok() {
+            self.cfg = c;
+            self.cfg_sig = config::config_sig();
+            crate::app::mode::post_tray(crate::app::mode::WM_RELOAD, 0);
+        }
     }
 }
 
@@ -547,6 +911,14 @@ impl EditorApp {
             style_popup: false,
             view_anim: crate::ui::motion::SpringState::with_preset(1.0, crate::ui::motion::SpringPreset::View),
             prev_view: shell::View::Library,
+            update: update::available(),
+            confirm_update: None,
+            updating: false,
+            update_status: Default::default(),
+            update_ready: None,
+            update_ready_noticed: false,
+            update_installing: false,
+            confirm_quit: false,
         };
         app.start_async_scan();
         // El watcher nace con el aviso inicial de "cambió algo" (su primera mirada); se lo come: el scan de
@@ -571,7 +943,20 @@ impl EditorApp {
         if let Some(v) = shell::View::from_env() {
             app.view = v;
         }
+        if let Some(dest) = crate::app::nav_request::take(Window::Editor) {
+            app.apply_nav_dest(dest);
+        }
         app
+    }
+
+    fn apply_nav_dest(&mut self, dest: crate::app::nav_request::Dest) {
+        use crate::app::nav_request::Dest;
+        match dest {
+            Dest::MisClips => self.set_view(shell::View::Library),
+            Dest::Editor => self.set_view(shell::View::Edit),
+            Dest::Exported => self.set_view(shell::View::Outbox),
+            Dest::Settings => {}
+        }
     }
 
     /// Agrega archivos a la biblioteca (y opcionalmente a la línea de tiempo).
@@ -607,7 +992,12 @@ impl EditorApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let modal = self.export_dlg.is_some() || self.crop.is_some() || self.confirm_close || self.library_dialog_open();
+        let modal = self.export_dlg.is_some()
+            || self.crop.is_some()
+            || self.confirm_close
+            || self.confirm_update.is_some()
+            || self.confirm_quit
+            || self.library_dialog_open();
         if ctx.wants_keyboard_input() || self.keys_editor.capturing.is_some() || modal {
             return;
         }
@@ -1135,4 +1525,68 @@ fn follow_panel_size(ctx: &egui::Context, id: &str, size: &mut f32, shown: f32) 
         *size = shown;
     }
     r.drag_stopped()
+}
+
+#[cfg(test)]
+mod busy_work_tests {
+    use super::*;
+
+    fn export_job() -> ExportJob {
+        ExportJob {
+            progress: std::sync::Arc::new(media::Progress::new()),
+            out: PathBuf::from("clip.mp4"),
+            size_cap: None,
+            copy_limit: None,
+            sources: Vec::new(),
+        }
+    }
+
+    fn discord_job() -> DiscordUploadJob {
+        DiscordUploadJob {
+            progress: std::sync::Arc::new(crate::discord::UploadProgress::new(10)),
+            result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            file: PathBuf::from("clip.mp4"),
+            from_library: false,
+        }
+    }
+
+    #[test]
+    fn busy_work_covers_every_combination() {
+        assert_eq!(BusyWork::of(false, false), BusyWork::None);
+        assert_eq!(BusyWork::of(true, false), BusyWork::Export);
+        assert_eq!(BusyWork::of(false, true), BusyWork::Discord);
+        assert_eq!(BusyWork::of(true, true), BusyWork::Both);
+        assert!(BusyWork::None.allows_install());
+        for w in [BusyWork::Export, BusyWork::Discord, BusyWork::Both] {
+            assert!(w.active(), "{w:?} tiene que bloquear la actualización");
+            assert!(!w.allows_install(), "{w:?} no se puede instalar mientras corre");
+        }
+    }
+
+    #[test]
+    fn active_jobs_block_update_and_warn_on_quit() {
+        let mut app = EditorApp::new(egui::Context::default(), None);
+        assert_eq!(app.busy_work(), BusyWork::None);
+        assert!(app.update_block_reason().is_none());
+        assert!(app.quit_work_note().is_none());
+
+        app.job = Some(export_job());
+        assert_eq!(app.busy_work(), BusyWork::Export);
+        assert!(!app.busy_work().allows_install());
+        assert!(app.update_block_reason().is_some());
+        assert!(app.quit_work_note().is_some());
+        app.job = None;
+
+        app.discord_job = Some(discord_job());
+        assert_eq!(app.busy_work(), BusyWork::Discord);
+        assert!(!app.busy_work().allows_install());
+        assert!(app.update_block_reason().is_some());
+        assert!(app.quit_work_note().is_some());
+
+        app.job = Some(export_job());
+        assert_eq!(app.busy_work(), BusyWork::Both);
+        assert!(!app.busy_work().allows_install());
+        assert!(app.update_block_reason().is_some());
+        assert!(app.quit_work_note().is_some());
+    }
 }

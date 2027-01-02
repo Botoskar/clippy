@@ -416,6 +416,52 @@ pub fn setup_style(ctx: &egui::Context) {
     apply_style(ctx, true);
 }
 
+/// Separa un `Shape::Rect` que tenga relleno y un borde fino o translúcido en dos formas:
+/// primero el relleno (sin borde) y después el borde (sin relleno).
+///
+/// epaint desvanece el relleno de un rect hacia el color del borde, no hacia transparente: con un
+/// borde fino translúcido (0.75 px) la malla terminaba en un filo duro con dientes de sierra en
+/// pills, tarjetas glass, popups y campos de egui. Separarlos deja que cada uno se suavice solo.
+/// Los bordes opacos de 1 px físico o más (por ejemplo Brutalist) se dejan como están.
+fn split_rect_edge(shape: &mut Shape, feather: f32) {
+    match shape {
+        Shape::Vec(shapes) => shapes.iter_mut().for_each(|s| split_rect_edge(s, feather)),
+        Shape::Rect(r) if r.fill.a() > 0 && !r.stroke.is_empty() && !(r.stroke.color.a() == 255 && r.stroke.width >= feather) => {
+            let mut border = *r;
+            border.fill = Color32::TRANSPARENT;
+            r.stroke = Stroke::NONE;
+            *shape = Shape::Vec(vec![Shape::Rect(*r), Shape::Rect(border)]);
+        }
+        _ => {}
+    }
+}
+
+/// Registra el pase de fin de cuadro que separa relleno y borde de cada `Shape::Rect` en todas las
+/// capas. Se llama una sola vez por ventana (Editor y Ajustes), nunca desde `apply_style`.
+/// Recorre las capas que egui conoce (`layer_ids`) más la de fondo. `Areas::set_state` suma un
+/// área nueva al orden en el mismo cuadro; su primer cuadro es una pasada invisible para medir
+/// tamaño y posición, así que ahí no hay nada que separar.
+pub fn install_edge_split_hook(ctx: &egui::Context) {
+    ctx.on_end_pass("split_glass_edges", Arc::new(|ctx: &egui::Context| {
+        // 1 px físico expresado en puntos: el umbral de los bordes duros que no hay que tocar.
+        let feather = 1.0 / ctx.pixels_per_point();
+        let mut ids: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+        let background = egui::LayerId::background();
+        if !ids.contains(&background) {
+            ids.push(background);
+        }
+        ctx.graphics_mut(|g| {
+            for id in ids {
+                if let Some(layer) = g.get_mut(id) {
+                    for i in 0..layer.next_idx().0 {
+                        layer.mutate_shape(egui::layers::ShapeIdx(i), |c| split_rect_edge(&mut c.shape, feather));
+                    }
+                }
+            }
+        });
+    }));
+}
+
 /// Aplica fuentes y colores de la interfaz (`light` = tema claro; la línea de tiempo sigue oscura).
 pub fn apply_style(ctx: &egui::Context, dark: bool) {
     let design = crate::ui::theme::tokens();
@@ -471,7 +517,7 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
     ctx.tessellation_options_mut(|o| {
         // Feathering explícito para suavizar bordes redondeados de pills y tarjetas.
         o.feathering = true;
-        o.feathering_size_in_pixels = 1.2;
+        o.feathering_size_in_pixels = 1.0;
         o.round_text_to_pixels = true;
     });
     ctx.options_mut(|o| {
@@ -927,9 +973,14 @@ fn button_impl(ui: &mut egui::Ui, glyph: Option<Glyph>, text: &str, kind: Kind, 
         let primary = matches!(kind, Kind::Primary | Kind::Selected | Kind::Accent);
         // Resplandor/acento y sombra suave de botón glass.
         if primary && enabled && t.finish != crate::ui::theme::SurfaceFinish::Brutalist {
-            let glow = crate::ui::theme::tokens().accent_glow;
-            shapes.push(Shape::rect_filled(rect.expand2(egui::vec2(2.0, 4.0)), radius + 2.0, Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), 26)));
-            shapes.push(Shape::rect_filled(rect.translate(egui::vec2(0.0, 2.0)), radius, Color32::from_black_alpha(if resp.hovered() { 70 } else { 45 })));
+            // Halo con blur real (antes eran dos rects duros que dejaban un escalón visible).
+            let glow = egui::epaint::Shadow {
+                offset: egui::vec2(0.0, 2.0),
+                blur: 10.0,
+                spread: 0.0,
+                color: Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), if resp.hovered() { 56 } else { 34 }),
+            };
+            shapes.push(Shape::from(glow.as_shape(rect, radius)));
         }
         if fill != Color32::TRANSPARENT {
             shapes.push(Shape::rect_filled(rect, radius, fill));
@@ -1543,7 +1594,10 @@ pub fn play_button(ui: &mut egui::Ui, playing: bool, size: f32) -> egui::Respons
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
 
     /// Tildes, ñ, ç y ã/õ de los tres idiomas.
     const ACENTOS: &str = "ÁÉÍÓÚÜÑáéíóúüñÇçÃãÕõÂâÊêÔôÀà";
@@ -1649,5 +1703,173 @@ mod tests {
             let time = "11:11.11  /  2:05.09";
             assert!(width(&digit_template(time)) + 0.01 >= width(time));
         });
+    }
+
+    fn glass_rect(fill: Color32, stroke: Stroke) -> Shape {
+        Shape::Rect(egui::epaint::RectShape::new(
+            Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(120.0, 50.0)),
+            12.0,
+            fill,
+            stroke,
+        ))
+    }
+
+    /// ¿El rect conserva relleno y un borde fino o translúcido a la vez (lo que el hook tiene que separar)?
+    fn pending(r: &egui::epaint::RectShape, feather: f32) -> bool {
+        r.fill.a() > 0 && !r.stroke.is_empty() && !(r.stroke.color.a() == 255 && r.stroke.width >= feather)
+    }
+
+    fn count_rects(shape: &Shape, pred: &impl Fn(&egui::epaint::RectShape) -> bool) -> usize {
+        match shape {
+            Shape::Vec(v) => v.iter().map(|s| count_rects(s, pred)).sum(),
+            Shape::Rect(r) if pred(r) => 1,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn split_rect_edge_separates_fill_and_translucent_border() {
+        let fill = Color32::from_rgba_premultiplied(20, 20, 30, 200);
+        let stroke = Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+        let mut shape = glass_rect(fill, stroke);
+        assert_eq!(count_rects(&shape, &|r| pending(r, 1.0)), 1);
+        split_rect_edge(&mut shape, 1.0);
+        let Shape::Vec(parts) = &shape else { panic!("el rect con borde fino debería quedar partido en Shape::Vec") };
+        assert_eq!(parts.len(), 2, "primero el relleno y después el borde");
+        let (Shape::Rect(fill_part), Shape::Rect(border_part)) = (&parts[0], &parts[1]) else { panic!("las dos partes deberían ser Shape::Rect") };
+        assert_eq!(fill_part.fill, fill);
+        assert!(fill_part.stroke.is_empty(), "el relleno va sin borde");
+        assert_eq!(fill_part.rect, border_part.rect);
+        assert_eq!(fill_part.rounding, border_part.rounding);
+        assert_eq!(border_part.fill, Color32::TRANSPARENT);
+        assert_eq!(border_part.stroke, stroke);
+        assert_eq!(count_rects(&shape, &|r| pending(r, 1.0)), 0);
+    }
+
+    #[test]
+    fn split_rect_edge_leaves_hard_borders_and_plain_fills_alone() {
+        let fill = Color32::from_rgb(40, 40, 52);
+        // Borde opaco de 2 px (Brutalist): no se toca.
+        let mut hard = glass_rect(fill, Stroke::new(2.0_f32, Color32::WHITE));
+        split_rect_edge(&mut hard, 1.0);
+        assert!(matches!(&hard, Shape::Rect(r) if r.fill == fill && r.stroke.width == 2.0 && r.stroke.color == Color32::WHITE));
+        // Borde opaco de exactamente 1 px físico: tampoco.
+        let mut one = glass_rect(fill, Stroke::new(1.0_f32, Color32::BLACK));
+        split_rect_edge(&mut one, 1.0);
+        assert!(matches!(&one, Shape::Rect(r) if r.fill == fill && r.stroke.color == Color32::BLACK));
+        // Sin borde o sin relleno: nada que separar.
+        let mut fill_only = glass_rect(fill, Stroke::NONE);
+        split_rect_edge(&mut fill_only, 1.0);
+        assert!(matches!(&fill_only, Shape::Rect(_)));
+        let mut border_only = glass_rect(Color32::TRANSPARENT, Stroke::new(0.75_f32, Color32::from_white_alpha(28)));
+        split_rect_edge(&mut border_only, 1.0);
+        assert!(matches!(&border_only, Shape::Rect(_)));
+        // Un borde opaco de 0.75 px es >= 1 px físico en una pantalla 2x: no se toca ahí; en 1x sí.
+        let mut scaled = glass_rect(fill, Stroke::new(0.75_f32, Color32::BLACK));
+        split_rect_edge(&mut scaled, 0.5);
+        assert!(matches!(&scaled, Shape::Rect(r) if r.fill == fill));
+        split_rect_edge(&mut scaled, 1.0);
+        assert!(matches!(&scaled, Shape::Vec(_)));
+    }
+
+    #[test]
+    fn no_rect_keeps_fill_and_translucent_stroke_together_after_split() {
+        let glass_fill = Color32::from_rgba_premultiplied(30, 32, 44, 180);
+        let soft = |a: u8| Stroke::new(0.75_f32, Color32::from_white_alpha(a));
+        let hard_fill = Color32::from_rgb(10, 10, 14);
+        let mut shapes = vec![
+            glass_rect(glass_fill, soft(28)),
+            Shape::Vec(vec![
+                glass_rect(glass_fill, soft(64)),
+                glass_rect(hard_fill, Stroke::new(2.0_f32, Color32::WHITE)),
+                Shape::Vec(vec![glass_rect(glass_fill, soft(10))]),
+            ]),
+            Shape::Rect(egui::epaint::RectShape::filled(Rect::from_min_size(Pos2::ZERO, egui::vec2(30.0, 30.0)), 6.0, glass_fill)),
+        ];
+        for shape in &mut shapes {
+            split_rect_edge(shape, 1.0);
+        }
+        let leftover: usize = shapes.iter().map(|s| count_rects(s, &|r| pending(r, 1.0))).sum();
+        assert_eq!(leftover, 0, "ningún rect debería conservar relleno y borde translúcido juntos");
+        // Los tres rects glass quedaron como relleno + borde, y el duro de Brutalist sigue entero.
+        let fills: usize = shapes.iter().map(|s| count_rects(s, &|r| r.fill.a() > 0 && r.stroke.is_empty())).sum();
+        let borders: usize = shapes.iter().map(|s| count_rects(s, &|r| r.fill == Color32::TRANSPARENT && !r.stroke.is_empty())).sum();
+        assert_eq!((fills, borders), (4, 3));
+        let hard: usize = shapes.iter().map(|s| count_rects(s, &|r| r.fill == hard_fill && r.stroke.width == 2.0)).sum();
+        assert_eq!(hard, 1);
+    }
+
+    #[test]
+    fn edge_split_hook_runs_at_end_of_pass_on_every_layer() {
+        let ctx = egui::Context::default();
+        install_edge_split_hook(&ctx);
+        // Conteos de la última pasada: el checker corre después del hook y ve las formas separadas.
+        let seen = Arc::new(std::sync::Mutex::new((0usize, 0usize, 0usize, 0usize)));
+        let s2 = seen.clone();
+        ctx.on_end_pass("chequear_bordes", Arc::new(move |ctx: &egui::Context| {
+            fn walk(shape: &Shape, feather: f32, hard: (Color32, f32), c: &mut (usize, usize, usize, usize)) {
+                match shape {
+                    Shape::Vec(v) => v.iter().for_each(|s| walk(s, feather, hard, c)),
+                    Shape::Rect(r) => {
+                        if r.fill.a() > 0 && r.stroke.is_empty() {
+                            c.0 += 1; // relleno separado (sin borde)
+                        }
+                        if r.fill == Color32::TRANSPARENT && !r.stroke.is_empty() {
+                            c.1 += 1; // borde separado (sin relleno)
+                        }
+                        if pending(r, feather) {
+                            c.2 += 1; // quedó relleno y borde translúcido juntos
+                        }
+                        if r.fill == hard.0 && r.stroke.width == hard.1 && r.stroke.color == Color32::WHITE {
+                            c.3 += 1; // borde duro intacto
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let feather = 1.0 / ctx.pixels_per_point();
+            let mut c = (0, 0, 0, 0);
+            let mut ids: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+            let background = egui::LayerId::background();
+            if !ids.contains(&background) {
+                ids.push(background);
+            }
+            ctx.graphics(|g| {
+                for id in ids {
+                    let Some(layer) = g.get(id) else { continue };
+                    for clipped in layer.all_entries() {
+                        walk(&clipped.shape, feather, (hard_fill(), 2.0), &mut c);
+                    }
+                }
+            });
+            *s2.lock().unwrap() = c;
+        }));
+        let glass_fill = Color32::from_rgba_premultiplied(24, 26, 38, 190);
+        let soft = Stroke::new(0.75_f32, Color32::from_white_alpha(30));
+        // Un área nueva ya está en el orden de capas en el mismo cuadro (`Areas::set_state`); su
+        // primer cuadro es una pasada invisible para medir, así que se calienta con una y se mide
+        // la siguiente (sin fade para que no atenúe colores).
+        let tarjeta = |ctx: &egui::Context| {
+            egui::Area::new(egui::Id::new("tarjeta_prueba")).fade_in(false).show(ctx, |ui| {
+                ui.painter().add(glass_rect(glass_fill, soft));
+            });
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| tarjeta(ctx));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            p.add(glass_rect(glass_fill, soft));
+            p.add(glass_rect(hard_fill(), Stroke::new(2.0_f32, Color32::WHITE)));
+            tarjeta(ctx);
+        });
+        let (fills, borders, leftover, hard) = *seen.lock().unwrap();
+        assert_eq!(leftover, 0, "ningún rect debería conservar relleno y borde translúcido juntos");
+        // Dos glass (fondo y tarjeta) partidos en relleno + borde, y el rect duro de Brutalist intacto.
+        assert_eq!(fills, 2, "rellenos separados: fondo y tarjeta");
+        assert_eq!(borders, 2, "los dos bordes finos quedaron como formas aparte");
+        assert_eq!(hard, 1, "el borde opaco de 2 px (Brutalist) no se toca");
+    }
+
+    fn hard_fill() -> Color32 {
+        Color32::from_rgb(20, 20, 20)
     }
 }

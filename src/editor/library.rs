@@ -62,6 +62,8 @@ pub struct Info {
     pub probe: Option<Probe>,
     pub error: Option<String>,
     pub cover: Option<egui::TextureHandle>,
+    /// Portada de 512 px solo para las casillas grandes de Bento visibles; se suelta al salir de pantalla.
+    pub cover_big: Option<egui::TextureHandle>,
     /// La tira: todas las miniaturas que va a tener, ordenadas por tiempo. La imagen de cada una llega
     /// después, primero las que se ven.
     pub thumbs: Vec<Thumb>,
@@ -79,6 +81,7 @@ pub struct Info {
     /// Tamaño y fecha del archivo cuando se leyó: si cambian, se vuelve a leer.
     stamp: Option<(u64, SystemTime)>,
     cover_requested: bool,
+    cover_big_requested: bool,
     strip_requested: bool,
     wave_requested: bool,
 }
@@ -177,8 +180,12 @@ pub(super) fn wait_while_playing() {
     }
 }
 
-/// Ancho en píxeles de la portada que se decodifica (la casilla grande de Bento mide algo más de 500 px).
-const COVER_WIDTH: u32 = 512;
+/// Ancho en píxeles de la portada base (tarjetas, lista y tira).
+const COVER_WIDTH: u32 = 256;
+/// Ancho de la portada grande, pedida solo para las casillas grandes de Bento visibles.
+const COVER_BIG_WIDTH: u32 = 512;
+/// Hilos para las portadas grandes (son pocas y de a una casilla visible a la vez).
+const COVER_BIG_THREADS: usize = 2;
 
 /// Hilos que sacan portadas a la vez: con una biblioteca grande, cuatro las hacen en la mitad de tiempo que uno.
 const COVER_THREADS: usize = 4;
@@ -189,6 +196,7 @@ const COVER_THREADS: usize = 4;
 pub struct Loader {
     pub info: Infos,
     covers: Queue,
+    covers_big: Queue,
     strips: Queue,
 }
 
@@ -196,10 +204,14 @@ impl Loader {
     pub fn new(ctx: egui::Context) -> Self {
         let info = Infos::default();
         std::thread::spawn(crate::clipcache::prune);
-        let (covers, strips, waves) = (Queue::default(), Queue::default(), Queue::default());
+        let (covers, covers_big, strips, waves) = (Queue::default(), Queue::default(), Queue::default(), Queue::default());
         for _ in 0..COVER_THREADS {
             let (info, queue, ctx) = (info.clone(), covers.clone(), ctx.clone());
             std::thread::spawn(move || worker(info, queue, ctx, cover));
+        }
+        for _ in 0..COVER_BIG_THREADS {
+            let (info, queue, ctx) = (info.clone(), covers_big.clone(), ctx.clone());
+            std::thread::spawn(move || worker(info, queue, ctx, cover_big));
         }
         {
             let (info, queue, ctx) = (info.clone(), waves.clone(), ctx.clone());
@@ -209,7 +221,7 @@ impl Loader {
             let (info, queue, ctx) = (info.clone(), strips.clone(), ctx.clone());
             std::thread::spawn(move || strip_worker(info, queue, waves, ctx));
         }
-        Self { info, covers, strips }
+        Self { info, covers, covers_big, strips }
     }
 
     /// Pone el archivo primero en la fila: lo último que se pidió es lo que se está mirando.
@@ -282,6 +294,69 @@ impl Loader {
     }
 
     /// Pide la tira de miniaturas y la forma de onda (prioridad: está en la línea de tiempo).
+    /// Pide la portada grande (512 px) para una casilla grande de Bento que se está viendo.
+    pub fn want_cover_big(&self, path: &Path, stamp: (u64, SystemTime)) {
+        let mut info = self.info.lock().unwrap();
+        let e = info.entry(path.to_path_buf()).or_default();
+        let mut strip = false;
+        let mut wave = false;
+        let mut base = false;
+        let mut changed = false;
+        if e.stamp != Some(stamp) {
+            strip = e.strip_requested;
+            wave = e.wave_requested;
+            base = e.cover_requested;
+            *e = Info { stamp: Some(stamp), ..Info::default() };
+            changed = true;
+        }
+        let big = !e.cover_big_requested && e.cover_big.is_none() && e.error.is_none();
+        e.cover_big_requested = true;
+        e.cover_requested |= base;
+        e.strip_requested |= strip;
+        e.wave_requested |= wave;
+        drop(info);
+        if changed {
+            if strip || wave {
+                Self::push(&self.strips, path);
+            }
+            if base {
+                Self::push(&self.covers, path);
+            }
+        }
+        if big {
+            Self::push(&self.covers_big, path);
+        }
+    }
+
+    /// Suelta las portadas grandes de las casillas que ya no están visibles (el TextureHandle se libera)
+    /// y saca de la fila las que todavía no habían llegado. Las que siguen visibles no se tocan.
+    pub fn release_big_covers(&self, visible: &HashSet<&Path>) {
+        {
+            let mut q = self.covers_big.0.lock().unwrap();
+            let mut kept = VecDeque::with_capacity(q.len());
+            while let Some(p) = q.pop_front() {
+                if visible.contains(p.as_path()) {
+                    kept.push_back(p);
+                }
+            }
+            *q = kept;
+        }
+        let mut dropped_tex = Vec::new();
+        {
+            let mut info = self.info.lock().unwrap();
+            for (p, e) in info.iter_mut() {
+                if visible.contains(p.as_path()) {
+                    continue;
+                }
+                if let Some(t) = e.cover_big.take() {
+                    dropped_tex.push(t);
+                }
+                e.cover_big_requested = false;
+            }
+        }
+        drop(dropped_tex);
+    }
+
     pub fn want_strip(&self, path: &Path) {
         let mut info = self.info.lock().unwrap();
         let e = info.entry(path.to_path_buf()).or_default();
@@ -392,6 +467,14 @@ fn cover(p: &Path, info: &Infos, ctx: &egui::Context) {
     }
 }
 
+fn cover_big(p: &Path, info: &Infos, ctx: &egui::Context) {
+    let Some(pr) = ensure_probe(p, info) else { return };
+    if let Some(img) = cover_image_w(p, &pr, COVER_BIG_WIDTH) {
+        let tex = ctx.load_texture(format!("cover_big:{}", p.display()), img, egui::TextureOptions::LINEAR);
+        info.lock().unwrap().entry(p.to_path_buf()).or_default().cover_big = Some(tex);
+    }
+}
+
 /// Motivo de un clip que se lee pero no se puede decodificar (mismo texto que muestra la vista previa).
 fn decode_error(pr: &Probe) -> String {
     if pr.codec() == "HEVC" {
@@ -413,8 +496,13 @@ fn decode_error(pr: &Probe) -> String {
 /// Portada: el fotograma clave anterior al segundo 1 (o a la mitad, si el clip es más corto), que sale de un
 /// solo cuadro. Por CPU: para una imagen suelta, abrir el decodificador por CPU tarda unos 60 ms y por GPU 300.
 /// Se saca a 512 px de ancho para que la casilla grande de Bento no se vea borrosa.
+/// La base se saca a 256 px de ancho; la casilla grande de Bento pide aparte la de 512.
 pub(super) fn cover_image(p: &Path, pr: &Probe) -> Option<egui::ColorImage> {
-    let (w, h) = fit(pr, COVER_WIDTH);
+    cover_image_w(p, pr, COVER_WIDTH)
+}
+
+fn cover_image_w(p: &Path, pr: &Probe, width: u32) -> Option<egui::ColorImage> {
+    let (w, h) = fit(pr, width);
     let mut v = Video::open_cpu(p, w, h).ok()?;
     v.key_frame_before((pr.duration / 2).min(10_000_000)).ok().flatten()
 }
@@ -1554,12 +1642,15 @@ pub const BENTO_TWO_MIN: f32 = 360.0;
 pub const BENTO_GAP: f32 = 12.0;
 pub const BENTO_BLOCK_GAP: f32 = 20.0;
 pub const BENTO_DAY_GAP: f32 = 16.0;
+/// Alto máximo del bloque Bento en modo de 4 columnas (en pantallas anchas no crece más).
+pub const BENTO_MAX_BLOCK_H: f32 = 320.0;
 
 /// Medida de las casillas de un bloque Bento: ancho y alto de la casilla chica según el ancho disponible.
 fn bento_small(width: f32) -> (f32, f32) {
     if width >= BENTO_WIDE_MIN {
         let w = ((width - 3.0 * BENTO_GAP) / 4.0).floor().max(1.0);
-        (w, (w * 9.0 / 16.0).round().max(1.0))
+        let max_small_h = ((BENTO_MAX_BLOCK_H - BENTO_GAP) / 2.0).floor().max(1.0);
+        (w, (w * 9.0 / 16.0).round().clamp(1.0, max_small_h))
     } else if width >= BENTO_TWO_MIN {
         let w = ((width - BENTO_GAP) / 2.0).floor().max(1.0);
         (w, (w * 9.0 / 16.0).round().max(1.0))
@@ -1574,7 +1665,7 @@ fn bento_block_height(count: usize, width: f32) -> f32 {
     if width >= BENTO_WIDE_MIN {
         2.0 * small_h + BENTO_GAP
     } else if width >= BENTO_TWO_MIN {
-        let big_h = (width * 9.0 / 16.0).round().max(1.0);
+        let big_h = (width * 9.0 / 16.0).round().clamp(1.0, BENTO_MAX_BLOCK_H);
         if count <= 1 {
             big_h
         } else {
@@ -1604,7 +1695,7 @@ fn place_bento_block(rects: &mut [egui::Rect], width: f32, y: f32, big_right: bo
             *r = Rect::from_min_size(Pos2::new(x, yy), Vec2::new(small_w, small_h));
         }
     } else if width >= BENTO_TWO_MIN {
-        let big_h = (width * 9.0 / 16.0).round().max(1.0);
+        let big_h = (width * 9.0 / 16.0).round().clamp(1.0, BENTO_MAX_BLOCK_H);
         rects[0] = Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(width, big_h));
         let top = y + big_h + BENTO_GAP;
         for (k, r) in rects.iter_mut().enumerate().skip(1) {
@@ -2477,7 +2568,7 @@ mod tests {
     }
 
     fn inert_loader() -> Loader {
-        Loader { info: Infos::default(), covers: Queue::default(), strips: Queue::default() }
+        Loader { info: Infos::default(), covers: Queue::default(), covers_big: Queue::default(), strips: Queue::default() }
     }
 
     #[test]

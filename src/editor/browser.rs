@@ -394,7 +394,26 @@ fn asset_meta(a: &Asset) -> String {
         None if a.imported => tr!("Importado", "Imported", "Importado").to_string(),
         None => tr!("Sin juego", "No game", "Sem jogo").to_string(),
     };
-    format!("{who} · {hm} · {}", fmt_bytes(a.size as f64))
+    let mut out = format!("{who} · {hm} · {}", fmt_bytes(a.size as f64));
+    if a.imported && a.game.is_some() {
+        out.push_str(" · ");
+        out.push_str(tr!("importado", "imported", "importado"));
+    }
+    out
+}
+
+/// Subtítulo de la tarjeta angosta del panel de Editar: peso y, si es importado, su marca; con la tarjeta
+/// angosta y el clip de hoy, también la hora.
+fn panel_card_sub(a: &Asset, width: f32) -> String {
+    let mut sub = format!("{}{}", fmt_bytes(a.size as f64), if a.imported { tr!(" · importado", " · imported", " · importado") } else { "" });
+    if width < 150.0 {
+        let off = library::local_offset_secs();
+        if library::local_day(a.modified, off) == library::local_day(std::time::SystemTime::now(), off) {
+            sub.push_str(" · ");
+            sub.push_str(&library::fmt_local_hm(a.modified, off));
+        }
+    }
+    sub
 }
 
 /// Texto completo al pasar el mouse por una tarjeta (grilla, lista o Bento).
@@ -432,7 +451,7 @@ fn draw_card_wave(painter: &egui::Painter, samples: &crate::clipcache::Wave, thu
     }
 }
 
-fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look) -> (egui::Response, bool, bool) {
+fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::Info>, look: Look, panel: bool) -> (egui::Response, bool, bool) {
     let Look { selected, used, dragged, copying, favorite } = look;
     let (resp, pressed) = card_response(ui, rect, ui.id().with(("asset", &a.path)));
     let thumb = card_thumb(rect);
@@ -496,7 +515,8 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
     }
     let title = one_line(p, a.title.clone(), FontId::proportional(13.0), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 6.0), title, text()));
-    let sub = one_line(p, asset_meta(a), FontId::proportional(11.5), rect.width() - 4.0);
+    let sub_text = if panel { panel_card_sub(a, rect.width()) } else { asset_meta(a) };
+    let sub = one_line(p, sub_text, FontId::proportional(11.5), rect.width() - 4.0);
     shapes.push(Shape::galley(Pos2::new(rect.left() + 2.0, thumb.bottom() + 25.0), sub, muted()));
     // Hover con elevación/escala sutil por spring.
     let scale = 1.0 + 0.022 * hover;
@@ -534,7 +554,6 @@ fn asset_card(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&library::I
         paint_pressed(ui, c, press(ui, &r), PRESS_DEPTH_ICON, plus);
         add = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(add_label()).clicked();
     }
-    ui.set_opacity(opacity);
     ui.set_opacity(opacity);
     let resp = resp.on_hover_text(asset_tooltip(a));
     (resp, add, fav_click)
@@ -702,7 +721,7 @@ fn asset_bento_tile(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&libr
     let rad = tok.corner_radius_md.min(14.0);
     let p = ui.painter();
     let mut shapes = vec![Shape::rect_filled(rect, rad, if hovered { control_hover() } else { control() })];
-    match info.and_then(|i| i.cover.as_ref()) {
+    match info.and_then(|i| i.cover_big.as_ref().or(i.cover.as_ref())) {
         Some(t) => shapes.push(cover_shape(t.id(), rect, rad)),
         None if copying.is_some() => {}
         None => {
@@ -717,18 +736,48 @@ fn asset_bento_tile(ui: &mut egui::Ui, rect: Rect, a: &Asset, info: Option<&libr
     if selected {
         shapes.push(Shape::rect_filled(rect, rad, HOVER_DIM));
     }
-    // Degradado del texto (Mesh con color por vértice): transparente arriba, negro abajo. El borde de abajo
-    // se angosta el radio de las esquinas para no salirse de la casilla redondeada.
-    let band = (rect.height() * 0.55).clamp(80.0, 170.0);
-    let grad_top = rect.bottom() - band;
-    let inset = rad.min(rect.height() * 0.4);
+    // Degradado del texto (Mesh con color por vértice): transparente arriba, negro abajo. Termina en una
+    // franja con las esquinas de abajo redondeadas, así no se sale de la casilla redondeada.
+    let rad_b = rad.min(rect.height() * 0.5);
+    let grad_bottom = (rect.bottom() - rad_b).max(rect.top());
+    let band = (rect.height() * 0.55).clamp(80.0, 170.0).min((grad_bottom - rect.top()).max(1.0));
+    let grad_top = grad_bottom - band;
+    let alpha_top = Color32::from_rgba_unmultiplied(0, 0, 0, 0);
+    let alpha_bot = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
     let mut mesh = egui::epaint::Mesh::default();
-    mesh.colored_vertex(Pos2::new(rect.left(), grad_top), Color32::from_rgba_unmultiplied(0, 0, 0, 0));
-    mesh.colored_vertex(Pos2::new(rect.right(), grad_top), Color32::from_rgba_unmultiplied(0, 0, 0, 0));
-    mesh.colored_vertex(Pos2::new(rect.left() + inset, rect.bottom() - 0.5), Color32::from_rgba_unmultiplied(0, 0, 0, 215));
-    mesh.colored_vertex(Pos2::new(rect.right() - inset, rect.bottom() - 0.5), Color32::from_rgba_unmultiplied(0, 0, 0, 215));
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(2, 1, 3);
+    let vert = |mesh: &mut egui::epaint::Mesh, pos: Pos2, col: Color32| -> u32 {
+        let idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos, col);
+        idx
+    };
+    let tl = vert(&mut mesh, Pos2::new(rect.left(), grad_top), alpha_top);
+    let tr = vert(&mut mesh, Pos2::new(rect.right(), grad_top), alpha_top);
+    let bl = vert(&mut mesh, Pos2::new(rect.left(), grad_bottom), alpha_bot);
+    let br = vert(&mut mesh, Pos2::new(rect.right(), grad_bottom), alpha_bot);
+    mesh.add_triangle(tl, tr, bl);
+    mesh.add_triangle(bl, tr, br);
+    if rad_b > 0.5 {
+        let mid = vert(&mut mesh, Pos2::new(rect.center().x, grad_bottom), alpha_bot);
+        let seg = 6;
+        let lc = Pos2::new(rect.left() + rad_b, rect.bottom() - rad_b);
+        let rc = Pos2::new(rect.right() - rad_b, rect.bottom() - rad_b);
+        let mut prev = bl;
+        for k in 0..=seg {
+            let a = std::f32::consts::PI - (std::f32::consts::FRAC_PI_2 * k as f32 / seg as f32);
+            let pt = Pos2::new(lc.x + rad_b * a.cos(), lc.y + rad_b * a.sin());
+            let idx = vert(&mut mesh, pt, alpha_bot);
+            mesh.add_triangle(mid, prev, idx);
+            prev = idx;
+        }
+        for k in 0..=seg {
+            let a = std::f32::consts::FRAC_PI_2 - (std::f32::consts::FRAC_PI_2 * k as f32 / seg as f32);
+            let pt = Pos2::new(rc.x + rad_b * a.cos(), rc.y + rad_b * a.sin());
+            let idx = vert(&mut mesh, pt, alpha_bot);
+            mesh.add_triangle(mid, prev, idx);
+            prev = idx;
+        }
+        mesh.add_triangle(mid, prev, br);
+    }
     shapes.push(Shape::mesh(mesh));
     if used {
         let c = rect.min + egui::vec2(41.0, 16.0);
@@ -1419,19 +1468,26 @@ impl EditorApp {
             let vis_lo = (view.top() - view_pad).max(0.0);
             let vis_hi = view.bottom() + view_pad;
             let mut visible_paths = HashSet::new();
+            let mut visible_big = HashSet::new();
             for (ci, rect) in layout.iter().enumerate() {
                 if rect.max.y < vis_lo || rect.min.y > vis_hi {
                     continue;
                 }
                 if let GridCell::Asset(ai) = &cells[ci] {
-                    visible_paths.insert(assets[*ai].path.as_path());
+                    let path = assets[*ai].path.as_path();
+                    visible_paths.insert(path);
                     self.loader.want_cover(&assets[*ai].path, (assets[*ai].size, assets[*ai].modified));
+                    if view_kind == LibView::Bento && rect.width() >= 400.0 {
+                        visible_big.insert(path);
+                        self.loader.want_cover_big(&assets[*ai].path, (assets[*ai].size, assets[*ai].modified));
+                    }
                     // La tarjeta sólo muestra portada, forma de onda y duración: la tira de miniaturas
                     // queda para el inspector y la línea de tiempo.
                     self.loader.want_wave(&assets[*ai].path);
                 }
             }
             self.loader.prune_covers(&visible_paths);
+            self.loader.release_big_covers(&visible_big);
             let info = self.loader.info.lock().unwrap();
             for (ci, rect) in layout.iter().enumerate() {
                 let rect = rect.translate(origin.to_vec2());
@@ -1492,7 +1548,7 @@ impl EditorApp {
                             favorite: favorites.contains(&a.path),
                         };
                         let (r, add, fav) = match view_kind {
-                            LibView::Grid => asset_card(ui, rect, a, info.get(&a.path), look),
+                            LibView::Grid => asset_card(ui, rect, a, info.get(&a.path), look, matches!(source, LibGridSource::Panel)),
                             LibView::List => asset_list_row(ui, rect, a, info.get(&a.path), look),
                             LibView::Bento => asset_bento_tile(ui, rect, a, info.get(&a.path), look),
                         };

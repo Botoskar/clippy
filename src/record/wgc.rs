@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use windows::core::Interface;
-use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -30,6 +30,9 @@ use crate::log::log;
 
 /// Cuántos cuadros guarda el pool: el triple buffer del compositor.
 const BUFFERS: i32 = 3;
+
+/// Intervalo mínimo entre cuadros que se le pide a la captura, en 100 ns (1 ms: sin tope en la práctica).
+const MIN_INTERVAL: i64 = 10_000;
 
 pub struct Wgc {
     pool: Direct3D11CaptureFramePool,
@@ -83,6 +86,9 @@ impl Wgc {
                 flag.store(true, Ordering::Relaxed);
                 Ok(())
             }))?;
+            // Sin esto Windows entrega como mucho un cuadro cada ~16,7 ms (en un monitor de 200 Hz, cada 20 ms: 50 por
+            // segundo) y el video repite cuadros. Las versiones de Windows que no lo tienen devuelven error y siguen igual.
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: MIN_INTERVAL });
             session.StartCapture()?;
             eprintln!("wgc-open: ok");
             Ok(Self { pool, session, _item: item, _token: token, closed, size, last_time: 0, cursor, d3d })
@@ -107,10 +113,10 @@ impl Wgc {
     }
 
     /// Saca los cuadros nuevos que haya (no bloquea) y se queda con el más nuevo: el video va a cuadros
-    /// fijos, los intermedios no los ve nadie. Devuelve la textura con su marca (100 ns) para copiarla al
-    /// toque a la textura propia: el pool la reusa en el cuadro siguiente.
-    pub fn poll(&mut self) -> Result<Option<(ID3D11Texture2D, i64)>> {
-        let mut newest: Option<(ID3D11Texture2D, i64)> = None;
+    /// fijos, los intermedios no los ve nadie. Devuelve la textura con su marca (100 ns) y el cuadro, que hay que
+    /// soltar recién después de copiarla: al soltarlo, el pool puede volver a escribir encima.
+    pub fn poll(&mut self) -> Result<Option<(ID3D11Texture2D, i64, Direct3D11CaptureFrame)>> {
+        let mut newest: Option<(ID3D11Texture2D, i64, Direct3D11CaptureFrame)> = None;
         for _ in 0..8 {
             let frame = match self.pool.TryGetNextFrame() {
                 Ok(f) => f,
@@ -135,13 +141,13 @@ impl Wgc {
                 newest = None;
                 log(&format!("la captura de Windows pasa a {}x{}", content.Width, content.Height));
             } else {
-                newest = Some((tex, t));
+                newest = Some((tex, t, frame));
             }
         }
         match newest {
-            Some((tex, t)) => {
+            Some((tex, t, frame)) => {
                 self.last_time = t;
-                Ok(Some((tex, t)))
+                Ok(Some((tex, t, frame)))
             }
             None => Ok(None),
         }

@@ -271,7 +271,7 @@ impl Converter {
     }
 
     /// El pts del último cuadro encolado (aunque ya se haya entregado): quien convierte lo consulta para no
-    /// encolar dos veces el mismo cuadro (la conversión temprana del que sigue y la de su cuadro, por ejemplo).
+    /// encolar dos veces el mismo cuadro.
     pub fn last_enqueued(&self) -> Option<i64> {
         self.last_pts
     }

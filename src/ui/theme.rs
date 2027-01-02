@@ -43,6 +43,8 @@ pub enum SurfaceFinish {
     Classic,
     /// Radios mínimos, bordes duros y sombra desplazada.
     Brutalist,
+    /// Estudio: plano y sobrio, sin vidrio ni orbes; radios 8/12/16 y borde de 1 px.
+    Studio,
 }
 
 /// Skin de color / acento.
@@ -62,15 +64,18 @@ pub enum ColorSkin {
     Pearl,
     /// Verde azulado con degradado y acento turquesa.
     Aurora,
+    /// Esmeralda con acento verde.
+    Emerald,
 }
 
 impl SurfaceFinish {
-    pub const ALL: [SurfaceFinish; 5] = [
+    pub const ALL: [SurfaceFinish; 6] = [
         SurfaceFinish::Prism,
         SurfaceFinish::Liquid,
         SurfaceFinish::Obsidian,
         SurfaceFinish::Classic,
         SurfaceFinish::Brutalist,
+        SurfaceFinish::Studio,
     ];
 
     pub fn label(self) -> &'static str {
@@ -80,6 +85,7 @@ impl SurfaceFinish {
             SurfaceFinish::Obsidian => "Obsidian",
             SurfaceFinish::Classic => "Classic",
             SurfaceFinish::Brutalist => "Brutalist",
+            SurfaceFinish::Studio => crate::i18n::tr!("Estudio", "Studio", "Estúdio"),
         }
     }
 
@@ -88,10 +94,16 @@ impl SurfaceFinish {
     pub fn is_glass(self) -> bool {
         matches!(self, SurfaceFinish::Prism | SurfaceFinish::Liquid | SurfaceFinish::Obsidian)
     }
+
+    /// ¿Es un acabado plano, sin orbes ni degradado ambiental?
+    pub fn is_flat(self) -> bool {
+        matches!(self, SurfaceFinish::Brutalist | SurfaceFinish::Studio)
+    }
 }
 
 impl ColorSkin {
-    pub const ALL: [ColorSkin; 6] = [ColorSkin::Default, ColorSkin::Ruby, ColorSkin::Oxid, ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora];
+    pub const ALL: [ColorSkin; 7] =
+        [ColorSkin::Default, ColorSkin::Ruby, ColorSkin::Oxid, ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora, ColorSkin::Emerald];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -101,6 +113,7 @@ impl ColorSkin {
             ColorSkin::Onyx => crate::i18n::tr!("Ónix", "Onyx", "Ônix"),
             ColorSkin::Pearl => crate::i18n::tr!("Perla", "Pearl", "Pérola"),
             ColorSkin::Aurora => "Aurora",
+            ColorSkin::Emerald => crate::i18n::tr!("Esmeralda", "Emerald", "Esmeralda"),
         }
     }
 
@@ -115,6 +128,7 @@ impl ColorSkin {
             ColorSkin::Onyx => rgb((99, 102, 241)),
             ColorSkin::Pearl => rgb((165, 180, 252)),
             ColorSkin::Aurora => rgb((139, 92, 246)),
+            ColorSkin::Emerald => rgb((18, 207, 144)),
         };
         (accent, if dark { secondary } else { mix(secondary, rgb((20, 20, 24)), 0.25) })
     }
@@ -153,6 +167,8 @@ fn skin_colors(skin: ColorSkin, dark: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
         (ColorSkin::Pearl, false) => ((248, 251, 255), (3, 105, 161)),
         (ColorSkin::Aurora, true) => ((4, 8, 9), (45, 212, 191)),
         (ColorSkin::Aurora, false) => ((247, 252, 251), (15, 118, 110)),
+        (ColorSkin::Emerald, true) => ((6, 9, 8), (0, 188, 125)),
+        (ColorSkin::Emerald, false) => ((246, 251, 248), (4, 120, 87)),
     }
 }
 
@@ -197,15 +213,30 @@ pub struct ThemeTokens {
     pub bg_ambient_orbs: [Color32; 3],
 
     pub panel_fill: Color32,
+    /// Relleno de tarjetas (en los acabados viejos, igual a `panel_fill`).
+    pub card_fill: Color32,
+    /// Relleno de campos de texto (en los acabados viejos, igual a `control_fill`).
+    pub input_fill: Color32,
     pub panel_elevated_fill: Color32,
     /// Lo que flota encima de otra cosa (diálogos, menús): casi opaco, para que no se lea lo de abajo.
     pub overlay_fill: Color32,
     pub panel_stroke_top: Color32,
     pub panel_stroke_bottom: Color32,
 
+    /// Fondo y texto del ítem activo de la navegación (en los acabados viejos, acento y `on_accent`).
+    pub nav_active: Color32,
+    pub nav_active_fg: Color32,
+    /// Fondo y texto de la opción elegida de un control segmentado (en los acabados viejos, acento y `on_accent`).
+    pub seg_active: Color32,
+    pub seg_active_fg: Color32,
+    /// Interruptor apagado (en los acabados viejos, la mezcla de siempre).
+    pub toggle_off: Color32,
+
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
+    /// Texto más tenue (encabezados de sección, contadores); en los acabados viejos, igual a `text_muted`.
+    pub text_faint: Color32,
 
     pub accent: Color32,
     pub accent_hover: Color32,
@@ -244,7 +275,10 @@ pub struct ThemeTokens {
 
 impl ThemeTokens {
     pub fn new(dark: bool, skin: ColorSkin, finish: SurfaceFinish) -> Self {
-        let (canvas_rgb, accent_rgb) = skin_colors(skin, dark);
+        let studio = finish == SurfaceFinish::Studio;
+        let (skin_canvas_rgb, accent_rgb) = skin_colors(skin, dark);
+        // Estudio usa siempre su propio canvas (negro puro / gris muy claro) con el acento de la skin.
+        let canvas_rgb = if studio { if dark { (0, 0, 0) } else { (244, 244, 245) } } else { skin_canvas_rgb };
         let canvas = rgb(canvas_rgb);
         let accent = rgb(accent_rgb);
         let white = rgb((255, 255, 255));
@@ -253,6 +287,13 @@ impl ThemeTokens {
         // Radios, specularidad, borde y sombras según acabado.
         let (radii, glass_alpha, specularity, border_width, panel_rgb, panel_alpha, surface_alpha, shadow_1, shadow_2) =
             match finish {
+                SurfaceFinish::Studio => {
+                    let radii = (8.0, 12.0, 16.0, 999.0);
+                    let shadow1 = shadow(0.0, 2.0, 8.0, 0.0, 40);
+                    let shadow2 = shadow(0.0, 10.0, 28.0, 0.0, 72);
+                    let panel = if dark { (4, 5, 6) } else { (255, 255, 255) };
+                    (radii, 0.0, 0.0, 1.0, panel, 255u8, 255u8, shadow1, shadow2)
+                }
                 SurfaceFinish::Prism => {
                     let radii = (10.0, 16.0, 22.0, 999.0);
                     let shadow1 = shadow(0.0, 6.0, 26.0, 0.0, 62);
@@ -304,7 +345,12 @@ impl ThemeTokens {
         // En oscuro, `rgba()` (unmultiplied) funciona bien. En claro premultiplicamos en gamma y
         // subimos el alfa mínimo de los paneles glass: así no se saturan a blanco y se ve el degradado.
         let elevated_rgb = mix(rgb(panel_rgb), white, 0.07).to_tuple();
-        let (panel_fill, panel_elevated_fill, overlay_fill) = if dark {
+        let (panel_fill, panel_elevated_fill, overlay_fill) = if studio {
+            // Estudio: superficies opacas con su propia escala (panel, elevado/overlay y tarjeta).
+            let panel = rgb(panel_rgb);
+            let elevated = rgb(if dark { (13, 14, 16) } else { (255, 255, 255) });
+            (panel, elevated, elevated)
+        } else if dark {
             (
                 rgba(panel_rgb, panel_alpha),
                 rgba(elevated_rgb, panel_alpha.saturating_add(12)),
@@ -319,16 +365,19 @@ impl ThemeTokens {
         };
 
         // Bordes suaves y translúcidos para los acabados glass: sin filos blancos ni líneas negras.
-        // Brutalist conserva su borde duro y esquinas rectas.
+        // Brutalist conserva su borde duro y esquinas rectas; Studio usa su borde de 1 px opaco.
         let border_rgb = if dark { white } else { black };
+        let studio_stroke = rgb(if dark { (23, 23, 25) } else { (228, 228, 231) });
         let panel_stroke_top = match finish {
             SurfaceFinish::Brutalist => border_rgb,
+            SurfaceFinish::Studio => studio_stroke,
             SurfaceFinish::Classic => with_alpha(text_color(dark, 0), if dark { 0.065 } else { 0.08 }),
             SurfaceFinish::Prism => with_alpha(mix(white, accent, 0.28), if dark { 0.11 } else { 0.15 }),
             _ => with_alpha(white, if dark { 0.055 * specularity } else { 0.16 * specularity }),
         };
         let panel_stroke_bottom = match finish {
             SurfaceFinish::Brutalist => border_rgb,
+            SurfaceFinish::Studio => studio_stroke,
             SurfaceFinish::Classic => with_alpha(text_color(dark, 0), if dark { 0.14 } else { 0.10 }),
             SurfaceFinish::Prism => with_alpha(black, if dark { 0.22 } else { 0.10 }),
             _ => with_alpha(black, if dark { 0.22 } else { 0.10 }),
@@ -337,11 +386,20 @@ impl ThemeTokens {
         let accent_hover = mix(accent, if dark { white } else { black }, if dark { 0.18 } else { 0.14 });
         let on_accent = if dark { rgb((12, 12, 18)) } else { rgb((255, 255, 255)) };
 
-        let text_primary = text_color(dark, 0);
-        // Más contraste que antes: los textos secundarios y el placeholder tienen que leerse
-        // claramente también sobre los acabados glass.
-        let text_secondary = if dark { rgb((216, 220, 235)) } else { rgb((58, 62, 78)) };
-        let text_muted = if dark { rgb((172, 177, 198)) } else { rgb((88, 93, 112)) };
+        let (text_primary, text_secondary, text_muted, text_faint) = if studio {
+            if dark {
+                (rgb((250, 250, 250)), rgb((212, 212, 216)), rgb((161, 161, 161)), rgb((124, 124, 128)))
+            } else {
+                (rgb((24, 24, 27)), rgb((63, 63, 70)), rgb((95, 96, 104)), rgb((107, 107, 115)))
+            }
+        } else {
+            let primary = text_color(dark, 0);
+            // Más contraste que antes: los textos secundarios y el placeholder tienen que leerse
+            // claramente también sobre los acabados glass.
+            let secondary = if dark { rgb((216, 220, 235)) } else { rgb((58, 62, 78)) };
+            let muted = if dark { rgb((172, 177, 198)) } else { rgb((88, 93, 112)) };
+            (primary, secondary, muted, muted)
+        };
 
         let (danger, success, warning, live) = if dark {
             (rgb((255, 105, 115)), rgb((74, 222, 128)), rgb((251, 191, 36)), rgb((235, 85, 85)))
@@ -350,7 +408,7 @@ impl ThemeTokens {
         };
 
         let orbs = match finish {
-            SurfaceFinish::Brutalist => [Color32::TRANSPARENT; 3],
+            SurfaceFinish::Brutalist | SurfaceFinish::Studio => [Color32::TRANSPARENT; 3],
             SurfaceFinish::Classic => {
                 if dark {
                     [with_alpha(accent, 0.05), with_alpha(accent, 0.035), with_alpha(white, 0.02)]
@@ -366,6 +424,7 @@ impl ThemeTokens {
                     ColorSkin::Onyx => rgb((99, 102, 241)),
                     ColorSkin::Pearl => rgb((165, 180, 252)),
                     ColorSkin::Aurora => rgb((139, 92, 246)),
+                    ColorSkin::Emerald => rgb((18, 207, 144)),
                 };
                 let third = rgb((45, 212, 191));
                 if dark {
@@ -382,6 +441,7 @@ impl ThemeTokens {
                     ColorSkin::Onyx => rgb((99, 102, 241)),
                     ColorSkin::Pearl => rgb((165, 180, 252)),
                     ColorSkin::Aurora => rgb((139, 92, 246)),
+                    ColorSkin::Emerald => rgb((18, 207, 144)),
                 };
                 if dark {
                     [with_alpha(accent, 0.22), with_alpha(second, 0.14), with_alpha(white, 0.05)]
@@ -417,6 +477,7 @@ impl ThemeTokens {
         };
 
         let control_fill = match finish {
+            SurfaceFinish::Studio => rgb(if dark { (13, 14, 16) } else { (241, 241, 243) }),
             SurfaceFinish::Classic | SurfaceFinish::Brutalist => {
                 if dark { rgb((32, 32, 34)) } else { rgb((235, 235, 240)) }
             }
@@ -425,10 +486,37 @@ impl ThemeTokens {
             _ => with_alpha(if dark { white } else { black }, if dark { 0.02 } else { 0.06 }),
         };
         let control_hover = match finish {
+            SurfaceFinish::Studio => rgb(if dark { (23, 24, 27) } else { (231, 231, 234) }),
             SurfaceFinish::Classic | SurfaceFinish::Brutalist => {
                 if dark { rgb((48, 48, 52)) } else { rgb((222, 222, 230)) }
             }
             _ => with_alpha(if dark { white } else { black }, if dark { 0.045 } else { 0.11 }),
+        };
+
+        let card_fill = if studio {
+            rgb(if dark { (9, 10, 12) } else { (250, 250, 250) })
+        } else {
+            panel_fill
+        };
+        let input_fill = if studio {
+            rgb(if dark { (10, 10, 10) } else { (255, 255, 255) })
+        } else {
+            control_fill
+        };
+        let (nav_active, nav_active_fg) = if studio {
+            (rgb(if dark { (15, 15, 15) } else { (233, 233, 236) }), text_primary)
+        } else {
+            (accent, on_accent)
+        };
+        let (seg_active, seg_active_fg) = if studio {
+            (rgb(if dark { (35, 37, 41) } else { (255, 255, 255) }), text_primary)
+        } else {
+            (accent, on_accent)
+        };
+        let toggle_off = if studio {
+            rgb(if dark { (35, 36, 37) } else { (212, 212, 216) })
+        } else {
+            mix(text_muted, canvas, 0.6)
         };
 
         let panel_base = rgb(panel_rgb);
@@ -449,13 +537,21 @@ impl ThemeTokens {
             bg_surface,
             bg_ambient_orbs: orbs,
             panel_fill,
+            card_fill,
+            input_fill,
             panel_elevated_fill,
             overlay_fill,
             panel_stroke_top,
             panel_stroke_bottom,
+            nav_active,
+            nav_active_fg,
+            seg_active,
+            seg_active_fg,
+            toggle_off,
             text_primary,
             text_secondary,
             text_muted,
+            text_faint,
             accent,
             accent_hover,
             on_accent,
@@ -579,7 +675,7 @@ pub fn active_dark() -> bool {
 /// de las skins nuevas (Brutalist siempre queda plano). No depende de que los orbes tengan alfa:
 /// un degradado con los orbes en cero se tiene que seguir pintando igual.
 fn wants_ambient_mesh(t: &ThemeTokens) -> bool {
-    let gradient = t.finish != SurfaceFinish::Brutalist && skin_gradient(t.skin, t.dark).is_some();
+    let gradient = !t.finish.is_flat() && skin_gradient(t.skin, t.dark).is_some();
     gradient || t.bg_ambient_orbs.iter().any(|c| c.a() > 0)
 }
 
@@ -648,7 +744,7 @@ fn ambient_cache() -> &'static RwLock<Option<(AmbientKey, Mesh)>> {
 /// Color base del fondo ambiental en (u, v) normalizados: el degradado de las skins nuevas
 /// (smoothstep de 0.35u + 0.65v) o el canvas liso de siempre. Brutalist queda siempre plano.
 fn ambient_base(t: &ThemeTokens, u: f32, v: f32) -> Color32 {
-    let gradient = if t.finish == SurfaceFinish::Brutalist { None } else { skin_gradient(t.skin, t.dark) };
+    let gradient = if t.finish.is_flat() { None } else { skin_gradient(t.skin, t.dark) };
     let Some((a, b)) = gradient else {
         return t.bg_canvas;
     };
@@ -814,15 +910,17 @@ mod tests {
     fn finish_and_skin_serialize_lowercase() {
         assert_eq!(serde_json::to_string(&SurfaceFinish::Prism).unwrap(), "\"prism\"");
         assert_eq!(serde_json::to_string(&SurfaceFinish::Brutalist).unwrap(), "\"brutalist\"");
+        assert_eq!(serde_json::to_string(&SurfaceFinish::Studio).unwrap(), "\"studio\"");
         assert_eq!(serde_json::to_string(&ColorSkin::Default).unwrap(), "\"default\"");
         assert_eq!(serde_json::to_string(&ColorSkin::Oxid).unwrap(), "\"oxid\"");
+        assert_eq!(serde_json::to_string(&ColorSkin::Emerald).unwrap(), "\"emerald\"");
         assert_eq!(SurfaceFinish::default(), SurfaceFinish::Liquid);
         assert_eq!(ColorSkin::default(), ColorSkin::Default);
     }
 
     #[test]
     fn new_skins_serialize_and_roundtrip() {
-        for (skin, name) in [(ColorSkin::Onyx, "onyx"), (ColorSkin::Pearl, "pearl"), (ColorSkin::Aurora, "aurora")] {
+        for (skin, name) in [(ColorSkin::Onyx, "onyx"), (ColorSkin::Pearl, "pearl"), (ColorSkin::Aurora, "aurora"), (ColorSkin::Emerald, "emerald")] {
             assert_eq!(serde_json::to_string(&skin).unwrap(), format!("\"{name}\""));
             let back: ColorSkin = serde_json::from_str(&format!("\"{name}\"")).unwrap();
             assert_eq!(back, skin);
@@ -831,12 +929,12 @@ mod tests {
             let json = serde_json::to_string(&skin).unwrap();
             assert_eq!(serde_json::from_str::<ColorSkin>(&json).unwrap(), skin);
         }
-        // Los seis skins son distintos y están todos en ALL.
+        // Las siete skins son distintas y están todas en ALL.
         let mut names: Vec<String> = ColorSkin::ALL.iter().map(|s| serde_json::to_string(s).unwrap()).collect();
         names.sort();
         names.dedup();
         assert_eq!(names.len(), ColorSkin::ALL.len());
-        assert_eq!(ColorSkin::ALL.len(), 6);
+        assert_eq!(ColorSkin::ALL.len(), 7);
         for skin in ColorSkin::ALL {
             assert!(!skin.label().is_empty());
         }
@@ -849,6 +947,8 @@ mod tests {
             (ColorSkin::Onyx, (6, 6, 9), (167, 139, 250), (250, 250, 252), (109, 40, 217)),
             (ColorSkin::Pearl, (5, 7, 11), (125, 196, 245), (248, 251, 255), (3, 105, 161)),
             (ColorSkin::Aurora, (4, 8, 9), (45, 212, 191), (247, 252, 251), (15, 118, 110)),
+            // Esmeralda: su canvas es el de los acabados viejos; en Estudio el canvas es siempre #000 / #F4F4F5.
+            (ColorSkin::Emerald, (6, 9, 8), (0, 188, 125), (246, 251, 248), (4, 120, 87)),
         ];
         for (skin, dc, da, lc, la) in cases {
             let dark = ThemeTokens::new(true, skin, SurfaceFinish::Liquid);
@@ -981,6 +1081,13 @@ mod tests {
         assert!(wants_ambient_mesh(&old));
         old.bg_ambient_orbs = [Color32::TRANSPARENT; 3];
         assert!(!wants_ambient_mesh(&old));
+        // Studio queda plano aunque la skin tenga degradado.
+        let mut st = ThemeTokens::new(true, ColorSkin::Onyx, SurfaceFinish::Studio);
+        assert!(!wants_ambient_mesh(&st));
+        st.bg_ambient_orbs = [Color32::TRANSPARENT; 3];
+        assert!(!wants_ambient_mesh(&st));
+        assert_eq!(ambient_base(&st, 0.0, 0.0), st.bg_canvas);
+        assert_eq!(ambient_base(&st, 1.0, 1.0), st.bg_canvas);
     }
 
     #[test]
@@ -998,6 +1105,140 @@ mod tests {
         assert_eq!(classic.panel_fill.a(), 255, "Classic es opaco");
         let prism = ThemeTokens::new(true, ColorSkin::Default, SurfaceFinish::Prism);
         assert!(prism.specularity > 1.0);
+        let studio = ThemeTokens::new(true, ColorSkin::Emerald, SurfaceFinish::Studio);
+        assert_eq!((studio.corner_radius_sm, studio.corner_radius_md, studio.corner_radius_lg), (8.0, 12.0, 16.0));
+        assert_eq!(studio.pill_radius, 999.0);
+        assert_eq!(studio.border_width, 1.0);
+        assert_eq!(studio.glass_alpha, 0.0);
+        assert!(studio.bg_ambient_orbs.iter().all(|c| c.a() == 0));
+        assert_eq!(studio.panel_fill.a(), 255);
+        assert_eq!(studio.card_fill.a(), 255);
+        assert_eq!(studio.overlay_fill.a(), 255);
+        assert_eq!(studio.panel_elevated_fill.a(), 255);
+        assert_eq!(studio.bg_surface.a(), 255);
+        assert!(SurfaceFinish::Brutalist.is_flat());
+        assert!(SurfaceFinish::Studio.is_flat());
+        assert!(!SurfaceFinish::Liquid.is_flat());
+    }
+
+    #[test]
+    fn studio_tokens_match_the_table() {
+        let d = ThemeTokens::new(true, ColorSkin::Emerald, SurfaceFinish::Studio);
+        let l = ThemeTokens::new(false, ColorSkin::Emerald, SurfaceFinish::Studio);
+        let rgb_of = |c: Color32| (c.r(), c.g(), c.b());
+        // Oscuro / claro de Estudio con Esmeralda.
+        assert_eq!(rgb_of(d.bg_canvas), (0, 0, 0));
+        assert_eq!(rgb_of(l.bg_canvas), (244, 244, 245));
+        assert_eq!(rgb_of(d.panel_fill), (4, 5, 6));
+        assert_eq!(rgb_of(l.panel_fill), (255, 255, 255));
+        assert_eq!(rgb_of(d.card_fill), (9, 10, 12));
+        assert_eq!(rgb_of(l.card_fill), (250, 250, 250));
+        assert_eq!(rgb_of(d.input_fill), (10, 10, 10));
+        assert_eq!(rgb_of(l.input_fill), (255, 255, 255));
+        assert_eq!(rgb_of(d.nav_active), (15, 15, 15));
+        assert_eq!(rgb_of(l.nav_active), (233, 233, 236));
+        assert_eq!(d.nav_active_fg, d.text_primary);
+        assert_eq!(l.nav_active_fg, l.text_primary);
+        assert_eq!(rgb_of(d.seg_active), (35, 37, 41));
+        assert_eq!(rgb_of(l.seg_active), (255, 255, 255));
+        assert_eq!(d.seg_active_fg, d.text_primary);
+        assert_eq!(l.seg_active_fg, l.text_primary);
+        assert_eq!(rgb_of(d.toggle_off), (35, 36, 37));
+        assert_eq!(rgb_of(l.toggle_off), (212, 212, 216));
+        assert_eq!(rgb_of(d.text_faint), (124, 124, 128));
+        assert_eq!(rgb_of(l.text_faint), (107, 107, 115));
+        assert_eq!(rgb_of(d.text_primary), (250, 250, 250));
+        assert_eq!(rgb_of(l.text_primary), (24, 24, 27));
+        assert_eq!(rgb_of(d.text_muted), (161, 161, 161));
+        assert_eq!(rgb_of(l.text_muted), (95, 96, 104));
+        assert_eq!(rgb_of(d.panel_stroke_top), (23, 23, 25));
+        assert_eq!(rgb_of(d.panel_stroke_bottom), (23, 23, 25));
+        assert_eq!(rgb_of(l.panel_stroke_top), (228, 228, 231));
+        assert_eq!(rgb_of(l.panel_stroke_bottom), (228, 228, 231));
+        assert_eq!(rgb_of(d.control_fill), (13, 14, 16));
+        assert_eq!(rgb_of(d.control_hover), (23, 24, 27));
+        assert_eq!(rgb_of(l.control_fill), (241, 241, 243));
+        assert_eq!(rgb_of(l.control_hover), (231, 231, 234));
+        // Acento de Esmeralda.
+        assert_eq!(rgb_of(d.accent), (0, 188, 125));
+        assert_eq!(rgb_of(l.accent), (4, 120, 87));
+        // Estudio con cualquier skin usa el mismo canvas.
+        for skin in ColorSkin::ALL {
+            assert_eq!(rgb_of(ThemeTokens::new(true, skin, SurfaceFinish::Studio).bg_canvas), (0, 0, 0));
+            assert_eq!(rgb_of(ThemeTokens::new(false, skin, SurfaceFinish::Studio).bg_canvas), (244, 244, 245));
+        }
+    }
+
+    #[test]
+    fn old_finishes_keep_their_colors_and_fallbacks() {
+        let rgb_of = |c: Color32| (c.r(), c.g(), c.b());
+        // Classic oscuro con la skin neutra: valores de siempre, sin cambios por los tokens nuevos.
+        let classic = ThemeTokens::new(true, ColorSkin::Default, SurfaceFinish::Classic);
+        assert_eq!(rgb_of(classic.bg_canvas), (10, 11, 16));
+        assert_eq!(rgb_of(classic.accent), (96, 165, 255));
+        assert_eq!(rgb_of(classic.panel_fill), (22, 22, 24));
+        assert_eq!(rgb_of(classic.text_primary), (245, 247, 252));
+        assert_eq!(rgb_of(classic.text_secondary), (216, 220, 235));
+        assert_eq!(rgb_of(classic.text_muted), (172, 177, 198));
+        assert_eq!(rgb_of(classic.control_fill), (32, 32, 34));
+        assert_eq!(rgb_of(classic.control_hover), (48, 48, 52));
+        // Liquid oscuro con la skin neutra: panel translúcido de siempre.
+        let liquid = ThemeTokens::new(true, ColorSkin::Default, SurfaceFinish::Liquid);
+        assert_eq!(rgb_of(liquid.bg_canvas), (10, 11, 16));
+        assert_eq!(liquid.panel_fill.a(), 195);
+        assert_eq!(liquid.panel_fill, ThemeTokens::new(true, ColorSkin::Default, SurfaceFinish::Liquid).panel_fill);
+        // Los tokens nuevos caen a los de siempre en todos los acabados viejos.
+        for dark in [true, false] {
+            for skin in [ColorSkin::Default, ColorSkin::Ruby, ColorSkin::Oxid, ColorSkin::Onyx, ColorSkin::Pearl, ColorSkin::Aurora] {
+                for finish in [SurfaceFinish::Prism, SurfaceFinish::Liquid, SurfaceFinish::Obsidian, SurfaceFinish::Classic, SurfaceFinish::Brutalist] {
+                    let t = ThemeTokens::new(dark, skin, finish);
+                    let tag = format!("{skin:?}/{finish:?}/dark={dark}");
+                    assert_eq!(t.card_fill, t.panel_fill, "card_fill en {tag}");
+                    assert_eq!(t.input_fill, t.control_fill, "input_fill en {tag}");
+                    assert_eq!(t.nav_active, t.accent, "nav_active en {tag}");
+                    assert_eq!(t.nav_active_fg, t.on_accent, "nav_active_fg en {tag}");
+                    assert_eq!(t.seg_active, t.accent, "seg_active en {tag}");
+                    assert_eq!(t.seg_active_fg, t.on_accent, "seg_active_fg en {tag}");
+                    assert_eq!(t.text_faint, t.text_muted, "text_faint en {tag}");
+                    assert_eq!(t.toggle_off, mix(t.text_muted, t.bg_canvas, 0.6), "toggle_off en {tag}");
+                }
+            }
+        }
+        // Esmeralda en acabados viejos: canvas propio de la skin.
+        let em_old = ThemeTokens::new(true, ColorSkin::Emerald, SurfaceFinish::Liquid);
+        assert_eq!(rgb_of(em_old.bg_canvas), (6, 9, 8));
+        let em_old_l = ThemeTokens::new(false, ColorSkin::Emerald, SurfaceFinish::Liquid);
+        assert_eq!(rgb_of(em_old_l.bg_canvas), (246, 251, 248));
+    }
+
+    #[test]
+    fn muted_and_faint_text_readable_on_panel_card_and_control() {
+        let over = |c: Color32, bg: Color32| {
+            let m = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - c.a() as f32 / 255.0)).min(255.0) as u8;
+            Color32::from_rgb(m(c.r(), bg.r()), m(c.g(), bg.g()), m(c.b(), bg.b()))
+        };
+        let cr = |a: Color32, b: Color32| {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        for dark in [true, false] {
+            for skin in ColorSkin::ALL {
+                for finish in SurfaceFinish::ALL {
+                    let t = ThemeTokens::new(dark, skin, finish);
+                    let panel = over(t.panel_fill, t.bg_canvas);
+                    // En los acabados viejos la tarjeta es el mismo panel; en Estudio es opaca y propia.
+                    let card = if t.card_fill == t.panel_fill { panel } else { over(t.card_fill, panel) };
+                    let ctrl = over(t.control_fill, panel);
+                    let tag = format!("{skin:?}/{finish:?}/dark={dark}");
+                    for (name, fg) in [("text_muted", t.text_muted), ("text_faint", t.text_faint)] {
+                        for (surface, bg) in [("panel", panel), ("tarjeta", card), ("control", ctrl)] {
+                            let ratio = cr(fg, bg);
+                            assert!(ratio >= 4.0, "{name} sobre {surface}: {ratio:.2} en {tag}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

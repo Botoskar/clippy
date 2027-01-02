@@ -62,6 +62,7 @@ pub mod colors {
         control_hover: Color32,
         text: Color32,
         muted: Color32,
+        faint: Color32,
         strong: Color32,
         on_strong: Color32,
         accent: Color32,
@@ -89,7 +90,7 @@ pub mod colors {
             let canvas = t.bg_canvas;
             let on_strong = if dark { Color32::from_rgb(12, 12, 16) } else { Color32::from_rgb(250, 250, 252) };
             Self {
-                card: t.panel_fill,
+                card: t.card_fill,
                 keycap_body: t.keycap_body,
                 keycap_face_lo: t.keycap_face_lo,
                 keycap_face_hi: t.keycap_face_hi,
@@ -100,6 +101,7 @@ pub mod colors {
                 control_hover: t.control_hover,
                 text: t.text_primary,
                 muted: t.text_muted,
+                faint: t.text_faint,
                 strong: t.text_primary,
                 on_strong,
                 accent: t.accent,
@@ -179,6 +181,9 @@ pub mod colors {
     }
     pub fn muted() -> Color32 {
         with(|p| p.muted)
+    }
+    pub fn faint() -> Color32 {
+        with(|p| p.faint)
     }
     pub fn strong() -> Color32 {
         with(|p| p.strong)
@@ -484,7 +489,7 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
     v.panel_fill = tokens.bg_canvas;
     v.window_fill = tokens.overlay_fill;
     v.window_stroke = Stroke::new(tokens.border_width, tokens.panel_stroke_top);
-    v.extreme_bg_color = tokens.control_fill;
+    v.extreme_bg_color = tokens.input_fill;
     v.faint_bg_color = tokens.panel_fill;
     // Texto seleccionado: fondo con acento de la skin y letra legible.
     v.selection.bg_fill = tokens.selection;
@@ -1090,7 +1095,7 @@ pub fn hero_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 pub fn caption(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title.to_uppercase()).size(11.5).color(muted()).extra_letter_spacing(1.2));
+    ui.label(RichText::new(title.to_uppercase()).size(11.5).color(colors::faint()).extra_letter_spacing(1.2));
     ui.add_space(4.0);
 }
 

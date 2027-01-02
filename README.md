@@ -100,8 +100,9 @@ Todo en `%APPDATA%\Clippy`: `config.json`, `editor.json`, `session.json`, `libra
 
 1. Subir la versión en `Cargo.toml`.
 2. En GitHub → Actions → **Build** → *Run workflow*, con el tag (por ejemplo `v0.3.0`) y
-   "Publicar el release" tildado. El workflow compila y sube `ClipEz.exe` al release de este repo
-   (si no existe, lo crea como borrador). Sin tildarlo, igual compila y deja el exe como artefacto descargable.
+   "Publicar el release" tildado. El workflow compila y sube `ClipEz.exe` y la licencia `OFL.txt` de la
+   tipografía al release de este repo (si no existe, lo crea como borrador). Sin tildarlo, igual compila y
+   deja el exe como artefacto descargable.
 3. Escribir el texto del release para quien usa la app (ClipEz lo muestra como novedades: títulos `#`,
    viñetas `-` y párrafos, sin `**` ni comillas invertidas) y recién ahí publicarlo. Un release publicado
    sin texto no muestra novedades.
@@ -111,3 +112,7 @@ Todo en `%APPDATA%\Clippy`: `config.json`, `editor.json`, `session.json`, `libra
 [GPL-3.0-or-later](LICENSE). Podés usar, estudiar, cambiar y redistribuir ClipEz; si distribuís una
 versión modificada, tiene que ser con su código y bajo la misma licencia. El nombre "ClipEz" y su
 ícono no se pueden usar para identificar versiones modificadas.
+
+La interfaz usa **Plus Jakarta Sans** © The Plus Jakarta Sans Project Authors (Tokotype), bajo la
+[SIL Open Font License 1.1](assets/fonts/OFL.txt). El texto completo de la licencia está en
+`assets/fonts/OFL.txt` y se publica junto con cada release.

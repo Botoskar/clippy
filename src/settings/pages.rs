@@ -403,6 +403,15 @@ impl SettingsApp {
                     });
                 });
             });
+            hint(
+                ui,
+                LABEL_W + COLUMN_GAP,
+                tr!(
+                    "Tipografía: Plus Jakarta Sans (SIL OFL 1.1)",
+                    "Typeface: Plus Jakarta Sans (SIL OFL 1.1)",
+                    "Tipografia: Plus Jakarta Sans (SIL OFL 1.1)"
+                ),
+            );
             self.finish_check(ui.ctx());
             if let Some(note) = self.check_note.clone() {
                 hint(ui, LABEL_W + COLUMN_GAP, note);

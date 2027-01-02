@@ -69,7 +69,7 @@ pub fn hdr_white(name: &str) -> Option<f32> {
         }
         // Encendido (bit 1) y no forzado a color amplio sin HDR (bit 2, algunas notebooks).
         let bits = color.Anonymous.value;
-        (bits & 0b110 == 0b010 && white.SDRWhiteLevel > 0).then(|| white.SDRWhiteLevel as f32 / 1000.0)
+        (bits & 0b110 == 0b010 && white.SDRWhiteLevel > 0).then_some(white.SDRWhiteLevel as f32 / 1000.0)
     }
 }
 

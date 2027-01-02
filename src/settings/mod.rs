@@ -133,6 +133,8 @@ impl SettingsApp {
         let ui = appearance::load();
         let ui_sig = appearance::ui_sig();
         appearance::apply_appearance(&ctx, &ui);
+        // Una sola vez por ventana: separa relleno y borde de los rects glass al cerrar cada cuadro.
+        crate::ui_kit::theme::install_edge_split_hook(&ctx);
         let cfg = config::load();
         let out_dir = cfg.output_dir.clone();
         let watcher = Watcher::new(ctx.clone(), out_dir.clone(), true);

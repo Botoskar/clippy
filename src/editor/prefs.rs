@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::export::Quality;
-use super::library::LibSort;
+use super::library::{LibSort, LibView};
 use super::shortcuts::Keys;
 use crate::log::app_dir;
 
@@ -34,6 +34,8 @@ pub(super) struct Prefs {
     pub(super) magnet: bool,
     /// Orden de la vista Mis clips (los filtros no se guardan).
     pub(super) lib_sort: LibSort,
+    /// Vista de Mis clips: cuadrícula, lista o Bento.
+    pub(super) lib_view: LibView,
     /// Panel de detalles abierto en Mis clips.
     pub(super) lib_details: bool,
 }
@@ -53,6 +55,7 @@ impl Default for Prefs {
             lane_split: 0.6,
             magnet: true,
             lib_sort: LibSort::ModifiedDesc,
+            lib_view: LibView::Grid,
             lib_details: true,
         }
     }
@@ -90,18 +93,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_editor_json_gets_default_sort_and_details() {
+    fn old_editor_json_gets_default_sort_view_and_details() {
         let old: Prefs = serde_json::from_str(r#"{"export_height":1080,"magnet":false}"#).unwrap();
         assert_eq!(old.export_height, 1080);
         assert!(!old.magnet);
         assert_eq!(old.lib_sort, LibSort::ModifiedDesc);
+        assert_eq!(old.lib_view, LibView::Grid);
         assert!(old.lib_details);
         // Lo nuevo se guarda y se vuelve a leer igual.
         let mut p = old.clone();
         p.lib_sort = LibSort::TitleAsc;
+        p.lib_view = LibView::Bento;
         p.lib_details = false;
         let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back.lib_sort, LibSort::TitleAsc);
+        assert_eq!(back.lib_view, LibView::Bento);
         assert!(!back.lib_details);
+        let list: Prefs = serde_json::from_str(r#"{"lib_view":"List"}"#).unwrap();
+        assert_eq!(list.lib_view, LibView::List);
     }
 }

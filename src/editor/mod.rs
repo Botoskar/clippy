@@ -827,6 +827,7 @@ impl EditorApp {
         let prefs = Prefs::load();
         let mut browser = Browser::default();
         browser.lib_sort = prefs.lib_sort;
+        browser.lib_view = prefs.lib_view;
         let watcher = Watcher::new(ctx.clone(), cfg.output_dir.clone(), true);
         browser::drag_cursor_hook(&ctx);
         let mut app = Self {

@@ -8,7 +8,7 @@ use crate::ui_kit::theme::*;
 use crate::ui_kit::window::{open_folder, open_recycle_bin};
 
 use super::browser::{Dialog, Dragged, LibraryDo, Target};
-use super::library::{self, Asset, GameSel, LibFilter, LibSort};
+use super::library::{self, Asset, GameSel, LibFilter, LibSort, LibView};
 use super::shortcuts::{self, Act};
 use super::EditorApp;
 
@@ -34,6 +34,7 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let prev_filter = app.browser.lib_filter.clone();
     let prev_facets = app.browser.facets.clone();
     let prev_sort = app.browser.lib_sort;
+    let prev_view = app.browser.lib_view;
 
     let row_w = ui.available_width();
     let usable = (row_w - COLUMN_GAP).max(0.0);
@@ -127,6 +128,10 @@ pub(super) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.prefs.lib_sort = app.browser.lib_sort;
         app.prefs.save();
     }
+    if app.browser.lib_view != prev_view {
+        app.prefs.lib_view = app.browser.lib_view;
+        app.prefs.save();
+    }
     app.finish_library_actions(actions);
 }
 
@@ -154,7 +159,7 @@ fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
         }
         egui::ComboBox::from_id_salt("lib_sort")
             .selected_text(app.browser.lib_sort.label())
-            .width(140.0)
+            .width(132.0)
             .show_ui(ui, |ui| {
                 for s in LibSort::CHOICES {
                     if ui.selectable_label(app.browser.lib_sort == s, s.label()).clicked() {
@@ -162,6 +167,7 @@ fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
                     }
                 }
             });
+        view_selector(ui, app);
         let details = app.prefs.lib_details;
         let details_label = tr!("Detalles", "Details", "Detalhes");
         let details_tip = tr!("Mostrar u ocultar el panel de detalles", "Show or hide the details panel", "Mostrar ou ocultar o painel de detalhes");
@@ -191,6 +197,37 @@ fn controls_row(ui: &mut egui::Ui, app: &mut EditorApp) {
     if toggle_details {
         app.prefs.lib_details = !app.prefs.lib_details;
         app.prefs.save();
+    }
+}
+
+/// Selector de vista de Mis clips (Cuadrícula / Lista / Bento) con íconos propios; la vista elegida se
+/// guarda en editor.json y no toca la selección ni los filtros.
+fn view_selector(ui: &mut egui::Ui, app: &mut EditorApp) {
+    const BTN_W: f32 = 28.0;
+    let h = CONTROL_HEIGHT;
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(BTN_W * LibView::CHOICES.len() as f32, h), Sense::hover());
+    let t = crate::ui::theme::tokens();
+    let rad = t.corner_radius_md.min(8.0);
+    let stroke = if t.finish == crate::ui::theme::SurfaceFinish::Brutalist { t.border_width } else { t.border_width.min(1.0) };
+    ui.painter().rect_filled(outer, rad, t.control_fill);
+    ui.painter().rect_stroke(outer.shrink(0.5), rad, Stroke::new(stroke, t.panel_stroke_top));
+    for (i, &v) in LibView::CHOICES.iter().enumerate() {
+        let rect = Rect::from_min_size(Pos2::new(outer.left() + i as f32 * BTN_W, outer.top()), Vec2::new(BTN_W, h));
+        let resp = ui.interact(rect, ui.id().with(("lib_view_btn", i)), Sense::click());
+        let active = app.browser.lib_view == v;
+        let mut shapes = Vec::new();
+        if active {
+            shapes.push(egui::Shape::rect_filled(rect.shrink(2.0), (rad - 1.0).max(2.0), t.seg_active));
+        } else if resp.hovered() {
+            shapes.push(egui::Shape::rect_filled(rect.shrink(2.0), (rad - 1.0).max(2.0), t.control_hover));
+        }
+        let col = if active { t.text_primary } else if resp.hovered() { t.text_secondary } else { t.text_muted };
+        shapes.extend(glyph(v.glyph(), rect.center(), 15.0, col));
+        paint_pressed(ui, rect.center(), press(ui, &resp), PRESS_DEPTH_ICON, shapes);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(v.label()).clicked() && !active {
+            app.browser.lib_view = v;
+            app.browser.set_scroll = Some(0.0);
+        }
     }
 }
 

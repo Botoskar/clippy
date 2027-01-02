@@ -118,10 +118,13 @@ struct SettingsApp {
     /// Transición suave entre páginas (fade + slide vertical).
     page_anim: crate::ui::motion::SpringState,
     prev_page: Page,
-    /// Paleta de búsqueda global (Ctrl+K), con el catálogo leído al abrirla.
+    /// Paleta de búsqueda global (Ctrl+K), con el catálogo leído en segundo plano al abrirla.
     palette: Palette,
     palette_assets: Vec<Asset>,
     palette_gen: u64,
+    palette_combo: crate::editor::Combo,
+    palette_hint: String,
+    palette_scan: Option<Shared<Vec<Asset>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -200,6 +203,9 @@ impl SettingsApp {
             palette: Palette::default(),
             palette_assets: Vec::new(),
             palette_gen: 0,
+            palette_combo: crate::editor::palette_binding(),
+            palette_hint: crate::editor::palette_label(),
+            palette_scan: None,
         };
         s.refresh_discord_masked();
         // Prueba (CLIPPY_TEST_PAGE=atajos o general): abre en esa página, para sacar capturas sin tocar el mouse
@@ -227,34 +233,62 @@ impl SettingsApp {
             }
             return;
         }
-        if !palette::ctrl_k_pressed(ctx) {
+        let combo = self.palette_combo.clone();
+        // Si la tecla de la paleta no tiene Ctrl/Alt, mientras se escribe en un campo es texto, no atajo.
+        let allowed = combo.ctrl || combo.alt || !ctx.wants_keyboard_input();
+        if !allowed || !crate::editor::combo_pressed(ctx, &combo) {
             return;
         }
         if self.palette.active {
             self.palette.close(ctx);
             return;
         }
-        let (_, _, catalog) = library::scan_library(&self.cfg.output_dir, None, &library::load_imported());
-        self.palette_assets = catalog;
+        // El catálogo se lee en un hilo para no congelar la ventana al abrir la paleta.
+        self.palette_assets.clear();
         self.palette_gen = self.palette_gen.wrapping_add(1);
+        let root = self.cfg.output_dir.clone();
+        let shared: Shared<Vec<Asset>> = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let out = shared.clone();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let (_, _, catalog) = library::scan_library(&root, None, &library::load_imported());
+            *out.lock().unwrap() = Some(catalog);
+            ctx_bg.request_repaint();
+        });
+        self.palette_scan = Some(shared);
         self.palette.open();
+    }
+
+    fn finish_palette_scan(&mut self, ctx: &egui::Context) {
+        let Some(shared) = &self.palette_scan else { return };
+        let done = shared.lock().unwrap().take();
+        match done {
+            Some(catalog) => {
+                self.palette_assets = catalog;
+                self.palette_gen = self.palette_gen.wrapping_add(1);
+                self.palette_scan = None;
+            }
+            None => ctx.request_repaint_after(Duration::from_millis(100)),
+        }
     }
 
     fn palette_overlay(&mut self, ctx: &egui::Context) {
         if !self.palette.active {
             return;
         }
-        let chosen = palette::show(ctx, &mut self.palette, &self.palette_assets, self.palette_gen, palette::Place::Settings, None, "Ctrl + K");
+        let hint = self.palette_hint.clone();
+        let chosen = palette::show(ctx, &mut self.palette, &self.palette_assets, self.palette_gen, palette::Place::Settings, None, &hint, false);
         if let Some(c) = chosen {
             self.apply_palette_choice(c);
         }
     }
 
     fn apply_palette_choice(&mut self, chosen: palette::Chosen) {
-        use crate::app::nav_request::{self, Dest};
+        use crate::app::nav_request::{self, Dest, Target};
         use crate::editor::palette::{Action, Chosen};
         match chosen {
-            Chosen::Clip { .. } | Chosen::Game { .. } => nav_request::open_editor(Dest::MisClips),
+            Chosen::Clip { path, .. } => nav_request::open_editor_target(Dest::MisClips, Some(Target::Clip(path))),
+            Chosen::Game { key } => nav_request::open_editor_target(Dest::MisClips, Some(Target::Game(key))),
             Chosen::Action(a) => match a {
                 Action::GoLibrary => nav_request::open_editor(Dest::MisClips),
                 Action::GoEdit => nav_request::open_editor(Dest::Editor),
@@ -439,6 +473,8 @@ impl SettingsApp {
         }
         if ev.app {
             let _ = crate::app::nav_request::take(Window::Settings);
+            self.palette_combo = crate::editor::palette_binding();
+            self.palette_hint = crate::editor::palette_label();
             self.main_running = find_tray().is_some();
             self.recorder = status::load();
             // La grabadora escribe update.json cuando encuentra una versión nueva: el botón aparece al toque,
@@ -671,6 +707,7 @@ impl eframe::App for SettingsApp {
         i18n::set(self.cfg.language);
         self.poll_outside(ctx);
         self.palette_keys(ctx);
+        self.finish_palette_scan(ctx);
         self.capture_key(ctx);
         self.finish_update(ctx);
         self.finish_discord_test(ctx);

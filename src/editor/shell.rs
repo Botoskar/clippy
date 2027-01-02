@@ -70,11 +70,11 @@ impl EditorApp {
             if !self.updating {
                 self.update = update::available();
             }
-            if let Some(dest) = crate::app::nav_request::take(Window::Editor) {
+            if let Some(req) = crate::app::nav_request::take(Window::Editor) {
                 if self.modal_open() || self.fullscreen.is_some() {
                     crate::log::log("navegación: pedido descartado (hay un modal abierto)");
                 } else {
-                    self.apply_nav_dest(dest);
+                    self.apply_nav_request(req);
                 }
             }
         }
@@ -103,7 +103,7 @@ impl EditorApp {
             || self.help.is_some()
     }
 
-    fn recorder_live(&self) -> LiveState {
+    pub(super) fn recorder_live(&self) -> LiveState {
         status::live(self.main_running, self.cfg.enabled, &self.recorder)
     }
 

@@ -746,7 +746,8 @@ fn search_box(ui: &mut egui::Ui, app: &mut EditorApp, width: f32) {
     let find_hint = trf!("Buscar ({find_key})", "Find ({find_key})", "Buscar ({find_key})");
     let edit = ui.add(
         egui::TextEdit::singleline(&mut app.browser.query)
-            .desired_width(width.max(100.0))
+            // egui suma el margen horizontal (10 + 10) al desired_width: se lo restamos para no pasarnos del ancho.
+            .desired_width((width.max(120.0) - 20.0).max(40.0))
             .margin(egui::vec2(10.0, 7.0))
             .hint_text(RichText::new(find_hint).color(tok.text_secondary)),
     );

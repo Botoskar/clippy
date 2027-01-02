@@ -73,18 +73,23 @@ impl Action {
 }
 
 /// Acciones disponibles según la ventana; en Ajustes las de navegación abren el editor.
-pub fn action_list(place: Place) -> Vec<Action> {
+/// "Guardar clip" solo se ofrece si la grabadora está activa (cerrada o en pausa fallaría en silencio).
+pub fn action_list(place: Place, save_clip_available: bool) -> Vec<Action> {
     match place {
-        Place::Editor => vec![
-            Action::GoLibrary,
-            Action::GoEdit,
-            Action::GoOutbox,
-            Action::OpenSettings,
-            Action::Import,
-            Action::SaveClip,
-            Action::Help,
-            Action::OpenFolder,
-        ],
+        Place::Editor => {
+            let mut out = vec![
+                Action::GoLibrary,
+                Action::GoEdit,
+                Action::GoOutbox,
+                Action::OpenSettings,
+                Action::Import,
+            ];
+            if save_clip_available {
+                out.push(Action::SaveClip);
+            }
+            out.extend([Action::Help, Action::OpenFolder]);
+            out
+        }
         Place::Settings => vec![Action::GoLibrary, Action::GoEdit, Action::GoOutbox, Action::OpenFolder],
     }
 }
@@ -192,9 +197,9 @@ pub fn search_games(assets: &[Asset], query: &str) -> Vec<(String, String, usize
 }
 
 /// Acciones que coinciden con la búsqueda (sin texto: todas las de ese lugar, en orden fijo).
-pub fn search_actions(place: Place, query: &str) -> Vec<Action> {
+pub fn search_actions(place: Place, query: &str, save_clip_available: bool) -> Vec<Action> {
     let q = library::fold_search(query.trim());
-    let mut rows: Vec<(Action, u8, usize)> = action_list(place)
+    let mut rows: Vec<(Action, u8, usize)> = action_list(place, save_clip_available)
         .into_iter()
         .enumerate()
         .filter_map(|(i, a)| {
@@ -207,7 +212,7 @@ pub fn search_actions(place: Place, query: &str) -> Vec<Action> {
 }
 
 /// Arma todas las filas: clips (hasta 8), juegos y acciones, en ese orden.
-pub fn build_items(assets: &[Asset], query: &str, place: Place) -> Vec<Item> {
+pub fn build_items(assets: &[Asset], query: &str, place: Place, save_clip_available: bool) -> Vec<Item> {
     let mut items = Vec::new();
     for i in search_clips(assets, query, MAX_CLIPS) {
         let a = &assets[i];
@@ -224,7 +229,7 @@ pub fn build_items(assets: &[Asset], query: &str, place: Place) -> Vec<Item> {
     for (key, name, count) in search_games(assets, query) {
         items.push(Item::Game { key, name, count });
     }
-    for a in search_actions(place, query) {
+    for a in search_actions(place, query, save_clip_available) {
         items.push(Item::Action(a));
     }
     items
@@ -232,16 +237,6 @@ pub fn build_items(assets: &[Asset], query: &str, place: Place) -> Vec<Item> {
 
 fn edit_id() -> egui::Id {
     egui::Id::new("palette_query")
-}
-
-/// Ctrl+K (o Cmd+K) apretado en este cuadro, para ventanas que no tienen los atajos del editor (Ajustes).
-pub fn ctrl_k_pressed(ctx: &egui::Context) -> bool {
-    ctx.input(|i| {
-        i.events.iter().any(|e| match e {
-            egui::Event::Key { key: egui::Key::K, pressed: true, repeat: false, modifiers, .. } => (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift,
-            _ => false,
-        })
-    })
 }
 
 /// Estado de la paleta (abierta o cerrada, texto escrito, fila elegida y resultados cacheados).
@@ -462,6 +457,7 @@ fn empty_results(ui: &mut egui::Ui, width: f32, query: &str) {
 }
 
 /// Dibuja la paleta si está abierta y devuelve lo elegido con Enter o clic (cierra la paleta).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     pal: &mut Palette,
@@ -470,6 +466,7 @@ pub fn show(
     place: Place,
     loader: Option<&Loader>,
     key_hint: &str,
+    save_clip_available: bool,
 ) -> Option<Chosen> {
     if !pal.active {
         return None;
@@ -479,6 +476,7 @@ pub fn show(
     pal.query.hash(&mut h);
     data_gen.hash(&mut h);
     (place as u8).hash(&mut h);
+    save_clip_available.hash(&mut h);
     lang.hash(&mut h);
     let key = h.finish();
     if pal.last_query != pal.query {
@@ -487,7 +485,7 @@ pub fn show(
         pal.scroll_sel = true;
     }
     if pal.cache_key != Some(key) {
-        pal.items = build_items(assets, &pal.query, place);
+        pal.items = build_items(assets, &pal.query, place, save_clip_available);
         pal.cache_key = Some(key);
     }
     let len = pal.items.len();
@@ -581,12 +579,20 @@ pub fn show(
                         egui::TextEdit::singleline(&mut pal.query)
                             .id(edit_id())
                             .frame(false)
+                            .lock_focus(true)
                             .desired_width(text_w)
                             .margin(Margin::symmetric(0.0, 2.0))
                             .font(FontId::proportional(15.0))
                             .text_color(tok.text_primary)
                             .hint_text(RichText::new(tr!("Buscar clips, juegos y acciones", "Search clips, games and actions", "Buscar clipes, jogos e ações")).color(tok.text_muted)),
                     );
+                    // Tab y flechas se quedan en el campo: el foco no se escapa a los botones de atrás.
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            edit.id,
+                            egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false },
+                        );
+                    });
                     if pal.focus {
                         edit.request_focus();
                         pal.focus = false;
@@ -750,7 +756,7 @@ mod tests {
         assert_eq!(text_rank("Vamos a importar", "importar"), Some(2));
         assert_eq!(text_rank("Reimportar", "importar"), Some(3));
         assert_eq!(text_rank("Otra cosa", "importar"), None);
-        let items = build_items(&[asset("C:/c/a.mp4", "Valorant 1", 10, Some("Valorant"))], "zzzz", Place::Editor);
+        let items = build_items(&[asset("C:/c/a.mp4", "Valorant 1", 10, Some("Valorant"))], "zzzz", Place::Editor, true);
         assert!(items.is_empty());
     }
 }

@@ -305,6 +305,20 @@ fn combo_of(key: egui::Key, m: egui::Modifiers) -> Combo {
     Combo { key: key.name().to_string(), ctrl: m.ctrl || m.command, shift: m.shift, alt: m.alt }
 }
 
+/// Una combinación concreta apretada en este cuadro (sin repetir por mantener apretado).
+pub fn combo_pressed(ctx: &egui::Context, c: &Combo) -> bool {
+    if c.key.is_empty() {
+        return false;
+    }
+    ctx.input(|i| {
+        i.events.iter().any(|e| matches!(
+            e,
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                if combo_of(*key, *modifiers) == *c
+        ))
+    })
+}
+
 /// Acciones disparadas por las teclas apretadas en este cuadro.
 pub fn pressed(ctx: &egui::Context, keys: &Keys) -> Vec<Act> {
     let mut out = Vec::new();

@@ -13,7 +13,7 @@ mod media;
 mod player;
 mod prefs;
 mod preview;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod stretch;
 mod export;
 mod panels;
@@ -44,6 +44,18 @@ use crate::ui_kit::window::{maximize_once, single_instance, window_options, Disk
 use crate::ui::theme::{PANEL_GAP, SECTION_GAP, SHADOW_ALLOWANCE};
 
 use shortcuts::Act;
+pub(crate) use shortcuts::Combo;
+pub(crate) use shortcuts::combo_pressed;
+
+/// Tecla configurada para la paleta (la lee Ajustes, que no carga las preferencias del editor).
+pub(crate) fn palette_binding() -> Combo {
+    shortcuts::binding(&Prefs::load().keys, Act::Palette)
+}
+
+/// Texto de la tecla de la paleta para mostrar en su recuadro ("Ctrl + K").
+pub(crate) fn palette_label() -> String {
+    shortcuts::short(&Prefs::load().keys, Act::Palette)
+}
 use library::{Asset, Loader};
 use prefs::Prefs;
 use player::Clock;
@@ -154,6 +166,8 @@ struct EditorApp {
     browser: Browser,
     /// Paleta de búsqueda global (Ctrl+K).
     palette: palette::Palette,
+    /// Clip o juego pedido desde Ajustes: se aplica cuando el catálogo ya está escaneado.
+    pending_nav_target: Option<crate::app::nav_request::Target>,
     /// Espacio en disco del volumen de clips (se actualiza al escanear).
     disk_space: Option<DiskSpace>,
     /// Límite Discord (20/50/100 MB) para «Copiar para Discord» en esta sesión del editor.
@@ -306,6 +320,7 @@ impl EditorApp {
         appearance::sync_system_theme(ctx, &self.ui, &mut self.system_theme_sig);
         self.poll_recorder();
         self.poll_scan();
+        self.try_apply_pending_nav_target();
         self.poll_export();
         self.poll_discord();
         self.poll_copies();
@@ -854,6 +869,7 @@ impl EditorApp {
             favorites,
             browser,
             palette: palette::Palette::default(),
+            pending_nav_target: None,
             disk_space: None,
             discord_copy_limit_mb,
             watcher,
@@ -952,8 +968,8 @@ impl EditorApp {
         if let Some(v) = shell::View::from_env() {
             app.view = v;
         }
-        if let Some(dest) = crate::app::nav_request::take(Window::Editor) {
-            app.apply_nav_dest(dest);
+        if let Some(req) = crate::app::nav_request::take(Window::Editor) {
+            app.apply_nav_request(req);
         }
         app
     }
@@ -966,6 +982,60 @@ impl EditorApp {
             Dest::Exported => self.set_view(shell::View::Outbox),
             Dest::Settings => {}
         }
+    }
+
+    fn apply_nav_request(&mut self, req: crate::app::nav_request::PendingRequest) {
+        self.apply_nav_dest(req.dest);
+        if let Some(target) = req.target {
+            self.pending_nav_target = Some(target);
+            self.try_apply_pending_nav_target();
+        }
+    }
+
+    /// Aplica el clip o juego pedido desde la paleta cuando el catálogo ya tiene datos.
+    /// Si la ruta (o el juego) no está en el catálogo, el pedido se ignora.
+    fn try_apply_pending_nav_target(&mut self) {
+        let Some(target) = self.pending_nav_target.clone() else { return };
+        if self.catalog_gen == 0 {
+            return;
+        }
+        self.pending_nav_target = None;
+        use crate::app::nav_request::Target;
+        match target {
+            Target::Clip(path) => {
+                if let Some(a) = self.catalog.iter().find(|a| a.path == path) {
+                    self.apply_clip_choice(path, a.export_only);
+                }
+            }
+            Target::Game(key) => {
+                let key = key.to_lowercase();
+                if self.catalog.iter().any(|a| a.game.as_deref().is_some_and(|g| g.to_lowercase() == key)) {
+                    self.apply_game_choice(key);
+                }
+            }
+        }
+    }
+
+    fn apply_clip_choice(&mut self, path: PathBuf, export_only: bool) {
+        self.set_view(shell::View::Library);
+        self.browser.clear_library_filters();
+        if export_only {
+            self.browser.lib_filter = library::LibFilter::Exported;
+        }
+        self.browser.focus = true;
+        self.browser.sel = std::collections::HashSet::from([path.clone()]);
+        self.browser.anchor = Some(path.clone());
+        self.browser.reveal = Some(path);
+    }
+
+    fn apply_game_choice(&mut self, key: String) {
+        self.set_view(shell::View::Library);
+        self.browser.clear_library_filters();
+        self.browser.facets.game = library::GameSel::Game(key);
+        self.browser.focus = true;
+        self.browser.sel.clear();
+        self.browser.anchor = None;
+        self.browser.set_scroll = Some(0.0);
     }
 
     /// Agrega archivos a la biblioteca (y opcionalmente a la línea de tiempo).
@@ -1008,10 +1078,19 @@ impl EditorApp {
             || self.confirm_quit
             || self.library_dialog_open();
         let capturing = self.keys_editor.capturing.is_some();
-        // Ctrl+K (la paleta) se atiende antes del corte por foco en un campo de texto: si no, no se podría
-        // abrir con el buscador de la biblioteca enfocado ni cerrar mientras la paleta tiene el foco.
+        // La paleta se atiende antes del corte por foco en un campo de texto si su atajo lleva Ctrl/Alt:
+        // así se abre con el buscador de la biblioteca enfocado y se cierra mientras la paleta tiene el foco.
+        // Si el usuario la reasignó a una tecla suelta, mientras se escribe es texto y no se dispara.
         // Con un modal (incluida la ayuda), en pantalla completa o mientras se elige una tecla, no se abre.
-        if !capturing && !modal && self.help.is_none() && self.fullscreen.is_none() && shortcuts::pressed(ctx, &self.prefs.keys).contains(&Act::Palette) {
+        let palette_combo = shortcuts::binding(&self.prefs.keys, Act::Palette);
+        let palette_before_focus = palette_combo.ctrl || palette_combo.alt || !ctx.wants_keyboard_input();
+        if !capturing
+            && !modal
+            && self.help.is_none()
+            && self.fullscreen.is_none()
+            && palette_before_focus
+            && shortcuts::pressed(ctx, &self.prefs.keys).contains(&Act::Palette)
+        {
             if self.palette.active {
                 self.palette.close(ctx);
             } else {
@@ -1143,6 +1222,7 @@ impl EditorApp {
             return;
         }
         let hint = shortcuts::short(&self.prefs.keys, Act::Palette);
+        let save_clip = !matches!(self.recorder_live(), crate::app::status::LiveState::Closed | crate::app::status::LiveState::Paused);
         let chosen = palette::show(
             ctx,
             &mut self.palette,
@@ -1151,6 +1231,7 @@ impl EditorApp {
             palette::Place::Editor,
             Some(&self.loader),
             &hint,
+            save_clip,
         );
         if let Some(c) = chosen {
             self.apply_palette_choice(c);
@@ -1160,26 +1241,8 @@ impl EditorApp {
     fn apply_palette_choice(&mut self, chosen: palette::Chosen) {
         use palette::{Action, Chosen};
         match chosen {
-            Chosen::Clip { path, export_only } => {
-                self.set_view(shell::View::Library);
-                self.browser.clear_library_filters();
-                if export_only {
-                    self.browser.lib_filter = library::LibFilter::Exported;
-                }
-                self.browser.focus = true;
-                self.browser.sel = std::collections::HashSet::from([path.clone()]);
-                self.browser.anchor = Some(path.clone());
-                self.browser.reveal = Some(path);
-            }
-            Chosen::Game { key } => {
-                self.set_view(shell::View::Library);
-                self.browser.clear_library_filters();
-                self.browser.facets.game = library::GameSel::Game(key);
-                self.browser.focus = true;
-                self.browser.sel.clear();
-                self.browser.anchor = None;
-                self.browser.set_scroll = Some(0.0);
-            }
+            Chosen::Clip { path, export_only } => self.apply_clip_choice(path, export_only),
+            Chosen::Game { key } => self.apply_game_choice(key),
             Chosen::Action(a) => match a {
                 Action::GoLibrary => self.set_view(shell::View::Library),
                 Action::GoEdit => self.set_view(shell::View::Edit),
@@ -1188,7 +1251,9 @@ impl EditorApp {
                 Action::OpenFolder => crate::ui_kit::window::open_folder(&self.cfg.output_dir),
                 Action::Import => self.import_dialog(),
                 Action::SaveClip => {
-                    crate::app::mode::post_tray(crate::app::mode::WM_ACTION, crate::config::GlobalAction::SaveClip.id() as usize);
+                    if !matches!(self.recorder_live(), crate::app::status::LiveState::Closed | crate::app::status::LiveState::Paused) {
+                        crate::app::mode::post_tray(crate::app::mode::WM_ACTION, crate::config::GlobalAction::SaveClip.id() as usize);
+                    }
                 }
                 Action::Help => self.open_help(HelpTab::Keys),
             },
@@ -1685,5 +1750,59 @@ mod busy_work_tests {
         assert!(!app.busy_work().allows_install());
         assert!(app.update_block_reason().is_some());
         assert!(app.quit_work_note().is_some());
+    }
+
+    #[test]
+    fn nav_target_selects_clip_or_game_after_scan_and_ignores_missing() {
+        use crate::app::nav_request::{Dest, PendingRequest, Target};
+        let path = PathBuf::from("C:/clips/valorant.mp4");
+        let asset = library::Asset {
+            path: path.clone(),
+            title: "Valorant".into(),
+            size: 10,
+            modified: std::time::UNIX_EPOCH,
+            imported: false,
+            game: Some("VALORANT".into()),
+            kind: library::ClipKind::Clip,
+            export_only: false,
+        };
+        let mut app = EditorApp::new(egui::Context::default(), None);
+        app.catalog = vec![asset];
+        app.catalog_gen = 1;
+
+        // Clip del catálogo: queda elegido y marcado para revelar en Mis clips.
+        app.browser.sel.clear();
+        app.browser.reveal = None;
+        app.apply_nav_request(PendingRequest { dest: Dest::MisClips, target: Some(Target::Clip(path.clone())) });
+        assert_eq!(app.view, shell::View::Library);
+        assert!(app.browser.sel.contains(&path));
+        assert_eq!(app.browser.reveal.as_deref(), Some(path.as_path()));
+
+        // Ruta que no está en el catálogo: se ignora y no pisa la selección.
+        let before = app.browser.sel.clone();
+        app.browser.reveal = None;
+        app.apply_nav_request(PendingRequest { dest: Dest::MisClips, target: Some(Target::Clip(PathBuf::from("C:/clips/no-existe.mp4"))) });
+        assert_eq!(app.browser.sel, before);
+        assert!(app.browser.reveal.is_none());
+
+        // Juego del catálogo: filtra por ese juego (clave en minúsculas).
+        app.apply_nav_request(PendingRequest { dest: Dest::MisClips, target: Some(Target::Game("VALORANT".into())) });
+        assert!(matches!(app.browser.facets.game, library::GameSel::Game(ref k) if k == "valorant"));
+        assert!(app.browser.sel.is_empty());
+
+        // Juego inexistente: se ignora el filtro pedido.
+        app.browser.facets = library::Facets::default();
+        app.apply_nav_request(PendingRequest { dest: Dest::MisClips, target: Some(Target::Game("juego-raro".into())) });
+        assert!(matches!(app.browser.facets.game, library::GameSel::Any));
+
+        // Antes del primer escaneo el objetivo queda pendiente y no se pierde.
+        app.catalog_gen = 0;
+        app.browser.sel.clear();
+        app.apply_nav_request(PendingRequest { dest: Dest::MisClips, target: Some(Target::Clip(path.clone())) });
+        assert!(app.pending_nav_target.is_some());
+        app.catalog_gen = 1;
+        app.try_apply_pending_nav_target();
+        assert!(app.pending_nav_target.is_none());
+        assert!(app.browser.sel.contains(&path));
     }
 }
